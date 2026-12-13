@@ -1,10 +1,11 @@
 """Import OpenAI Codex CLI sessions (rollout JSONL files).
 
 Codex writes session threads to
-``<codex home>/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread id>.jsonl``.
-Two on-disk layouts exist, told apart by the records' structure (never by
-the CLI version, which changes every few days and does not line up with
-layout changes):
+``<codex home>/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread id>.jsonl``
+(and older rollouts under ``sessions/`` and ``archived_sessions/`` may be
+zstd-compressed ``*.jsonl.zst`` files). Two on-disk layouts exist, told apart by
+the records' structure (never by the CLI version, which changes every few days
+and does not line up with layout changes):
 
 - ``codex-rollout/1`` (2025, before the envelope): a header line
   ``{"id", "timestamp", "instructions", "git"?}`` followed by bare response
@@ -48,8 +49,13 @@ own conversations, tagged ``codex-subagent``. When their parent thread is
 part of the same import they get ``parent_conversation_id``; the parent's
 thread id is always kept in ``metadata.parent_thread_id``.
 """
+import contextlib
+import hashlib
 import json
 import logging
+import os
+import re
+import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -77,12 +83,120 @@ LAYOUT_1 = "codex-rollout/1"
 LAYOUT_2 = "codex-rollout/2"
 
 _TITLE_MAX = 80
+_SESSION_DIRS = ("sessions", "archived_sessions")
+_ROLLOUT_RE = re.compile(
+    r"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?Z?-(.+)$"
+)
+
+
+class _ZstdError(OSError):
+    """Raised when streaming decompression of a ``.jsonl.zst`` file fails."""
+
+
+def _is_zst(path: str) -> bool:
+    return path.endswith(".jsonl.zst")
+
+
+def _is_rollout_path(path: str) -> bool:
+    return path.endswith(".jsonl") or path.endswith(".jsonl.zst")
+
+
+def _rollout_stem(path: Path) -> str:
+    """Filename without ``.jsonl`` or ``.jsonl.zst``."""
+    name = path.name
+    if name.endswith(".jsonl.zst"):
+        return name[:-10]
+    if name.endswith(".jsonl"):
+        return name[:-6]
+    return path.stem
+
+
+def _filename_thread_id(path: Path) -> Optional[str]:
+    """Thread id encoded in a standard ``rollout-<ts>-<id>.jsonl[.zst]`` name."""
+    m = _ROLLOUT_RE.match(_rollout_stem(path))
+    return m.group(1) if m else None
+
+
+def _iter_rollout_files(root: Path) -> Iterator[Path]:
+    """Yield plain ``*.jsonl`` files first, then ``*.jsonl.zst`` files under *root*."""
+    yield from root.rglob("*.jsonl")
+    yield from root.rglob("*.jsonl.zst")
 
 
 # ── Reading ────────────────────────────────────────────────────
 
 
-def _iter_records(path: str, skipped: Counter) -> Iterator[Dict[str, Any]]:
+def _close_zstd(proc: subprocess.Popen, *, complete: bool) -> Tuple[int, str]:
+    """Close *proc*'s pipes, terminate if stopped early, and reap it."""
+    stderr_text = ""
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if complete and proc.stderr is not None:
+            stderr_text = proc.stderr.read(4096).decode(
+                "utf-8", errors="replace"
+            ).strip()
+    finally:
+        if proc.stderr is not None:
+            proc.stderr.close()
+        if not complete and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+        try:
+            rc = proc.wait(timeout=5 if not complete else None)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            rc = proc.wait()
+    return rc, stderr_text
+
+
+def _iter_records_zst(path: str, skipped: Counter, hasher: Any = None) -> Iterator[Dict[str, Any]]:
+    """Stream JSON objects from a ``.jsonl.zst`` rollout via ``zstd -dc``."""
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as e:
+        raise _ZstdError(f"failed to run zstd on {path}: {e}") from e
+    completed = False
+    rc = 0
+    stderr_text = ""
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            if hasher is not None:
+                hasher.update(raw)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line, strict=False)
+            except ValueError:
+                skipped["<unparseable line>"] += 1
+                continue
+            if isinstance(rec, dict):
+                yield rec
+            else:
+                skipped["<unparseable line>"] += 1
+        completed = True
+    finally:
+        rc, stderr_text = _close_zstd(proc, complete=completed)
+    if completed and rc != 0:
+        detail = stderr_text or f"exit status {rc}"
+        raise _ZstdError(f"zstd decompression failed for {path}: {detail}")
+
+
+def _iter_records(
+    path: str, skipped: Counter, hasher: Any = None
+) -> Iterator[Dict[str, Any]]:
     """Stream a rollout file's JSON objects, one line at a time.
 
     Rollout files reach gigabytes (a long thread's tool output), so nothing
@@ -91,9 +205,14 @@ def _iter_records(path: str, skipped: Counter) -> Iterator[Dict[str, Any]]:
     ``strict=False``. A line that still fails (e.g. the half-written last
     line of a live session) is counted and skipped.
     """
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            line = line.strip()
+    if _is_zst(path):
+        yield from _iter_records_zst(path, skipped, hasher)
+        return
+    with open(path, "rb") as f:
+        for raw_line in f:
+            if hasher is not None:
+                hasher.update(raw_line)
+            line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
@@ -107,7 +226,49 @@ def _iter_records(path: str, skipped: Counter) -> Iterator[Dict[str, Any]]:
                 skipped["<unparseable line>"] += 1
 
 
+def _first_record_zst(path: str) -> Optional[Dict[str, Any]]:
+    if not os.path.exists(path) or os.path.isdir(path):
+        return None
+    try:
+        proc = subprocess.Popen(
+            ["zstd", "-dc", "--", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+    rec: Optional[Dict[str, Any]] = None
+    eof_reached = False
+    rc = 0
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                parsed = json.loads(line, strict=False)
+            except ValueError:
+                return None
+            if isinstance(parsed, dict):
+                rec = parsed
+            eof_reached = not raw.endswith(b"\n")
+            break
+        else:
+            eof_reached = True
+    except OSError:
+        return None
+    finally:
+        rc, _ = _close_zstd(proc, complete=eof_reached)
+    if eof_reached and rc != 0:
+        return None
+    return rec
+
+
 def _first_record(path: str) -> Optional[Dict[str, Any]]:
+    if _is_zst(path):
+        return _first_record_zst(path)
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -145,7 +306,7 @@ def _header_meta(first: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def detect_file(path: str) -> bool:
-    if not path.endswith(".jsonl"):
+    if not _is_rollout_path(path):
         return False
     first = _first_record(path)
     return first is not None and _layout(first) is not None
@@ -155,7 +316,7 @@ def detect(path: str) -> bool:
     """A Codex rollout file, or a directory containing any."""
     p = Path(path)
     if p.is_dir():
-        return any(detect_file(str(f)) for f in p.rglob("*.jsonl"))
+        return any(detect_file(str(f)) for f in _iter_rollout_files(p))
     return detect_file(path)
 
 
@@ -171,12 +332,16 @@ def _thread_id(path: str) -> Optional[str]:
 
 
 def _codex_home(path: Path) -> Optional[Path]:
-    """The directory holding ``sessions/`` for a rollout path, if any."""
+    """The directory holding ``sessions/`` or ``archived_sessions/``, if any."""
     p = path.resolve()
     for candidate in (p, *p.parents):
-        if candidate.name == "sessions":
+        if candidate.name in _SESSION_DIRS:
             return candidate.parent
     return None
+
+
+def _session_roots(home: Path) -> List[Path]:
+    return [d for name in _SESSION_DIRS if (d := home / name).is_dir()]
 
 
 @lru_cache(maxsize=8)
@@ -205,18 +370,100 @@ def _thread_name(path: str, thread_id: str) -> Optional[str]:
     return _thread_names(str(index), mtime).get(thread_id)
 
 
+def _candidate_matches_threads(path: Path, target_tids: Set[str]) -> bool:
+    """True if *path* could belong to one of *target_tids* without reading it."""
+    fid = _filename_thread_id(path)
+    if fid is not None:
+        return fid in target_tids
+    if _is_zst(str(path)):
+        stem = _rollout_stem(path)
+        return any(tid in stem for tid in target_tids)
+    return True
+
+
+def _probe_thread_id(
+    path: Path, known_tids: Dict[Path, Optional[str]]
+) -> Optional[str]:
+    key = path.resolve()
+    if key not in known_tids:
+        known_tids[key] = _thread_id(str(path))
+    return known_tids[key]
+
+
+def _group_rollouts(
+    files: List[Path],
+    known_tids: Optional[Dict[Path, Optional[str]]] = None,
+) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+    """Group rollout files by thread id in chronological order.
+
+    Deduplicates plain ``.jsonl`` and compressed ``.jsonl.zst`` copies of the
+    same base file (preferring plain when readable, falling back to ``.zst``),
+    and records unreadable ``.jsonl.zst`` rollouts by their filename thread id
+    so callers never replace a saved thread with a partial subset of segments.
+    """
+    cache: Dict[Path, Optional[str]] = known_tids if known_tids is not None else {}
+    by_base: Dict[Tuple[Path, str], Dict[str, Path]] = {}
+    for f in files:
+        key = (f.parent.resolve(), _rollout_stem(f))
+        slot = by_base.setdefault(key, {})
+        kind = "zst" if _is_zst(str(f)) else "plain"
+        slot.setdefault(kind, f)
+
+    ordered = sorted(by_base.items(), key=lambda item: (item[0][1], str(item[0][0])))
+    threads: Dict[str, List[str]] = {}
+    corrupt_threads: Dict[str, str] = {}
+    resolved_rollout_stems: Set[str] = set()
+
+    for (_, stem), slot in ordered:
+        plain = slot.get("plain")
+        if plain is None:
+            continue
+        tid = _probe_thread_id(plain, cache)
+        if tid is not None:
+            threads.setdefault(tid, []).append(str(plain))
+            if _ROLLOUT_RE.match(stem):
+                resolved_rollout_stems.add(stem)
+            continue
+        zst = slot.get("zst")
+        if zst is not None:
+            tid = _probe_thread_id(zst, cache)
+            if tid is not None:
+                threads.setdefault(tid, []).append(str(zst))
+                if _ROLLOUT_RE.match(stem):
+                    resolved_rollout_stems.add(stem)
+            else:
+                fid = _filename_thread_id(zst)
+                if fid is not None:
+                    corrupt_threads.setdefault(fid, str(zst))
+
+    for (_, stem), slot in ordered:
+        if "plain" in slot:
+            continue
+        zst = slot["zst"]
+        if _ROLLOUT_RE.match(stem) and stem in resolved_rollout_stems:
+            continue
+        tid = _probe_thread_id(zst, cache)
+        if tid is not None:
+            threads.setdefault(tid, []).append(str(zst))
+            if _ROLLOUT_RE.match(stem):
+                resolved_rollout_stems.add(stem)
+        else:
+            fid = _filename_thread_id(zst)
+            if fid is not None:
+                corrupt_threads.setdefault(fid, str(zst))
+
+    for segs in threads.values():
+        segs.sort(key=lambda s: (_rollout_stem(Path(s)), s))
+    return threads, corrupt_threads
+
+
 def _rollouts_by_thread(files: List[Path]) -> Dict[str, List[str]]:
     """Group rollout files by thread id, each list in chronological order.
 
     Rollout names start with the creation timestamp, so name order is
     chronological across the YYYY/MM/DD directories.
     """
-    threads: Dict[str, List[str]] = {}
-    for f in sorted(files, key=lambda f: f.name):
-        tid = _thread_id(str(f))
-        if tid is not None:
-            threads.setdefault(tid, []).append(str(f))
-    return threads
+    return _group_rollouts(files)[0]
 
 
 # ── Content ────────────────────────────────────────────────────
@@ -362,13 +609,15 @@ def _load_segments(paths: List[str], skipped: Counter) -> List[_Segment]:
         first = _first_record(path)
         layout = _layout(first) if first is not None else None
         if first is None or layout is None:
+            if _is_zst(path):
+                raise _ZstdError(f"unreadable compressed rollout segment: {path}")
             skipped["<unrecognized file>"] += 1
             continue
         meta = _header_meta(first)
         ordinal = first.get("ordinal")
         ordinal = ordinal if isinstance(ordinal, int) else None
         ts = meta.get("timestamp") if isinstance(meta.get("timestamp"), str) else None
-        key = ts or Path(path).stem
+        key = ts or _rollout_stem(Path(path))
         keys[key] += 1
         if keys[key] > 1:  # two segments opened in the same instant
             key = f"{key}~{keys[key]}"
@@ -380,69 +629,78 @@ def _load_segments(paths: List[str], skipped: Counter) -> List[_Segment]:
 
 
 def _read_segment(
-    seg: _Segment, skipped: Counter, context: Dict[str, Any], full: bool = False
+    seg: _Segment,
+    skipped: Counter,
+    context: Dict[str, Any],
+    full: bool = False,
+    hasher: Any = None,
 ) -> None:
     """Stream one segment into ``seg.entries`` and ``seg.submitted``."""
-    records = _iter_records(seg.path, skipped)
-    next(records, None)  # the header, already read into seg.meta
-    for i, rec in enumerate(records, start=1):
-        if seg.layout == LAYOUT_1:
-            if "record_type" in rec:
-                skipped[f"record_type:{rec.get('record_type')}"] += 1
+    with contextlib.closing(_iter_records(seg.path, skipped, hasher=hasher)) as records:
+        next(records, None)  # the header, already read into seg.meta
+        for i, rec in enumerate(records, start=1):
+            if seg.layout == LAYOUT_1:
+                if "record_type" in rec:
+                    skipped[f"record_type:{rec.get('record_type')}"] += 1
+                    continue
+                item, ts, ordinal = rec, None, None
+            else:
+                rtype, payload = rec.get("type"), rec.get("payload")
+                if not isinstance(payload, dict):
+                    skipped[str(rtype)] += 1
+                    continue
+                if rtype == "session_meta":
+                    continue
+                if rtype == "turn_context":
+                    # Carries the model in effect for the turns that follow.
+                    if isinstance(payload.get("model"), str):
+                        context["model"] = payload["model"]
+                        context.setdefault("first_model", payload["model"])
+                    if isinstance(payload.get("cwd"), str):
+                        context.setdefault("cwd", payload["cwd"])
+                    continue
+                if rtype == "event_msg":
+                    seg.submitted.update(_submitted_texts(payload))
+                    skipped["event_msg"] += 1
+                    continue
+                if rtype != "response_item":
+                    skipped[str(rtype)] += 1
+                    continue
+                item, ts = payload, rec.get("timestamp")
+                ordinal = rec.get("ordinal")
+                ordinal = ordinal if isinstance(ordinal, int) else None
+            ts = ts if isinstance(ts, str) else None
+            if ts:
+                parsed_ts = parse_timestamp(ts)
+                if parsed_ts is not None:
+                    prev_dt = context.get("last_ts_dt")
+                    if prev_dt is None or parsed_ts >= prev_dt:
+                        context["last_ts_dt"] = parsed_ts
+                        context["last_ts"] = ts
+            # Distinct prefixes: an ordinal and a line number never collide.
+            key = f"o{ordinal}" if ordinal is not None else f"l{i}"
+            itype = item.get("type")
+            if itype != "message":
+                entry = _full_entry(item, ts, ordinal, key, context, skipped) if full else None
+                if entry is not None:
+                    seg.entries.append(entry)
+                elif not full:
+                    skipped[f"response_item/{itype}"] += 1
                 continue
-            item, ts, ordinal = rec, None, None
-        else:
-            rtype, payload = rec.get("type"), rec.get("payload")
-            if not isinstance(payload, dict):
-                skipped[str(rtype)] += 1
+            role = item.get("role")
+            if role not in ("user", "assistant"):
+                skipped[f"message/{role}"] += 1
                 continue
-            if rtype == "session_meta":
-                continue
-            if rtype == "turn_context":
-                # Carries the model in effect for the turns that follow.
-                if isinstance(payload.get("model"), str):
-                    context["model"] = payload["model"]
-                    context.setdefault("first_model", payload["model"])
-                if isinstance(payload.get("cwd"), str):
-                    context.setdefault("cwd", payload["cwd"])
-                continue
-            if rtype == "event_msg":
-                seg.submitted.update(_submitted_texts(payload))
-                skipped["event_msg"] += 1
-                continue
-            if rtype != "response_item":
-                skipped[str(rtype)] += 1
-                continue
-            item, ts = payload, rec.get("timestamp")
-            ordinal = rec.get("ordinal")
-            ordinal = ordinal if isinstance(ordinal, int) else None
-        if ts:
-            context["last_ts"] = ts
-        ts = ts if isinstance(ts, str) else None
-        # Distinct prefixes: an ordinal and a line number never collide.
-        key = f"o{ordinal}" if ordinal is not None else f"l{i}"
-        itype = item.get("type")
-        if itype != "message":
-            entry = _full_entry(item, ts, ordinal, key, context, skipped) if full else None
-            if entry is not None:
-                seg.entries.append(entry)
-            elif not full:
-                skipped[f"response_item/{itype}"] += 1
-            continue
-        role = item.get("role")
-        if role not in ("user", "assistant"):
-            skipped[f"message/{role}"] += 1
-            continue
-        phase = item.get("phase")
-        seg.entries.append(_Entry(
-            role=role,
-            parts=item.get("content"),
-            ts=ts,
-            ordinal=ordinal,
-            key=key,
-            model=context.get("model") if role == "assistant" else None,
-            metadata={"phase": phase} if full and isinstance(phase, str) else {},
-        ))
+            phase = item.get("phase")
+            seg.entries.append(_Entry(
+                role=role,
+                parts=item.get("content"),
+                ts=ts,
+                ordinal=ordinal,
+                key=key,
+                model=context.get("model") if role == "assistant" else None,
+                metadata={"phase": phase} if full and isinstance(phase, str) else {},
+            ))
 
 
 def _content_blocks(entry: _Entry, submitted: Set[str]) -> List[Dict[str, Any]]:
@@ -471,19 +729,23 @@ def _content_blocks(entry: _Entry, submitted: Set[str]) -> List[Dict[str, Any]]:
 
 
 def _part_blocks(parts: Any) -> List[Dict[str, Any]]:
-    """Text and inline images from a list of ``input_text``/``input_image`` parts."""
+    """Text and inline/referenced images from a list of content parts."""
     blocks: List[Dict[str, Any]] = []
     for part in parts if isinstance(parts, list) else []:
         if not isinstance(part, dict):
             continue
+        ptype = part.get("type")
         text = part.get("text")
-        if part.get("type") in ("input_text", "output_text") and isinstance(text, str):
+        if ptype in ("input_text", "output_text", "text") and isinstance(text, str):
             if text.strip():
                 blocks.append(text_block(text))
-        elif part.get("type") == "input_image" and isinstance(part.get("image_url"), str):
-            block = _data_url_block(part["image_url"])
+        elif ptype in ("input_image", "output_image") and isinstance(part.get("image_url"), str):
+            url = part["image_url"]
+            block = _data_url_block(url)
             if block is not None:
                 blocks.append(block)
+            elif url.strip():
+                blocks.append(media_block("image/png", url=url))
     return blocks
 
 
@@ -537,7 +799,20 @@ def _full_entry(
                                input=_tool_input(item))
         if isinstance(item.get("namespace"), str) and item["namespace"]:
             block["namespace"] = item["namespace"]
+        if isinstance(item.get("status"), str) and item["status"]:
+            metadata["status"] = item["status"]
         blocks = [block]
+    elif itype in ("local_shell_call", "web_search_call"):
+        role = "assistant"
+        call_id = item.get("call_id") or item.get("id") or ""
+        action = item.get("action")
+        inp = (
+            action if isinstance(action, dict)
+            else ({"action": action} if action is not None else {})
+        )
+        blocks = [tool_use_block(id=str(call_id), name=itype, input=inp)]
+        if isinstance(item.get("status"), str) and item["status"]:
+            metadata["status"] = item["status"]
     elif itype in ("function_call_output", "custom_tool_call_output"):
         role = "user"
         output = item.get("output")
@@ -652,8 +927,10 @@ def _import_thread(
     messages: List[Message] = []
     seen_ids: Set[str] = set()
     first_user_text: Optional[str] = None
+    hasher = hashlib.sha256()
     for k, seg in enumerate(segments):
-        _read_segment(seg, skipped, context, full)
+        hasher.update(f"{seg.layout}:{seg.key}\0".encode("utf-8"))
+        _read_segment(seg, skipped, context, full, hasher=hasher)
         parent = _fork_parent(segments, k)
         for entry in seg.entries:
             blocks = _content_blocks(entry, seg.submitted)
@@ -693,7 +970,10 @@ def _import_thread(
     if created is None:
         return None
 
-    title = _thread_name(segments[0].path, thread_id)
+    index_title = _thread_name(segments[0].path, thread_id)
+    if index_title:
+        hasher.update(f"\0title:{index_title}".encode("utf-8"))
+    title = index_title
     if title is None and first_user_text:
         first_line = first_user_text.strip().splitlines()[0]
         title = first_line[:_TITLE_MAX].rstrip() + ("…" if len(first_line) > _TITLE_MAX else "")
@@ -741,14 +1021,18 @@ def _import_thread(
 
     if len(segments) > 1:
         conv.metadata["source_files"] = [s.path for s in segments]
-    conv.metadata["_provenance"] = {
+    prov: Dict[str, Any] = {
         "source_type": "codex_full" if full else "codex",
         "source_file": segments[0].path,
         "source_id": thread_id,
+        "source_hash": f"sha256:{hasher.hexdigest()}",
         # One layout per thread in practice; a thread resumed across a
         # layout change records both ("codex-rollout/1+codex-rollout/2").
         "source_format": "+".join(sorted({s.layout for s in segments})),
     }
+    if full:
+        prov["keep_missing_messages"] = True
+    conv.metadata["_provenance"] = prov
     return conv
 
 
@@ -792,21 +1076,49 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
     (the ``codex_full`` importer); the default keeps the conversation only.
 
     Threads are always assembled whole: when *path* lies inside a Codex
-    home (``<home>/sessions/...``), the other segments of each thread found
-    under *path* are gathered from the whole ``sessions`` tree.
+    home (``<home>/sessions/...`` or ``<home>/archived_sessions/...``), the
+    other segments of each thread found under *path* are gathered from both
+    trees without decompressing unrelated sessions.
     """
     p = Path(path)
     skipped: Counter = Counter()
-    files = list(p.rglob("*.jsonl")) if p.is_dir() else [p]
-    threads = _rollouts_by_thread(files)
+    files = list(_iter_rollout_files(p)) if p.is_dir() else [p]
+    known_tids: Dict[Path, Optional[str]] = {}
+    threads, corrupt_threads = _group_rollouts(files, known_tids)
     home = _codex_home(p)
     if home is not None and threads:
-        sessions = (home / "sessions").resolve()
-        if p.resolve() != sessions:
-            everywhere = _rollouts_by_thread(list(sessions.rglob("*.jsonl")))
-            threads = {tid: everywhere.get(tid, segs) for tid, segs in threads.items()}
+        target_tids = set(threads)
+        p_resolved = p.resolve()
+        seen_resolved = {f.resolve() for f in files}
+        extra_files: List[Path] = []
+        for root in _session_roots(home):
+            if root.resolve() == p_resolved:
+                continue
+            for cand in _iter_rollout_files(root):
+                if cand.resolve() in seen_resolved:
+                    continue
+                if _candidate_matches_threads(cand, target_tids):
+                    extra_files.append(cand)
+        if extra_files:
+            combined = (
+                [Path(s) for segs in threads.values() for s in segs]
+                + [Path(c) for tid, c in corrupt_threads.items() if tid in target_tids]
+                + extra_files
+            )
+            all_threads, all_corrupt = _group_rollouts(combined, known_tids)
+            threads = {tid: all_threads.get(tid, segs) for tid, segs in threads.items()}
+            corrupt_threads = {
+                tid: c for tid, c in all_corrupt.items() if tid in target_tids
+            }
     convs: List[Conversation] = []
     for tid, paths in threads.items():
+        if tid in corrupt_threads:
+            skipped["<thread failed>"] += 1
+            logger.warning(
+                "Skipping Codex thread %s: unreadable segment %s",
+                tid, corrupt_threads[tid],
+            )
+            continue
         try:
             conv = _import_thread(paths, skipped, full)
         except Exception as e:  # one malformed thread must not sink the batch

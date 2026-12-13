@@ -717,6 +717,7 @@ class Database:
         *,
         source_type: str | None = None,
         importer_version: str | None = None,
+        source_hash: str | None = None,
     ) -> bool:
         """Fast check: does this conversation already exist with matching fields?
 
@@ -724,7 +725,10 @@ class Database:
         also record *importer_version*: a conversation read by an older
         importer revision (or before revisions were recorded, NULL) is stale
         even if its timestamps and message count match, so an importer fix
-        re-imports exactly what it would now read differently.
+        re-imports exactly what it would now read differently. When
+        *source_hash* is also provided, it must match the stored
+        ``provenance.source_hash`` so same-size / same-timestamp edits are
+        detected rather than skipped.
         """
         row = self.conn.execute(
             "SELECT updated_at, message_count FROM conversations WHERE id=?",
@@ -740,11 +744,15 @@ class Database:
         if source_type is None:
             return True
         prov = self.conn.execute(
-            "SELECT importer_version FROM provenance "
+            "SELECT importer_version, source_hash FROM provenance "
             "WHERE conversation_id=? AND source_type=?",
             (conv_id, source_type),
         ).fetchone()
-        return prov is not None and prov["importer_version"] == importer_version
+        if prov is None or prov["importer_version"] != importer_version:
+            return False
+        if source_hash is not None and prov["source_hash"] != source_hash:
+            return False
+        return True
 
     def save_conversation(self, conv: Conversation) -> None:
         c = self.conn.cursor()
@@ -1018,7 +1026,7 @@ class Database:
             )
         ]
         for mr in self.execute_sql(
-            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at",
+            "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at, rowid",
             (id,),
         ):
             conv.add_message(

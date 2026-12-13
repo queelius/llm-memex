@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 
@@ -308,37 +309,110 @@ def _is_platform_export_zip(path):
         return False
 
 
+def _dt_utc_naive(dt: datetime | None) -> datetime | None:
+    """Normalize a datetime to naive UTC so loaded (naive) and imported
+    (aware) timestamps can be compared without TypeError."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _dt_sec(dt: datetime | None) -> str | None:
+    """Second-resolution UTC timestamp string matching db._fmt_dt."""
+    norm = _dt_utc_naive(dt)
+    return norm.strftime("%Y-%m-%d %H:%M:%S") if norm is not None else None
+
+
+def _is_truncated_message(msg) -> bool:
+    """True when a message was produced from a truncated transcript record."""
+    meta = msg.metadata or {}
+    return bool(meta.get("truncated_fields") or meta.get("is_truncated"))
+
+
 def _keep_existing_content(old, new):
     """True when the stored message should keep its content: its media was
-    already copied in, or the new read has nothing readable to replace it."""
+    already copied in, the new read is a truncated version of an untruncated
+    stored message, or the new read has nothing readable to replace it."""
     if any(b.get("type") == "media" and str(b.get("url", "")).startswith("assets/")
            for b in old.content):
+        return True
+    if _is_truncated_message(new) and not _is_truncated_message(old):
         return True
     return not any(b.get("type") != "text" or (b.get("text") or "").strip()
                    for b in new.content)
 
 
-def _keep_missing_messages(conv, db):
+def _keep_missing_messages(conv, db) -> bool:
     """Fold the stored copy of *conv* into it, for a source that may omit what
-    an earlier export held. Stored messages the source no longer has stay, and
-    stored messages keep their parents, so the tree around them stays whole."""
+    an earlier export held or re-deliver a shorter/truncated snapshot.
+
+    Stored messages the source no longer has stay, stored messages keep their
+    parents so the tree around them stays whole, untruncated stored messages
+    are not downgraded by truncated copies, and conversation timestamps never
+    shrink past the preserved messages.
+
+    Returns True when *conv* was a strict subset or truncated downgrade of the
+    stored copy (no messages added or changed, and at least one stored message
+    was preserved or protected from truncation).
+    """
     existing = db.load_conversation(conv.id)
     if existing is None:
-        return
+        return False
     incoming = conv.messages
     conv.messages, conv.root_ids, conv._children = {}, [], {}
+    missing_from_incoming = 0
+    kept_richer_existing = 0
+    added_or_changed = 0
     for msg_id, old in existing.messages.items():
         new = incoming.get(msg_id)
         if new is None:
+            missing_from_incoming += 1
             conv.add_message(old)
             continue
         new.parent_id = old.parent_id
         if _keep_existing_content(old, new):
             new.content = old.content
+            if _is_truncated_message(new) and not _is_truncated_message(old):
+                new.metadata = dict(old.metadata)
+                kept_richer_existing += 1
+        if (
+            new.role != old.role
+            or new.content != old.content
+            or new.model != old.model
+            or new.metadata != old.metadata
+            or _dt_sec(new.created_at) != _dt_sec(old.created_at)
+        ):
+            added_or_changed += 1
         conv.add_message(new)
     for msg_id, new in incoming.items():
         if msg_id not in existing.messages:
+            added_or_changed += 1
             conv.add_message(new)
+    old_upd, new_upd = _dt_utc_naive(existing.updated_at), _dt_utc_naive(conv.updated_at)
+    if old_upd is not None and (new_upd is None or old_upd > new_upd):
+        conv.updated_at = existing.updated_at
+    old_cre, new_cre = _dt_utc_naive(existing.created_at), _dt_utc_naive(conv.created_at)
+    if old_cre is not None and (new_cre is None or old_cre < new_cre):
+        conv.created_at = existing.created_at
+    return (missing_from_incoming > 0 or kept_richer_existing > 0) and added_or_changed == 0
+
+
+def _link_existing_parent(conv, db) -> None:
+    """Link *conv* to its parent conversation when that parent already exists
+    in *db* (e.g. a single-file child import after its parent was archived)."""
+    meta_parent = (
+        conv.metadata.get("parent_conversation_id")
+        or conv.metadata.get("parent_thread_id")
+    )
+    if not isinstance(meta_parent, str) or not meta_parent or meta_parent == conv.id:
+        return
+    exists = db.conn.execute(
+        "SELECT 1 FROM conversations WHERE id=?", (meta_parent,)
+    ).fetchone()
+    if exists is not None:
+        conv.parent_conversation_id = meta_parent
 
 
 def _save_convs(convs, source_path, args, db):
@@ -381,9 +455,11 @@ def _save_convs(convs, source_path, args, db):
             # importer silently lost provenance and left media as absolute
             # paths / base64.
             prov = conv.metadata.pop("_provenance", None)
-            if prov and not args.no_copy_assets:
+            if prov and not args.no_copy_assets and prov.get("copy_assets", True):
                 resolve_source_assets(conv, source_dir, prov.get("source_type", ""))
                 copy_assets(conv, asset_dir)
+            if conv.parent_conversation_id is None:
+                _link_existing_parent(conv, db)
             stats = db.merge_conversation(conv)
             if prov and stats["created_conversation"]:
                 db.save_provenance(
@@ -403,25 +479,40 @@ def _save_convs(convs, source_path, args, db):
             continue
 
         # Skip-if-unchanged check (bypass with --force). With provenance, a
-        # row read by an older importer revision counts as changed.
+        # row read by an older importer revision or a different source_hash
+        # counts as changed.
         prov = conv.metadata.pop("_provenance", None)
+        preserved_superset = False
         if prov and prov.get("keep_missing_messages"):
-            _keep_missing_messages(conv, db)
+            preserved_superset = _keep_missing_messages(conv, db)
         prov_check = (
             {"source_type": prov.get("source_type", "unknown"),
-             "importer_version": prov.get("importer_version")}
+             "importer_version": prov.get("importer_version"),
+             "source_hash": prov.get("source_hash")}
             if prov else {}
         )
-        if not args.force and db.conversation_unchanged(
-            conv.id, conv.updated_at, conv.message_count, **prov_check
+        if not args.force and (
+            db.conversation_unchanged(
+                conv.id, conv.updated_at, conv.message_count, **prov_check
+            )
+            or (
+                preserved_superset
+                and db.conversation_unchanged(
+                    conv.id, conv.updated_at, conv.message_count,
+                    source_type=prov_check.get("source_type"),
+                    importer_version=prov_check.get("importer_version"),
+                )
+            )
         ):
             unchanged += 1
             continue
 
-        if not args.no_copy_assets:
+        if not args.no_copy_assets and (not prov or prov.get("copy_assets", True)):
             source_type = prov.get("source_type", "") if prov else ""
             resolve_source_assets(conv, source_dir, source_type)
             copy_assets(conv, asset_dir)
+        if conv.parent_conversation_id is None:
+            _link_existing_parent(conv, db)
         # save_conversation does a full replace of the conversation's child
         # rows (it DELETEs enrichments). Enrichments are derived OR
         # user-authored (summary/topic/importance/excerpt set via

@@ -3,11 +3,12 @@
 Claude Code stores sessions as JSONL at ~/.claude/projects/<path>/<uuid>.jsonl.
 Each line is a JSON event (user, assistant, progress, file-history-snapshot, etc.).
 """
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Any
+from typing import Callable, Dict, List, Optional, Any, Set
 
 from llm_memex.models import Conversation, Message
 
@@ -149,6 +150,31 @@ def slug_to_title(slug: str) -> str:
     return slug.replace("-", " ").title()
 
 
+def file_sha256(path: str) -> Optional[str]:
+    """Return ``sha256:<hex>`` for *path*, or None if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 16), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return f"sha256:{h.hexdigest()}"
+
+
+def unique_message_id(raw_id: Any, fallback: str, seen: Set[str]) -> str:
+    """Return a non-empty unique message ID, disambiguating repeats with ``~N``."""
+    base = raw_id if isinstance(raw_id, str) and raw_id else fallback
+    msg_id = base
+    if msg_id in seen:
+        n = 2
+        while f"{base}~{n}" in seen:
+            n += 1
+        msg_id = f"{base}~{n}"
+    seen.add(msg_id)
+    return msg_id
+
+
 def parse_records(path: str) -> List[Dict[str, Any]]:
     """Parse a JSONL file into a list of records, skipping corrupted lines."""
     records = []
@@ -250,12 +276,18 @@ def build_conversation(
     for msg in messages:
         conv.add_message(msg)
 
-    conv.metadata["_provenance"] = {
+    prov: Dict[str, Any] = {
         "source_type": source_type,
         "source_file": path,
         "source_id": session_id,
         "source_format": SOURCE_FORMAT,
     }
+    digest = file_sha256(path)
+    if digest is not None:
+        prov["source_hash"] = digest
+    if importer_mode == "full":
+        prov["keep_missing_messages"] = True
+    conv.metadata["_provenance"] = prov
     conv.metadata["importer_mode"] = importer_mode
     # Session context, queryable as json_extract(metadata, '$.cwd'). Absent
     # fields are left out rather than stored as null.

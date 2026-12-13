@@ -20,7 +20,10 @@ from llm_memex.models import Conversation
 
 # Bump when a change makes this importer read the same source differently;
 # conversations stamped with an older revision are re-imported (cli.py).
-IMPORTER_REVISION = 1
+# 2: preserves local_shell_call/web_search_call, tool_call status, non-data image
+#    URLs, text parts in tool outputs, monotonic timestamps, and provenance
+#    source_hash/keep_missing_messages.
+IMPORTER_REVISION = 2
 
 
 def import_path(path: str) -> List[Conversation]:

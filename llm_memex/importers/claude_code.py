@@ -19,6 +19,7 @@ from llm_memex.importers._claude_code_common import (
     extract_session_metadata,
     build_conversation,
     import_directory,
+    unique_message_id,
     MessageTreeBuilder,
 )
 
@@ -57,6 +58,7 @@ def _import_single(path: str) -> List[Conversation]:
 
     # Filter to conversation turns
     messages = []
+    seen_ids = set()
     # Reconstruct the real message tree from parentUuid rather than linear
     # chaining, so rewind/edit branches are not mis-parented (LLM-5). This
     # importer skips even more records, so the walk-to-nearest-imported-
@@ -78,7 +80,9 @@ def _import_single(path: str) -> List[Conversation]:
             content = msg.get("content")
             # Only import plain text user messages (not tool_result arrays)
             if isinstance(content, str) and content.strip():
-                msg_id = rec.get("uuid", f"user_{len(messages)}")
+                msg_id = unique_message_id(
+                    rec.get("uuid"), f"user_{len(messages)}", seen_ids
+                )
                 messages.append(Message(
                     id=msg_id,
                     role="user",
@@ -96,14 +100,17 @@ def _import_single(path: str) -> List[Conversation]:
             texts = []
             for block in content_blocks:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    text = block.get("text", "").strip()
+                    raw_text = block.get("text")
+                    text = raw_text.strip() if isinstance(raw_text, str) else ""
                     if text:
                         texts.append(text)
             # Skip assistant turns with no text (pure tool_use)
             if not texts:
                 continue
             joined = "\n\n".join(texts)
-            msg_id = rec.get("uuid", f"asst_{len(messages)}")
+            msg_id = unique_message_id(
+                rec.get("uuid"), f"asst_{len(messages)}", seen_ids
+            )
             messages.append(Message(
                 id=msg_id,
                 role="assistant",

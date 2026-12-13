@@ -9,13 +9,13 @@ enables auditing tool usage, replaying sessions, and analyzing thinking patterns
 """
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
 from llm_memex.models import (
     Conversation, Message,
-    text_block, thinking_block, tool_use_block, tool_result_block,
+    media_block, text_block, thinking_block, tool_use_block, tool_result_block,
 )
 from llm_memex.importers._claude_code_common import (
     detect,  # re-exported as public API
@@ -26,13 +26,17 @@ from llm_memex.importers._claude_code_common import (
     import_directory,
     find_subagent_files,
     extract_agent_id,
+    unique_message_id,
     MessageTreeBuilder,
 )
 
 # Bump when a change makes this importer read the same source differently;
 # conversations stamped with an older revision are re-imported (cli.py).
 # 2: records the session's cwd, git branch and client version.
-IMPORTER_REVISION = 2
+# 3: preserves multimodal/mixed user list blocks, unknown assistant blocks,
+#    message-level metadata (usage/stop_reason/toolUseResult), duplicate uuid
+#    disambiguation, and provenance source_hash/keep_missing_messages.
+IMPORTER_REVISION = 3
 
 
 def import_path(path: str) -> List[Conversation]:
@@ -48,32 +52,72 @@ def import_path(path: str) -> List[Conversation]:
     return _import_single_with_subagents(path)
 
 
-def _convert_assistant_block(block):
+def _convert_media_block(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Convert an Anthropic image/document block to a memex media or text block."""
+    source = block.get("source")
+    if not isinstance(source, dict):
+        return None
+    stype = source.get("type")
+    default_mt = "application/pdf" if block.get("type") == "document" else "image/png"
+    raw_mt = source.get("media_type")
+    media_type = raw_mt if isinstance(raw_mt, str) and raw_mt else default_mt
+    filename = block.get("title") if isinstance(block.get("title"), str) else None
+    if stype == "base64" and isinstance(source.get("data"), str) and source["data"]:
+        return media_block(media_type, data=source["data"], filename=filename)
+    if stype == "url" and isinstance(source.get("url"), str) and source["url"]:
+        return media_block(media_type, url=source["url"], filename=filename)
+    if stype == "text" and isinstance(source.get("data"), str) and source["data"]:
+        return text_block(source["data"])
+    return None
+
+
+def _convert_assistant_block(block: Any) -> Optional[Dict[str, Any]]:
     """Convert a Claude Code assistant content block to a memex content block.
 
-    Returns a content block dict, or None if the block should be skipped.
+    Preserves text, thinking (with signature when present), tool_use, media,
+    and any unknown structured block types rather than silently dropping them.
     """
     if not isinstance(block, dict):
         return None
     btype = block.get("type")
     if btype == "text":
-        text = block.get("text", "").strip()
+        raw_text = block.get("text")
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
         return text_block(text) if text else None
     elif btype == "thinking":
         # Claude Code uses {"type": "thinking", "thinking": "..."} but
         # memex convention is {"type": "thinking", "text": "..."}
-        text = block.get("thinking", "") or block.get("text", "")
-        return thinking_block(text) if text else None
+        raw = block.get("thinking") or block.get("text") or ""
+        text = raw if isinstance(raw, str) else ""
+        if not text:
+            return None
+        out = thinking_block(text)
+        if isinstance(block.get("signature"), str) and block["signature"]:
+            out["signature"] = block["signature"]
+        return out
     elif btype == "tool_use":
-        return tool_use_block(
-            id=block.get("id", ""),
-            name=block.get("name", ""),
-            input=block.get("input", {}),
+        raw_input = block.get("input")
+        inp = (
+            raw_input if isinstance(raw_input, dict)
+            else ({} if raw_input is None else {"value": raw_input})
         )
+        out = tool_use_block(
+            id=str(block.get("id") or ""),
+            name=str(block.get("name") or ""),
+            input=inp,
+        )
+        for k, v in block.items():
+            if k not in ("type", "id", "name", "input"):
+                out[k] = v
+        return out
+    elif btype in ("image", "document"):
+        return _convert_media_block(block) or dict(block)
+    elif isinstance(btype, str) and btype:
+        return dict(block)
     return None
 
 
-def _convert_tool_result_block(block):
+def _convert_tool_result_block(block: Any) -> Optional[Dict[str, Any]]:
     """Convert a Claude Code tool_result block to a memex tool_result block.
 
     Returns a content block dict, or None if the block should be skipped.
@@ -81,10 +125,57 @@ def _convert_tool_result_block(block):
     if not isinstance(block, dict) or block.get("type") != "tool_result":
         return None
     return tool_result_block(
-        tool_use_id=block.get("tool_use_id", ""),
+        tool_use_id=str(block.get("tool_use_id") or ""),
         content=block.get("content"),
-        is_error=block.get("is_error", False),
+        is_error=bool(block.get("is_error", False)),
     )
+
+
+def _convert_user_block(block: Any) -> Optional[Dict[str, Any]]:
+    """Convert a block inside a list-valued Claude Code user message.
+
+    Handles tool_result, text, image/document, and unknown structured blocks so
+    multimodal prompts and mixed tool_result + text turns are never dropped.
+    """
+    if isinstance(block, str):
+        return text_block(block) if block.strip() else None
+    if not isinstance(block, dict):
+        return None
+    btype = block.get("type")
+    if btype == "tool_result":
+        return _convert_tool_result_block(block)
+    if btype == "text":
+        raw_text = block.get("text")
+        return text_block(raw_text) if isinstance(raw_text, str) and raw_text.strip() else None
+    if btype in ("image", "document"):
+        return _convert_media_block(block) or dict(block)
+    if isinstance(btype, str) and btype:
+        return dict(block)
+    return None
+
+
+def _message_metadata(rec: Dict[str, Any], msg: Dict[str, Any], role: str) -> Dict[str, Any]:
+    """Extract structured per-message metadata present on a Claude Code record."""
+    meta: Dict[str, Any] = {}
+    if role == "assistant":
+        usage = msg.get("usage")
+        if isinstance(usage, dict) and usage:
+            meta["usage"] = usage
+        stop_reason = msg.get("stop_reason")
+        if isinstance(stop_reason, str) and stop_reason:
+            meta["stop_reason"] = stop_reason
+        api_msg_id = msg.get("id")
+        if isinstance(api_msg_id, str) and api_msg_id:
+            meta["message_id"] = api_msg_id
+        request_id = rec.get("requestId")
+        if isinstance(request_id, str) and request_id:
+            meta["request_id"] = request_id
+    elif role == "user":
+        if rec.get("isMeta") is True:
+            meta["is_meta"] = True
+        if rec.get("toolUseResult") is not None:
+            meta["tool_use_result"] = rec["toolUseResult"]
+    return meta
 
 
 def _import_single(path: str, ignore_sidechain: bool = False) -> List[Conversation]:
@@ -110,6 +201,7 @@ def _import_single(path: str, ignore_sidechain: bool = False) -> List[Conversati
         return []
 
     messages = []
+    seen_ids = set()
     # Reconstruct the real message tree from parentUuid rather than linear
     # chaining, so rewind/edit branches are not mis-parented (LLM-5).
     tree = MessageTreeBuilder(records)
@@ -134,22 +226,25 @@ def _import_single(path: str, ignore_sidechain: bool = False) -> List[Conversati
                     continue
                 blocks = [text_block(content)]
             elif isinstance(content, list):
-                # Internal user message with tool_result blocks
+                # User message with tool_result, text, image/document, or other blocks
                 for block in content:
-                    converted = _convert_tool_result_block(block)
+                    converted = _convert_user_block(block)
                     if converted is not None:
                         blocks.append(converted)
 
             if not blocks:
                 continue
 
-            msg_id = rec.get("uuid", f"user_{len(messages)}")
+            msg_id = unique_message_id(
+                rec.get("uuid"), f"user_{len(messages)}", seen_ids
+            )
             messages.append(Message(
                 id=msg_id,
                 role="user",
                 content=blocks,
                 parent_id=tree.parent_for(rec, msg_id),
                 created_at=_parse_iso(rec["timestamp"]) if rec.get("timestamp") else None,
+                metadata=_message_metadata(rec, msg, "user"),
             ))
             tree.mark(msg_id)
 
@@ -167,7 +262,9 @@ def _import_single(path: str, ignore_sidechain: bool = False) -> List[Conversati
             if not blocks:
                 continue
 
-            msg_id = rec.get("uuid", f"asst_{len(messages)}")
+            msg_id = unique_message_id(
+                rec.get("uuid"), f"asst_{len(messages)}", seen_ids
+            )
             messages.append(Message(
                 id=msg_id,
                 role="assistant",
@@ -175,6 +272,7 @@ def _import_single(path: str, ignore_sidechain: bool = False) -> List[Conversati
                 parent_id=tree.parent_for(rec, msg_id),
                 model=msg.get("model"),
                 created_at=_parse_iso(rec["timestamp"]) if rec.get("timestamp") else None,
+                metadata=_message_metadata(rec, msg, "assistant"),
             ))
             tree.mark(msg_id)
 

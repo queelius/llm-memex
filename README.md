@@ -1,6 +1,6 @@
 # llm-memex
 
-Personal conversation knowledge base. Import, search, and analyze conversations from ChatGPT, Claude, Gemini, Claude Code, Codex, and GitHub Copilot Chat. MCP-first for LLM agent access.
+Personal conversation knowledge base. Import, search, and analyze conversations from ChatGPT, Claude, Gemini, Claude Code, Codex, Antigravity CLI, and GitHub Copilot Chat. MCP-first for LLM agent access.
 
 ## Install
 
@@ -22,6 +22,7 @@ pip install -e ".[dev]"
 llm-memex import conversations.json          # auto-detects format
 llm-memex import ~/.claude/projects/          # directory of Claude Code sessions
 llm-memex import ~/.codex/sessions/           # directory of Codex CLI sessions
+llm-memex import ~/.gemini/antigravity-cli --format agy --db ~/.memex/agy
 llm-memex import ~/.claude/history.jsonl      # Claude Code prompt history (survives transcript pruning)
 llm-memex import ~/.config/Code/User          # VS Code Copilot Chat sessions
 llm-memex import export.json --format openai  # force format
@@ -70,7 +71,8 @@ llm-memex run enrich_trivial --apply
 | Gemini                | Yes    | -      | JSON export |
 | Claude Code           | Yes    | -      | JSONL, conversation-only mode |
 | Claude Code (full)    | Yes    | -      | Full fidelity: tool_use, thinking, subagents |
-| Codex CLI             | Yes    | -      | Rollout JSONL (both layouts), conversation-only; split threads become branches, subagents linked to parents |
+| Codex CLI             | Yes    | -      | Rollout JSONL and JSONL.zst (requires zstd for compressed files). Split threads become branches. Use `codex_full` for tool calls and agent messages. |
+| Antigravity CLI (agy) | Yes    | -      | Prefers the full transcript per conversation. Keeps step order, repeated indices, tool arguments and parent references. |
 | Claude Code history   | Yes    | -      | `~/.claude/history.jsonl`: the user's prompts only, grouped by session (or project and day before session ids existed) |
 | GitHub Copilot Chat   | Yes    | -      | VS Code chat sessions (JSON snapshots and JSONL operation logs), conversation-only |
 | Markdown              | -      | Yes    | |
@@ -78,6 +80,22 @@ llm-memex run enrich_trivial --apply
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
 | Arkiv                 | -      | Yes    | Universal record format (JSONL + schema.yaml) |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
+
+### Repeating an agent import
+
+Use the same destination and format on each run. Keep conversation-only and full
+imports in separate databases because they use the same conversation IDs.
+
+For agy, pass the CLI data directory, its brain subdirectory, or a single
+transcript. The importer consults conversation_summaries.db in read-only mode
+when available. Media references stay local and are never fetched. Conversations
+with no transcript cannot be reconstructed from a summary. Preserve the native
+files separately if you need a restorable archive.
+
+For Codex, import the archived_sessions directory separately to include
+archived-only threads. A partial import also looks for sibling segments of
+selected threads in both session trees. For very large collections, use smaller
+subdirectories to limit the number of threads held in memory at once.
 
 ## HTML Export
 
