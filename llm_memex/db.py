@@ -807,12 +807,15 @@ class Database:
             # (a user's tags would otherwise vanish on every re-import; the
             # importer's own tags are re-added below with INSERT OR IGNORE).
             # messages_fts is not FK-backed, so it was always cleaned by hand.
-            c.execute("DELETE FROM messages WHERE conversation_id=?", (conv.id,))
+            deleted_messages = c.execute(
+                "DELETE FROM messages WHERE conversation_id=?", (conv.id,)
+            ).rowcount
             c.execute("DELETE FROM enrichments WHERE conversation_id=?", (conv.id,))
             c.execute("DELETE FROM provenance WHERE conversation_id=?", (conv.id,))
-            c.execute(
-                "DELETE FROM messages_fts WHERE conversation_id=?", (conv.id,)
-            )
+            if deleted_messages:
+                c.execute(
+                    "DELETE FROM messages_fts WHERE conversation_id=?", (conv.id,)
+                )
             for msg in conv.messages.values():
                 c.execute(
                     "INSERT INTO messages "

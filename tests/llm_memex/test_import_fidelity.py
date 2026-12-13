@@ -70,6 +70,32 @@ class TestSourceHashAndOrdering:
             loaded = db.load_conversation("c-tie")
             assert list(loaded.messages.keys()) == ["m-4", "m-3", "m-2", "m-1", "m-0"]
 
+    def test_save_conversation_skips_fts_delete_for_new_and_cleans_on_refresh(self, tmp_db_path):
+        ts = datetime(2026, 11, 25, 13, 44, 55, tzinfo=timezone.utc)
+        with Database(tmp_db_path) as db:
+            traced: list[str] = []
+            db.conn.set_trace_callback(traced.append)
+            try:
+                conv = Conversation(id="c-fts", title="T", created_at=ts, updated_at=ts)
+                conv.add_message(
+                    Message(id="m1", role="user", content=[text_block("alpha_unique_token")], created_at=ts)
+                )
+                db.save_conversation(conv)
+                assert not any("DELETE FROM messages_fts" in sql for sql in traced)
+
+                traced.clear()
+                refreshed = Conversation(id="c-fts", title="T", created_at=ts, updated_at=ts)
+                refreshed.add_message(
+                    Message(id="m1", role="user", content=[text_block("beta_unique_token")], created_at=ts)
+                )
+                db.save_conversation(refreshed)
+                assert any("DELETE FROM messages_fts" in sql for sql in traced)
+            finally:
+                db.conn.set_trace_callback(None)
+
+            assert db.query_conversations(query="alpha_unique_token")["items"] == []
+            assert [r["id"] for r in db.query_conversations(query="beta_unique_token")["items"]] == ["c-fts"]
+
 
 class TestClaudeCodeFullFidelity:
     def _event(self, event_type, **kw):
