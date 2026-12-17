@@ -12,20 +12,24 @@ This repo (`llm-memex/`) is one archive in the `*-memex` ecosystem at `~/github/
 # Install in development mode. The live runtime is the shared ~/.venvs/memex
 # (see ../CLAUDE.md); after adding a dependency, reinstall there too:
 #   VIRTUAL_ENV=~/.venvs/memex uv pip install -e .
+# ~/.venvs/memex has no pytest. Never install dev tools into it; test from a
+# separate dev venv (e.g. ~/.venvs/memex-dev with this checkout and ".[dev]").
 pip install -e ".[dev]"
 
-# Run tests (pytest.ini already adds -v and --cov=llm_memex --cov-report=term-missing)
-pytest
+# Run tests (pytest.ini already adds -v and --cov=llm_memex --cov-report=term-missing).
+# `python -m pytest` from the repo root puts this checkout first on sys.path.
+python -m pytest -q -p no:cacheprovider
 
 # Run a single test file or test (add --no-cov to skip the coverage report)
-pytest tests/llm_memex/test_db.py
-pytest tests/llm_memex/test_db.py::TestDatabase::test_save_and_load --no-cov
+python -m pytest tests/llm_memex/test_db.py
+python -m pytest tests/llm_memex/test_db.py::TestDatabase::test_save_and_load --no-cov
 
 # CLI
 llm-memex import conversations.json                   # auto-detect format
 llm-memex import chatgpt-export-data.zip              # ChatGPT export: zip or its unpacked folder
 llm-memex import ~/.claude/projects/ -r               # recursive directory import
 llm-memex import ~/.codex/sessions/                   # Codex CLI sessions (threads assembled across files; autodetect picks codex_full)
+llm-memex import ~/.codex/archived_sessions/          # Codex threads archived before a backup saw them
 llm-memex import ~/.claude/history.jsonl              # Claude Code prompt history (user side only)
 llm-memex import ~/.config/Code/User                  # VS Code Copilot Chat sessions
 llm-memex import file.json --format openai            # force format
@@ -50,6 +54,10 @@ llm-memex run note search "query"
 
 # MCP server
 llm-memex mcp
+
+# Daily agent backup (PROPOSED, not installed; the cron job still runs
+# ~/.memex/backup-claude-code.sh). Runnable against a scratch HOME:
+LLM_MEMEX=~/.venvs/memex/bin/llm-memex scripts/backup-agents.sh
 ```
 
 ## Architecture
@@ -81,7 +89,7 @@ llm_memex/
     codex_full.py           # Codex CLI, full fidelity (codex.import_path(full=True): tool calls, reasoning summaries, agent messages)
     claude_code_history.py  # ~/.claude/history.jsonl prompts (prompt_history; claude-code-history/1 and /2)
     copilot_chat.py         # VS Code Copilot Chat sessions (conversation_only; vscode-chat-session/1 and /2)
-    arkiv.py                # llm-memex arkiv bundles (round-trip from the SPA's "download arkiv"; `--merge`)
+    arkiv.py                # llm-memex arkiv bundles (round-trip from the SPA's "download arkiv"; `--merge`; REPLACES_EXISTING = False)
   exporters/           # Convention-based: export()
     markdown.py, json_export.py, arkiv_export.py
     html.py              # HTML SPA exporter (directory: index.html + DB + assets)
@@ -91,6 +99,7 @@ llm_memex/
     _longecho_text.py    # Per-conversation Markdown (text/) and index.md
     _longecho_site.py    # file://-safe viewer: sql.js and DB chunks as script files
     _longecho_docs.py    # README rendering, SHA256SUMS, safe re-export (ownership stamp)
+scripts/backup-agents.sh # (repo root) proposed daily backup of every agent source; see its header
 ```
 
 **Key design decisions:**
@@ -150,9 +159,11 @@ WHERE notes_fts MATCH 'query'
 
 ## Testing
 
-- Tests in `tests/llm_memex/`, one `test_<module>.py` per module, plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), and `test_html_snapshot.py` (published-snapshot privacy)
+- Tests in `tests/llm_memex/`, one `test_<module>.py` per module, plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), `test_html_snapshot.py` (published-snapshot privacy) and `test_backup_script.py` (runs `scripts/backup-agents.sh` against a scratch HOME)
+- `conftest.py` has an autouse fixture (`_isolated_home`) that points `HOME` and `MEMEX_CONFIG` at an empty scratch directory for every test, so nothing reads the live `~/.memex/config.yaml` or executes `~/.memex/importers`; subprocesses inherit it
+- `test_cli.py` runs the CLI in-process through `_run_cli` (a `subprocess.run` look-alike that captures stdout, stderr and importer log lines), so coverage sees `_cmd_import`
 - `pytest.ini` takes precedence over `[tool.pytest.ini_options]` in `pyproject.toml`, so pytest ignores the pyproject section (including its `asyncio_mode`). Change test config in `pytest.ini`
-- `conftest.py` provides `tmp_db_path` fixture
+- `conftest.py` also provides the `tmp_db_path` fixture
 - Server tests exercise DB methods directly; `create_server(db=db, sql_write=...)` controls only raw `execute_sql` writes. Structured write tools work on any writable `Database`; test their refusal path with `Database(path, readonly=True)`
 - `_get_tool_fn(server, name)` extracts the underlying function from FastMCP for direct invocation in tests
 - Coverage is enabled by default in `pytest.ini`
@@ -179,18 +190,22 @@ The HTML exporter outputs a self-contained directory (`index.html` + `conversati
 - MCP `execute_sql` goes through `Database.execute_agent_sql`, which (unless `sql_write`) runs on a **separate** `mode=ro` connection with the same write-denying authorizer, never on `self.conn`. Keeping agent SQL off the main connection also stops it changing connection state the structured writes rely on (`PRAGMA foreign_keys=OFF`). An in-memory `Database` cannot be reopened read-only, so agent SQL on a writable `:memory:` DB raises `ValueError`
 - `_auto_import` prefers `claude_code_full` over `claude_code`, and `codex_full` over `codex`, when both detect the same file
 - `get_all_paths()` is iterative (not recursive) to handle 1000+ message chains
-- FTS queries sanitize via `_sanitize_fts_query()` (strips quotes, OR-joins tokens); LIKE fallback uses `_escape_like()`
+- FTS queries sanitize via `_sanitize_fts_query()` (strips quotes, OR-joins tokens); LIKE fallback uses `_escape_like()`. Raw FTS5 (agent `execute_sql`) is different: `MATCH 'a b'` is an implicit AND; the schema resource says so
 - FTS conversation filters (`query_conversations`, the `get_conversations` MCP tool) match via a correlated subquery (`c.id IN (SELECT DISTINCT conversation_id FROM messages_fts WHERE messages_fts MATCH ?)`) rather than materializing a capped id list. This avoids both the old silent `LIMIT 1000` truncation (newest matches were being dropped) and the host-parameter explosion of an `IN (?, ?, ...)` list
 - `execute_sql` is row-bounded against runaway results: the MCP tool requests `_MAX_SQL_ROWS` (10000) + 1 rows via `Database.execute_sql(..., max_rows=...)` (a `cursor.fetchmany`, not a full materialize) and raises a ToolError telling the caller to add a `LIMIT` if the cap is exceeded, so a missing `LIMIT` cannot stream an unbounded result set into the agent's context
 - `get_schema()` filters out FTS5 shadow tables and `schema_version` from output
-- `save_conversation` upserts the row in place (`INSERT ... ON CONFLICT(id) DO UPDATE`), then explicitly clears and rewrites the child rows (messages/enrichments/provenance plus the `messages_fts` shadow rows). Tags are not cleared (importer tags are added with `INSERT OR IGNORE`, so user tags survive), and user-owned columns are kept when the importer supplies NULL (`summary`, `starred_at`, `pinned_at`, `archived_at` via COALESCE; `sensitive` via MAX, so a re-import never clears it). It deliberately avoids `INSERT OR REPLACE`, which deletes-then-reinserts the conversation row and so would fire `ON DELETE SET NULL`/CASCADE on anything referencing it (notes, and the self-referential `parent_conversation_id`). Notes are never deleted here and survive via `ON DELETE SET NULL`
-- Importers set `conv.metadata["_provenance"]`. CLI pops it before save, writes to provenance table after (CASCADE-safe)
-- **Importer revisions and source hashes.** Every built-in importer declares an integer `IMPORTER_REVISION`; `_run_import_path` stamps `importer_version = "<name>@<rev>"` into provenance. `Database.conversation_unchanged` treats a stored older revision (or NULL, from before v8) or a differing `provenance.source_hash` (when supplied by the importer) as changed, so bumping the constant or editing a source file in place with the same size/timestamp triggers a re-import. When an importer sets `_provenance["keep_missing_messages"]` (`openai`, `agy`, `claude_code_full`, `codex_full`), `_keep_missing_messages` preserves stored messages absent from shorter snapshots, prevents truncated reads from downgrading untruncated stored messages, and keeps conversation timestamps monotonic. A user plugin with no `IMPORTER_REVISION` keeps the plain timestamp/message-count check
+- `save_conversation` upserts the row in place (`INSERT ... ON CONFLICT(id) DO UPDATE`), then explicitly clears and rewrites the child rows (messages/enrichments/provenance plus the `messages_fts` shadow rows). Tags are not cleared (importer tags are added with `INSERT OR IGNORE`, so user tags survive), and user-owned columns are kept when the importer supplies NULL (`summary`, `starred_at`, `pinned_at`, `archived_at` via COALESCE; `sensitive` via MAX, so a re-import never clears it). The CLI re-saves the enrichments it captured before the save. It deliberately avoids `INSERT OR REPLACE`, which deletes-then-reinserts the conversation row and so would fire `ON DELETE SET NULL`/CASCADE on anything referencing it (notes, and the self-referential `parent_conversation_id`). Notes are never deleted here and survive via `ON DELETE SET NULL`. **Not yet protected (llm-A-B1, planned for Wave 2):** a user's `title` and `metadata` edits are overwritten, and for mirroring importers (`claude_code`, `codex`, `claude_code_history`, `copilot_chat`, `anthropic`, `gemini`) appended messages and `run redact` edits are reverted, whenever the conversation is re-imported as changed (and `update_conversation`/`append_message` bump `updated_at`, which makes it look changed)
+- Importers set `conv.metadata["_provenance"]`. CLI pops it before save, writes to provenance table after (CASCADE-safe). Keys it reads but never stores: `keep_missing_messages`, `copy_assets`, and `unreadable_parts` (`{message id: n}`: parts the importer could not read because their side source is gone; `claude_code_history` sets it for pastes whose `paste-cache` file was cleaned, and `_save_convs` then keeps the stored blocks when they are the incoming blocks plus at most *n* more, in order)
+- The arkiv importer carries notes on side channels (`msg.metadata["_arkiv_notes"]`, `conv.metadata["_arkiv_conversation_notes"]`). `_save_convs` pops them (`_take_arkiv_notes`) before any save or merge and writes them with `merge_notes` after, in every mode, so no stored metadata key starts with `_arkiv`
+- **Lossy importers never replace silently.** An importer module may set `REPLACES_EXISTING = False` (arkiv does: text only, one linear chain, no tool calls, media or provenance). Without `--merge` or `--force`, `_save_convs` raises `_ImportRefused` before writing anything when any of its conversations already exist; `import -r` skips that file with a warning and exits 1
+- **`--db` resolution** (`_resolve_db_path`, `_db_path`): a config name, else a path. A bare name (no separator, not starting with `~` or `.`) that is neither configured nor an existing directory is an error, not a new database in the cwd (under cron with a broken config the backup would have written to `$HOME/<name>/`). The default (no `--db`) is the config's primary, else `MEMEX_DATABASE_PATH`, else `~/.memex/default`; those last two are always paths. `_load_cli_config` caches per (path, mtime)
+- **Unknown CLI arguments are errors** for every command except `run`: `main()` keeps `parse_known_args` so `run <script> ... --apply --db X` works (leftovers go to the script's own parser), but any other command with leftovers exits 2. `_cmd_import` discovers importers once and passes the table down (`_auto_import_with_module(..., importers=...)`)
+- **Importer revisions and source hashes.** Every built-in importer declares an integer `IMPORTER_REVISION`; `_run_import_path` stamps `importer_version = "<name>@<rev>"` into provenance. `Database.conversation_unchanged` treats a stored older revision (or NULL, from before v8) or a differing `provenance.source_hash` (when supplied by the importer) as changed, so bumping the constant or editing a source file in place with the same size/timestamp triggers a re-import. When an importer sets `_provenance["keep_missing_messages"]` (`openai`, `agy`, `claude_code_full`, `codex_full`), `_keep_missing_messages` preserves stored messages absent from shorter snapshots, prevents truncated reads from downgrading untruncated stored messages, and keeps conversation timestamps monotonic. Parents (`_keep_stored_parent`): the incoming parent wins when it and the stored parent are both in the incoming read (so an importer fix can correct the tree, and a parent change counts as a change); the stored parent stays when the incoming parent is None or absent (truncated snapshot) or the stored parent is a message the source no longer delivers (openai layout /2 re-links around omitted nodes). A mix that would close a cycle reverts to the stored parents. A user plugin with no `IMPORTER_REVISION` keeps the plain timestamp/message-count check
 - `agy` reads Antigravity CLI transcripts under `<root>/brain/<uuid>/.system_generated/logs/{transcript_full.jsonl,transcript.jsonl}` (accepting root, `brain`, session/logs dirs, or a single transcript file; preferring `transcript_full.jsonl` and never importing both for one UUID). Reads optional `<root>/conversation_summaries.db` strictly read-only for titles, parent links (`metadata.parent_conversation_id` always kept; `parent_conversation_id` FK set when parent is present, parents ordered first), `agent_name`, `nesting_depth`, `project_id`, `workspace_uris`, and `step_count`. Preserves every valid line in original file order with stable unique IDs (disambiguating repeated/out-of-order `step_index` with `~N`), tool call arguments, media URIs (without fetching or copying assets), thinking, token counts, timestamps, source/type/status, and unknown fields (`metadata.extra`). Logs only counts, never payloads
 - **Source layouts are recognized by structure, never by client version.** An importer that reads several on-disk layouts picks the parser from the records' shape and records the layout in `_provenance["source_format"]`. Within a layout, unknown record types are counted and skipped, never fatal, so a client update adds a count to the import summary instead of breaking the daily backup
 - Claude Code conversations carry session context in metadata: `cwd` and `git_branch` (first seen: where the session started), `client_version` (last seen). Query with `json_extract(metadata, '$.cwd')`
 - Two Claude Code importers share `_claude_code_common.py`: `claude_code` (conversation_only, strips tool use/thinking) and `claude_code_full` (full fidelity). Both use `source="claude_code"`, differentiated by `importer_mode` metadata and provenance `source_type`
-- `codex_full` is `codex.import_path(path, full=True)`: same threads, ids and branches (the conversation-only messages are a subset), plus one message per record for `function_call`/`custom_tool_call` (assistant `tool_use`, id = `call_id`, `namespace` kept, string arguments parsed to a dict or kept as `{"arguments": raw}`, custom-tool text as `{"input": ...}`), their outputs (user-role `tool_result`), readable `reasoning` summaries (`thinking`; encrypted-only reasoning, ~99% of it, is counted) and `agent_message` (user-role, `metadata.agent_author`/`agent_recipient`; always inbound on record). Assistant messages keep `metadata.phase`. Agent messages never become the title. The daily backup imports it into `~/.memex/codex_full` (~940 MB for 388 threads in 2026-11; peak ~1.2 GB RSS, like `claude_code_full` it holds the whole import before saving)
+- `codex_full` is `codex.import_path(path, full=True)`: same threads, ids and branches (the conversation-only messages are a subset), plus one message per record for `function_call`/`custom_tool_call` (assistant `tool_use`, id = `call_id`, `namespace` kept, string arguments parsed to a dict or kept as `{"arguments": raw}`, custom-tool text as `{"input": ...}`), their outputs (user-role `tool_result`), readable `reasoning` summaries (`thinking`; encrypted-only reasoning, ~99% of it, is counted) and `agent_message` (user-role, `metadata.agent_author`/`agent_recipient`; always inbound on record). Assistant messages keep `metadata.phase`. Agent messages never become the title. The daily backup imports it into `~/.memex/codex_full` (about 20 GB for about 3,200 threads in 2026-12, once `.jsonl.zst` segments were read; like `claude_code_full` it holds the whole import before saving, and system memory use rose by about 20 GB during the codex_full phase of the 2026-12 daily runs). Lines are decoded with one module-level `JSONDecoder(strict=False)`; a `.jsonl.zst` header read while grouping rollouts is reused by `_load_segments`, so each compressed file spawns `zstd` twice (header, body)
 - `codex` imports only `response_item` messages (user/assistant). `event_msg` is a UI event stream that repeats the transcript (read only for its record of submitted user messages), and `developer` messages are instructions. A user text part is client-generated context when it has the block shape (optional heading line, `<name ...>` + newline, balanced `</name>` at the end: covers environment, AGENTS.md, plugin hints) AND, where the segment has a UI user stream, it is absent from it (so wrapped answers to agent questions stay). Records are streamed: rollout files reach 2 GB
 - `codex` split threads: a thread spanning several rollout files is one conversation. A later file's opening `session_meta` ordinal is a fork point (its records reuse ordinals with different content), so it becomes a branch parented on the last message before the fork; message ids are `<thread>:<segment session_meta timestamp>:o<ordinal>` (or `l<line>` without ordinals). Importing one file or a subdirectory still assembles each thread from every segment under the Codex home, so a partial import never replaces a thread with part of itself. One failing thread is logged and skipped, never fatal to the batch. `save_conversation` keeps an existing `parent_conversation_id` when the importer supplies NULL (parent file pruned). Subagent threads link to their parent via `parent_conversation_id` only when the parent is in the same import (FK); `metadata.parent_thread_id` always records it. Titles: `session_index.jsonl` name, else first human message, else `Subagent <nickname> (<role>)`
 - `openai` reads two layouts, told apart by structure: `openai-export/1` (one `conversations.json`, media as loose files) and `openai-export/2` (`export_manifest.json`, `conversations-NNN.json` shards, media as `<id>.dat` with original names in `conversation_asset_file_names.json`). Layout `/2` omits `system` and `tool` nodes and re-links the tree around them, so the importer sets `_provenance["keep_missing_messages"]`: `_save_convs` folds the stored copy in first, keeping stored messages the export lacks, their parents, and any content whose media was already copied. Without that a re-import deletes those messages (24,471 of them on the 2026-10 export). A platform export's `.zip` is unpacked to a temp dir by `_cmd_import`; arkiv bundles read their own zips

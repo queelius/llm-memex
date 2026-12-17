@@ -107,6 +107,10 @@ def _open_db(args, readonly=True):
         sys.exit(1)
 
 
+_DB_HELP = ("Database: a name from the config, or a directory path "
+            "(an unknown bare name is an error; use ./NAME to create one)")
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="llm-memex", description="Personal conversation knowledge base"
@@ -124,19 +128,22 @@ def main():
     imp.add_argument("--recursive", "-r", action="store_true",
                      help="Recursively import all detected files from a directory")
     imp.add_argument("--force", action="store_true",
-                     help="Re-import all conversations even if unchanged "
-                          "(REPLACE mode: cascades delete messages/tags/enrichments)")
+                     help="Re-import conversations even when they look "
+                          "unchanged, and let an arkiv bundle replace stored "
+                          "conversations. Messages are rewritten from the "
+                          "source; notes, tags, flags and enrichments are kept")
     imp.add_argument("--merge", action="store_true",
                      help="Merge into existing conversations without "
                           "clobbering enrichments or conversation metadata. "
-                          "Adds only new messages and tags via INSERT OR IGNORE. "
-                          "Use this when round-tripping annotations from an "
-                          "exported HTML bundle back to the primary DB.")
+                          "Adds only new conversations, messages, tags and "
+                          "notes. Use this to round-trip an arkiv bundle (or "
+                          "an HTML bundle's \"download arkiv\") into the "
+                          "database it came from.")
     imp.add_argument("--no-copy-assets", action="store_true",
                      help="Skip copying media assets into the database directory")
     imp.add_argument(
         "--db",
-        help="Database directory",
+        help=_DB_HELP,
         default=None,
     )
 
@@ -156,7 +163,7 @@ def main():
                           "(other formats ignore it)")
     exp.add_argument(
         "--db",
-        help="Database directory",
+        help=_DB_HELP,
         default=None,
     )
 
@@ -167,7 +174,7 @@ def main():
     show.add_argument("--raw", action="store_true", help="(deprecated, now always prints markdown)")
     show.add_argument(
         "--db",
-        help="Database directory",
+        help=_DB_HELP,
         default=None,
     )
 
@@ -182,7 +189,7 @@ def main():
     run_p.add_argument("--verbose", action="store_true", help="Verbose output")
     run_p.add_argument(
         "--db",
-        help="Database directory",
+        help=_DB_HELP,
         default=None,
     )
 

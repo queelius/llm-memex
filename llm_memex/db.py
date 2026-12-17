@@ -712,7 +712,10 @@ class Database:
 --   WHERE messages_fts MATCH 'search terms'
 --   LIMIT 20
 --
--- MATCH syntax: 'word1 word2' (OR), 'word1 AND word2', '"exact phrase"'
+-- MATCH syntax: 'word1 word2' matches rows with both words (implicit AND);
+--   'word1 OR word2' either; 'word1 NOT word2'; '"exact phrase"'; 'prefix*'.
+--   Wrap user text in double quotes ('"it''s"') so punctuation is not
+--   read as FTS5 syntax.
 
 -- ══ Boolean Timestamp Columns ══════════════════════════════════
 -- starred_at, pinned_at, archived_at are NULL (false) or DATETIME (true).

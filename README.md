@@ -78,7 +78,7 @@ llm-memex run enrich_trivial --apply
 | Markdown              | -      | Yes    | |
 | JSON                  | -      | Yes    | |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
-| Arkiv                 | -      | Yes    | Universal record format (JSONL + schema.yaml) |
+| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Re-import with `--merge`: a plain import refuses to replace conversations the database already has, since the bundle is text only |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
 
 ### Repeating an agent import
@@ -93,9 +93,11 @@ with no transcript cannot be reconstructed from a summary. Preserve the native
 files separately if you need a restorable archive.
 
 For Codex, import the archived_sessions directory separately to include
-archived-only threads. A partial import also looks for sibling segments of
-selected threads in both session trees. For very large collections, use smaller
-subdirectories to limit the number of threads held in memory at once.
+archived-only threads (`scripts/backup-agents.sh`, a proposed daily backup of
+every agent source, imports both roots). A partial import also looks for
+sibling segments of selected threads in both session trees. For very large
+collections, use smaller subdirectories to limit the number of threads held in
+memory at once.
 
 ## HTML Export
 
@@ -167,7 +169,7 @@ databases:
     path: ~/.memex/sandbox
 ```
 
-All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) to target a specific database. The `primary` database is used when no name is specified.
+All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) to target a specific database. The `primary` database is used when no name is specified. On the CLI, `--db` also takes a directory path; a bare name that is neither in the config nor an existing directory is an error (write `./name` to create a database in the current directory).
 
 ## MCP Tools
 
