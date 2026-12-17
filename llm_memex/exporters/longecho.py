@@ -1,7 +1,7 @@
 """Export the archive as a longecho folder: README, data/, text/, site/.
 
 Every part is built from one projected snapshot of the database (archived
-conversations and, under ``--no-notes``, notes already removed), one
+and sensitive conversations and, under ``--no-notes``, notes already removed), one
 conversation at a time, so nothing the HTML export keeps private can leak
 through a new part and a multi-gigabyte archive exports in bounded memory.
 The ``conversations`` argument the CLI may pass is ignored for the same reason.
@@ -49,6 +49,7 @@ from llm_memex.exporters._snapshot import (
     check_destination,
     copy_retained_assets,
     gzip_file,
+    report_left_out,
     take_snapshot,
 )
 from llm_memex.exporters.html_template import get_template
@@ -84,6 +85,9 @@ def export(conversations: Any, path: str, **kwargs) -> int:
         Keep notes (default True).
     include_archived : bool
         Keep archived conversations (default False).
+    include_sensitive : bool
+        Keep conversations and messages marked sensitive (default False).
+        How many were left out is printed to stderr.
     owner : str | None
         Name shown in the README ("an archive of <owner>").
     site_max_db_bytes, db_chunk_bytes : int
@@ -97,6 +101,7 @@ def export(conversations: Any, path: str, **kwargs) -> int:
     db_path = Path(db_path)
     include_notes = kwargs.get("include_notes", True)
     include_archived = kwargs.get("include_archived", False)
+    include_sensitive = kwargs.get("include_sensitive", False)
     owner = kwargs.get("owner")
     site_max_db_bytes = kwargs.get("site_max_db_bytes", SITE_MAX_DB_BYTES)
     db_chunk_bytes = kwargs.get("db_chunk_bytes", DB_CHUNK_BYTES)
@@ -121,6 +126,7 @@ def export(conversations: Any, path: str, **kwargs) -> int:
         count = _build(
             staging, db_path,
             include_notes=include_notes, include_archived=include_archived,
+            include_sensitive=include_sensitive,
             owner=owner, site_max_db_bytes=site_max_db_bytes,
             db_chunk_bytes=db_chunk_bytes,
         )
@@ -143,6 +149,7 @@ def _build(
     *,
     include_notes: bool,
     include_archived: bool,
+    include_sensitive: bool,
     owner: Any,
     site_max_db_bytes: int,
     db_chunk_bytes: int,
@@ -153,10 +160,11 @@ def _build(
     with tempfile.TemporaryDirectory(prefix="llm-memex-longecho-") as tmp:
         tmp_dir = Path(tmp)
         snapshot = tmp_dir / _SNAPSHOT_NAME
-        take_snapshot(
+        report = take_snapshot(
             db_path, snapshot, include_notes=include_notes,
-            include_archived=include_archived,
+            include_archived=include_archived, include_sensitive=include_sensitive,
         )
+        report_left_out(report)
         entries: List[IndexEntry] = []
         with Database(str(tmp_dir), readonly=True) as snap_db:
             schema_ddl = snap_db.get_schema()
@@ -193,6 +201,7 @@ def _build(
         owner=owner,
         include_notes=include_notes,
         include_archived=include_archived,
+        include_sensitive=include_sensitive,
         site_has_data=chunks > 0,
         exported_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         **facts,

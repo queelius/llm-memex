@@ -1,5 +1,26 @@
-"""Add, list, search, and delete marginalia notes on conversations and messages."""
+"""Add, list, search, and delete marginalia notes on conversations and messages.
+
+Notes and conversations are shown with their full ids, which is what
+``--conv`` and ``delete`` take. A missing argument exits with status 2; a
+conversation, message or note that does not exist exits with status 1.
+"""
 from __future__ import annotations
+
+import sqlite3
+import sys
+
+USAGE_ERROR = 2
+NOT_FOUND = 1
+
+
+def _fail(message: str, status: int) -> None:
+    """Report *message* on stderr and exit with *status*."""
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(status)
+
+
+def _exists(db, sql: str, params: tuple) -> bool:
+    return bool(db.execute_sql(sql, params))
 
 
 def register_args(parser):
@@ -36,52 +57,67 @@ def run(db, args, apply=False):
         return _search(db, args)
     elif action == "delete":
         return _delete(db, args, apply)
-    else:
-        print("Error: specify an action: add, list, search, or delete.")
-        return {"error": "missing action"}
+    _fail("specify an action: add, list, search, or delete.", USAGE_ERROR)
+
+
+def _check_target(db, conv_id, msg_id) -> None:
+    """Exit unless the conversation (and message, when given) exists."""
+    if not _exists(db, "SELECT 1 FROM conversations WHERE id = ?", (conv_id,)):
+        _fail(f"conversation {conv_id} not found.", NOT_FOUND)
+    if msg_id is not None and not _exists(
+        db, "SELECT 1 FROM messages WHERE conversation_id = ? AND id = ?",
+        (conv_id, msg_id),
+    ):
+        _fail(f"message {msg_id} not found in conversation {conv_id}.", NOT_FOUND)
 
 
 def _add(db, args, apply):
     if not args.conv:
-        print("Error: --conv is required for add.")
-        return {"error": "missing --conv"}
+        _fail("--conv is required for add.", USAGE_ERROR)
 
     text = " ".join(args.rest) if args.rest else ""
     if not text:
-        print("Error: note text is required.")
-        return {"error": "missing text"}
+        _fail("note text is required.", USAGE_ERROR)
+
+    _check_target(db, args.conv, args.msg)
 
     if not apply:
         target = f"msg {args.msg}" if args.msg else "conversation"
-        print(f"[DRY] Would add note to conv {args.conv[:12]}... ({target}):")
+        print(f"[DRY] Would add note to conv {args.conv} ({target}):")
         print(f"  {text!r}")
         print("\nRe-run with --apply to write.")
         return {"action": "add", "applied": False}
 
-    note_id = db.add_note(
-        conversation_id=args.conv,
-        message_id=args.msg,
-        text=text,
-    )
+    try:
+        note_id = db.add_note(
+            conversation_id=args.conv,
+            message_id=args.msg,
+            text=text,
+        )
+    except (ValueError, sqlite3.IntegrityError) as e:
+        _fail(f"could not add the note: {e}", NOT_FOUND)
     target = "message" if args.msg else "conversation"
-    print(f"Added {target} note {note_id} to conv {args.conv[:12]}...")
+    print(f"Added {target} note {note_id} to conv {args.conv}")
     return {"action": "add", "applied": True, "note_id": note_id}
 
 
 def _list(db, args):
     if not args.conv:
-        print("Error: --conv is required for list.")
-        return {"error": "missing --conv"}
+        _fail("--conv is required for list.", USAGE_ERROR)
 
     notes = db.get_notes(conversation_id=args.conv, message_id=args.msg)
     if not notes:
+        # A missing target is an error, not an empty list. Checked only when
+        # nothing matched, so notes on a message a re-import dropped stay
+        # listable by --msg.
+        _check_target(db, args.conv, args.msg)
         print("No notes found.")
         return {"action": "list", "count": 0}
 
     for n in notes:
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
         ts = n["created_at"]
-        print(f"  [{n['id'][:12]}...] ({target}) {ts}: {n['text']}")
+        print(f"  [{n['id']}] ({target}) {ts}: {n['text']}")
 
     print(f"\n{len(notes)} note(s).")
     return {"action": "list", "count": len(notes)}
@@ -90,8 +126,7 @@ def _list(db, args):
 def _search(db, args):
     query = " ".join(args.rest) if args.rest else ""
     if not query:
-        print("Error: search query is required.")
-        return {"error": "missing query"}
+        _fail("search query is required.", USAGE_ERROR)
 
     limit = getattr(args, "limit", 50)
     results = db.search_notes(query, limit=limit)
@@ -100,9 +135,9 @@ def _search(db, args):
         return {"action": "search", "count": 0}
 
     for n in results:
-        conv_short = (n["conversation_id"] or "???")[:12]
+        conv = n["conversation_id"] or "(conversation deleted)"
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
-        print(f"  [{n['id'][:12]}...] conv {conv_short}... ({target}): {n['text']}")
+        print(f"  [{n['id']}] conv {conv} ({target}): {n['text']}")
 
     print(f"\n{len(results)} result(s).")
     return {"action": "search", "count": len(results)}
@@ -111,17 +146,17 @@ def _search(db, args):
 def _delete(db, args, apply):
     note_id = args.rest[0] if args.rest else None
     if not note_id:
-        print("Error: note id is required for delete.")
-        return {"error": "missing note_id"}
+        _fail("note id is required for delete.", USAGE_ERROR)
+
+    if not _exists(db, "SELECT 1 FROM notes WHERE id = ?", (note_id,)):
+        _fail(f"note {note_id} not found (use the full id `note list` shows).",
+              NOT_FOUND)
 
     if not apply:
         print(f"[DRY] Would delete note {note_id}.")
         print("\nRe-run with --apply to write.")
         return {"action": "delete", "applied": False}
 
-    deleted = db.delete_note(note_id)
-    if deleted:
-        print(f"Deleted note {note_id}.")
-    else:
-        print(f"Note {note_id} not found.")
-    return {"action": "delete", "applied": True, "deleted": deleted}
+    db.delete_note(note_id)
+    print(f"Deleted note {note_id}.")
+    return {"action": "delete", "applied": True, "deleted": True}

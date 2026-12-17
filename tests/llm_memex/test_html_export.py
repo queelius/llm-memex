@@ -1,5 +1,6 @@
 """Tests for HTML SPA template."""
 
+import pytest
 from llm_memex.exporters.html_template import get_template
 
 
@@ -587,9 +588,11 @@ class TestXssSafety:
         assert 'data-action="delete-note"' in html
 
     def test_db_param_rejects_cross_origin(self):
-        """?db= must only accept same-origin relative paths, not arbitrary URLs (HTML-4)."""
+        """?db= must stay on the page's own origin (HTML-4, llm-B7). The
+        behaviour is exercised in Node by test_html_viewer_js.py."""
         html = get_template()
-        assert 'dbParam.slice(0, 2) !== "//"' in html
+        assert "function sameOriginDbUrl(value)" in html
+        assert "u.origin === here.origin" in html
 
     def test_external_links_have_noopener(self):
         """target=_blank links must carry rel=noopener noreferrer (HTML-5)."""
@@ -1130,6 +1133,48 @@ class TestHtmlExporter:
         assert "dead" not in ids, "archived conversation leaked into bundle"
         assert "dead" not in msg_convs
 
+    def test_export_excludes_sensitive_by_default(self, tmp_path, capsys):
+        """llm-B5: a conversation marked sensitive (and its subagent
+        threads) never ships in a published bundle unless asked for."""
+        import gzip as _gz
+        from llm_memex.db import Database
+        from llm_memex.exporters.html import export
+
+        db_dir = tmp_path / "db"
+        live = _make_conv(conv_id="live", title="Live")
+        secret = _make_conv(conv_id="secret", title="SENSITIVE-TITLE-MARKER")
+        child = _make_conv(conv_id="secret-sub", title="SENSITIVE-CHILD-MARKER")
+        child.parent_conversation_id = "secret"
+        with Database(str(db_dir)) as db:
+            for conv in (live, secret, child):
+                db.save_conversation(conv)
+            db.update_conversation("secret", sensitive=True)
+            # A message marked sensitive in a kept conversation, with a note
+            # quoting it: the note must go with the message's content.
+            db.execute_sql("UPDATE messages SET sensitive = 1 "
+                           "WHERE conversation_id = 'live' AND id = 'm1'")
+            db.add_note(conversation_id="live", message_id="m1",
+                        text="NOTE-QUOTING-SENSITIVE-MSG")
+
+        out_dir = tmp_path / "site"
+        # The count is what the bundle holds: "live" only.
+        assert export([], str(out_dir), db_path=str(db_dir / "conversations.db")) == 1
+        raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
+        assert b"SENSITIVE-TITLE-MARKER" not in raw
+        assert b"SENSITIVE-CHILD-MARKER" not in raw
+        assert b"NOTE-QUOTING-SENSITIVE-MSG" not in raw
+        assert b"Live" in raw
+        err = capsys.readouterr().err
+        assert "Left out 2 conversation(s) marked sensitive" in err
+        assert "Left out 1 note(s) on messages marked sensitive" in err
+
+        assert export([], str(out_dir), db_path=str(db_dir / "conversations.db"),
+                      include_sensitive=True) == 3
+        raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
+        assert b"SENSITIVE-TITLE-MARKER" in raw
+        assert b"NOTE-QUOTING-SENSITIVE-MSG" in raw
+        assert "sensitive" not in capsys.readouterr().err
+
     def test_export_include_archived_opt_in(self, tmp_path):
         """--include-archived keeps soft-deleted conversations in the copy."""
         from datetime import datetime
@@ -1201,9 +1246,10 @@ class TestHtmlExporter:
         conn.close()
         assert n == 0 and leaked == 0, "redaction-undo plaintext leaked into the export"
 
-    def test_export_no_notes_drops_notes_table(self, tmp_path):
-        """--no-notes (include_notes=False) must drop the notes table so
-        private marginalia never ship in a published bundle (finding B5)."""
+    def test_export_no_notes_empties_notes_table(self, tmp_path):
+        """--no-notes (include_notes=False) must keep private marginalia out
+        of a published bundle (finding B5). The empty table stays so the
+        viewer can still save notes and download arkiv (llm-B9)."""
         import sqlite3 as _sqlite3
         from llm_memex.db import Database
         from llm_memex.exporters.html import export
@@ -1228,10 +1274,12 @@ class TestHtmlExporter:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
+            rows = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
         finally:
             conn.close()
-        assert "notes" not in tables, "notes table leaked into a --no-notes export"
+        assert "notes" in tables and rows == 0
         assert "notes_fts" not in tables
+        assert b"PRIVATE-NOTE-MARKER" not in (out_dir / "conversations.db").read_bytes()
 
     def test_export_default_keeps_notes_table(self, tmp_path):
         """Default export (include_notes implied true) retains marginalia."""
@@ -1327,17 +1375,103 @@ class TestHtmlExporter:
         (assets_dir / "new.png").write_bytes(b"new")
 
         out_dir = tmp_path / "site"
-        out_dir.mkdir()
-        # Pre-existing dest assets with a stale file
-        dest_assets = out_dir / "assets"
-        dest_assets.mkdir()
-        (dest_assets / "old.png").write_bytes(b"old")
-
         db_path = str(db_dir / "conversations.db")
+        # A previous export, whose assets/ holds a file no longer referenced
+        export([_make_conv()], str(out_dir), db_path=db_path)
+        (out_dir / "assets" / "old.png").write_bytes(b"old")
+
         export([_make_conv()], str(out_dir), db_path=db_path)
 
         assert (out_dir / "assets" / "new.png").exists()
         assert not (out_dir / "assets" / "old.png").exists()
+
+    @staticmethod
+    def _source_db(tmp_path):
+        from llm_memex.db import Database
+
+        db_dir = tmp_path / "db"
+        with Database(str(db_dir)) as db:
+            db.save_conversation(_make_conv())
+        return str(db_dir / "conversations.db")
+
+    def test_export_refuses_a_foreign_site(self, tmp_path):
+        """llm-B8: exporting into someone's site silently replaced its
+        index.html and deleted its assets/ tree."""
+        from llm_memex.exporters.html import export
+
+        site = tmp_path / "mysite"
+        (site / "assets" / "css").mkdir(parents=True)
+        (site / "assets" / "css" / "site.css").write_text("body {}")
+        (site / "index.html").write_text("<html><title>My site</title></html>")
+        before = sorted(p.relative_to(site).as_posix() for p in site.rglob("*"))
+        with pytest.raises(ValueError, match="does not hold an llm-memex HTML export"):
+            export([], str(site), db_path=self._source_db(tmp_path))
+        assert sorted(p.relative_to(site).as_posix() for p in site.rglob("*")) == before
+        assert (site / "assets" / "css" / "site.css").read_text() == "body {}"
+        assert "My site" in (site / "index.html").read_text()
+
+    @pytest.mark.parametrize("stray", ["notes.txt", "assets"])
+    def test_export_refuses_a_non_empty_folder_without_a_viewer(self, tmp_path, stray):
+        from llm_memex.exporters.html import export
+
+        out = tmp_path / "out"
+        out.mkdir()
+        if stray == "assets":
+            (out / "assets").mkdir()
+            (out / "assets" / "keep.png").write_bytes(b"keep")
+        else:
+            (out / stray).write_text("keep")
+        with pytest.raises(ValueError, match="not empty"):
+            export([], str(out), db_path=self._source_db(tmp_path))
+        assert not (out / "index.html").exists()
+
+    def test_export_over_a_previous_export_keeps_other_files(self, tmp_path):
+        """A previous export (no marker; the viewer page plus its database)
+        is refreshed in place, and files beside it, such as a CNAME, stay."""
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source)
+        (out / "CNAME").write_text("archive.example")
+        export([], str(out), db_path=source)
+        assert (out / "CNAME").read_text() == "archive.example"
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_over_a_legacy_raw_db_export(self, tmp_path):
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source, compress_db=False)
+        assert (out / "conversations.db").is_file()
+        export([], str(out), db_path=source)
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_over_a_failed_export(self, tmp_path):
+        """A run that died after writing the page but before the database
+        left only the export's own names; the next run may finish it."""
+        from llm_memex.exporters.html import export
+
+        out = tmp_path / "out"
+        export([], str(out))  # page and sql.js only
+        assert not (out / "conversations.db.gz").exists()
+        export([], str(out), db_path=self._source_db(tmp_path))
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_refuses_symlinked_bundle_names(self, tmp_path):
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source)
+        elsewhere = tmp_path / "elsewhere.html"
+        elsewhere.write_text("not ours")
+        (out / "index.html").unlink()
+        (out / "index.html").symlink_to(elsewhere)
+        with pytest.raises(ValueError, match="symbolic link"):
+            export([], str(out), db_path=source)
+        assert elsewhere.read_text() == "not ours"
 
     def test_export_vendors_sql_js(self, tmp_path):
         """sql-wasm.js and sql-wasm.wasm are shipped alongside index.html."""

@@ -1,6 +1,7 @@
 """Export conversations as Markdown."""
 from typing import Dict, List
 
+from llm_memex.exporters._snapshot import report_sensitive_kept
 from llm_memex.models import Conversation
 
 
@@ -18,6 +19,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         Database instance for querying notes.
     """
     include_notes = kwargs.get("include_notes", True)
+    conversations = list(conversations)
+    report_sensitive_kept(conversations, "markdown")
     db = kwargs.get("db")
 
     lines: List[str] = []

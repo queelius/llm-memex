@@ -74,6 +74,7 @@ class ArchiveSummary:
     include_archived: bool
     site_has_data: bool  # False when the database was too large for the viewer
     exported_at: str  # ISO 8601
+    include_sensitive: bool = False
 
 
 def _version() -> str:
@@ -277,6 +278,14 @@ def _root_body(summary: ArchiveSummary) -> str:
     else:
         add("- Archived conversations (ones the owner had set aside) are left out "
             "and appear nowhere in this folder, including the counts above.")
+    if summary.include_sensitive:
+        add("- Conversations and messages marked sensitive are included, because "
+            "the export was asked to keep them.")
+    else:
+        add("- Conversations the owner marked sensitive are left out, like "
+            "archived ones. Messages marked sensitive keep their place in a "
+            "conversation, but their content and any notes on them are left "
+            "out.")
     if summary.include_notes:
         add("- Notes the owner attached to conversations are included. You will "
             "find them as quoted notes in the `text/` files and in the "

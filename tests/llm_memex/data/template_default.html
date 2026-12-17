@@ -1160,7 +1160,7 @@ html, body {
     <div class="settings-divider"></div>
     <div class="settings-field">
       <label>Round-trip</label>
-      <p class="settings-help">Download your archive as arkiv JSONL (gzipped). Feed the file to <code>llm-memex import</code> to merge annotations and chat continuations back into your primary DB.</p>
+      <p class="settings-help">Download your archive as arkiv JSONL (gzipped). Merge it back into your primary DB with <code>llm-memex import &lt;file&gt; --merge</code> to keep your annotations and chat continuations.</p>
       <button class="btn" id="download-arkiv-btn" onclick="downloadArkiv()">download archive (.jsonl.gz)</button>
       <button class="btn" onclick="downloadDb()" style="margin-left: 8px;">download raw .db</button>
     </div>
@@ -1244,16 +1244,16 @@ async function initApp() {
   var urlParams = new URLSearchParams(window.location.search);
   var dbParam = urlParams.get("db");
 
-  // Only honor a same-origin relative ?db= path. Reject absolute or
-  // protocol-relative URLs so a crafted link cannot load an attacker-
-  // controlled database into this trusted origin.
-  var dbParamSafe = dbParam && !/^[a-z][a-z0-9+.\-]*:/i.test(dbParam) && dbParam.slice(0, 2) !== "//";
-  if (dbParam && !dbParamSafe) {
-    console.warn("Ignoring ?db= with a non-relative URL (same-origin only):", dbParam);
+  // Only honor a ?db= that stays on this page's own origin, so a crafted
+  // link cannot load an attacker-controlled database into this trusted
+  // origin (where the reader's API key lives in localStorage).
+  var dbUrl = sameOriginDbUrl(dbParam);
+  if (dbParam && !dbUrl) {
+    console.warn("Ignoring ?db= that leaves this site (same-origin only):", dbParam);
   }
-  if (dbParamSafe) {
+  if (dbUrl) {
     try {
-      var buf = await fetchDb(dbParam);
+      var buf = await fetchDb(dbUrl);
       db = new SQL.Database(new Uint8Array(buf));
       onDbLoaded();
       return;
@@ -1282,6 +1282,26 @@ async function initApp() {
 
   // 4. Fall back to file picker
   showFilePicker(SQL);
+}
+
+/**
+ * Resolve a ?db= value against this page and return the absolute URL
+ * only when it stays on this page's own origin (for a file:// page:
+ * another local file). The URL parser is the one fetch() uses, so
+ * leading whitespace, tabs and backslashes cannot smuggle in another
+ * host; data: and other opaque URLs are refused.
+ * @param {string|null} value - the raw ?db= parameter
+ * @returns {string|null}
+ */
+function sameOriginDbUrl(value) {
+  if (!value) return null;
+  var here = window.location;
+  var u;
+  try { u = new URL(value, here.href); } catch (e) { return null; }
+  if (here.protocol === "file:") {
+    return (u.protocol === "file:" && u.host === "") ? u.href : null;
+  }
+  return (u.origin !== "null" && u.origin === here.origin) ? u.href : null;
 }
 
 /**
@@ -1426,6 +1446,7 @@ function onDbLoaded() {
     hashWired = true;
   }
 
+  ensureNotesTable();
   wireNoteDelegation();
 
   /* Initial route: if URL has a hash, honor it; otherwise show home. */
@@ -2462,6 +2483,28 @@ function goHome() {
 /* Notes cache: { conversation_id: [note, ...] } */
 var notesCache = {};
 
+/** Make sure the loaded database has a notes table, so saving a note
+  * and downloading arkiv work on every archive: a --no-notes bundle
+  * from before notes were kept as an empty table, or a pre-notes DB
+  * opened from disk. Only the in-memory copy changes. */
+function ensureNotesTable() {
+  try {
+    db.run(
+      "CREATE TABLE IF NOT EXISTS notes ("
+      + " id TEXT PRIMARY KEY,"
+      + " target_kind TEXT NOT NULL CHECK (target_kind IN ('message', 'conversation')),"
+      + " conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,"
+      + " message_id TEXT, text TEXT NOT NULL,"
+      + " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,"
+      + " kind TEXT NOT NULL DEFAULT 'freeform',"
+      + " anchor_start INTEGER, anchor_end INTEGER, anchor_hash TEXT,"
+      + " parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE)"
+    );
+  } catch (e) {
+    console.warn("could not create the notes table:", e.message);
+  }
+}
+
 function loadNotesForConversation(convId) {
   try {
     var rows = query("SELECT id, target_kind, conversation_id, message_id, text, created_at, updated_at FROM notes WHERE conversation_id = ?", [convId]);
@@ -3265,6 +3308,12 @@ function _extractMsgText(contentJson) {
   }
 }
 
+/** Rows of a notes query, or none when the database has no notes table:
+  * a missing table must not cost the reader the whole download. */
+function _queryNotes(sql) {
+  try { return query(sql); } catch (e) { return []; }
+}
+
 /** Build one arkiv record per text-bearing message. Record shape matches
   * llm_memex/exporters/arkiv_export.py exactly so the Python importer
   * accepts the output without any special-case code. */
@@ -3284,15 +3333,20 @@ function _buildArkivRecords() {
       tags: c.tags_joined ? c.tags_joined.split("\u0001") : []
     };
   }
-  /* Message-level notes grouped by message_id for inline attachment. */
-  var noteRows = query(
-    "SELECT id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
+  /* Message-level notes grouped by (conversation_id, message_id) for
+     inline attachment. Message ids are unique only within a
+     conversation (several importers number them msg_0, msg_1, ...),
+     so the message id alone would hand a note to every conversation
+     that shares it. */
+  var noteRows = _queryNotes(
+    "SELECT id, conversation_id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
   );
   var notesByMsg = {};
   for (var ni = 0; ni < noteRows.length; ni++) {
     var nr = noteRows[ni];
-    if (!notesByMsg[nr.message_id]) notesByMsg[nr.message_id] = [];
-    notesByMsg[nr.message_id].push({ id: nr.id, text: nr.text });
+    var nkey = nr.conversation_id + "\u0001" + nr.message_id;
+    if (!notesByMsg[nkey]) notesByMsg[nkey] = [];
+    notesByMsg[nkey].push({ id: nr.id, text: nr.text });
   }
   var msgs = query(
     "SELECT conversation_id, id, role, content, model, created_at FROM messages ORDER BY conversation_id, created_at"
@@ -3316,7 +3370,7 @@ function _buildArkivRecords() {
     else if (conv.model) meta.model = conv.model;
     meta.message_id = msg.id;
     if (conv.tags && conv.tags.length) meta.tags = conv.tags;
-    var notes = notesByMsg[msg.id];
+    var notes = notesByMsg[msg.conversation_id + "\u0001" + msg.id];
     if (notes && notes.length) meta.notes = notes;
     records.push({
       mimetype: "text/plain",
@@ -3329,7 +3383,7 @@ function _buildArkivRecords() {
      is off (the message input box saves a conversation note). Emit
      one carrier record per conversation so they round-trip; mirrors
      arkiv_export._build_records on the Python side. */
-  var convNoteRows = query(
+  var convNoteRows = _queryNotes(
     "SELECT id, conversation_id, text FROM notes WHERE target_kind = 'conversation'"
   );
   var convNotesById = {};
@@ -3366,7 +3420,7 @@ async function _gzipBytes(bytes) {
 
 /** Export all conversations as arkiv JSONL, gzipped, and trigger a
   * browser download. The resulting .jsonl.gz is consumable by
-  * `llm-memex import ... --format arkiv` for the round-trip. */
+  * `llm-memex import <file> --merge` for the round-trip. */
 async function downloadArkiv() {
   if (!db) return;
   var btn = document.getElementById("download-arkiv-btn");

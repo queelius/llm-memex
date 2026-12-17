@@ -78,7 +78,7 @@ llm-memex run enrich_trivial --apply
 | Markdown              | -      | Yes    | |
 | JSON                  | -      | Yes    | |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
-| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Re-import with `--merge`: a plain import refuses to replace conversations the database already has, since the bundle is text only |
+| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange; re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
 
 ### Repeating an agent import
@@ -99,15 +99,31 @@ sibling segments of selected threads in both session trees. For very large
 collections, use smaller subdirectories to limit the number of threads held in
 memory at once.
 
+## Arkiv round trip
+
+An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download archive" button) keeps only the text of each message, as a linear chain. It has no tool calls, thinking, media, branches, flags or provenance. To bring notes and new messages from a bundle back into a database that already holds those conversations, always merge:
+
+```bash
+llm-memex import llm-memex-2026-12-17.jsonl.gz --merge
+```
+
+`--merge` adds what is new and leaves everything the database already holds in place. The bundle's own `README.md` says the same. Without `--merge`, the import refuses before writing anything when any of the bundle's conversations already exist; `--force` replaces them with the bundle's text-only copy on purpose.
+
 ## HTML Export
 
 The HTML exporter builds a self-contained single-page app that loads the SQLite database client-side via sql.js (Wasm). Features:
 
 - **Light/dark mode**: follows OS preference with a manual toggle
-- **Full browser UI**: conversation list, search, filter by source/tag, timeline sparkline
-- **Librarian chat**: ask questions about your archive. An LLM queries the database via Anthropic tool use, using the `metafunctor-edge` proxy by default (no API key required). You can also configure a direct Anthropic endpoint.
-- **Per-conversation resume chat**: continue an existing conversation
+- **Full browser UI**: conversation list, search, filter by source/tag
+- **Librarian chat**: ask questions about your archive; an LLM queries the database through tool use. Chat is off until the reader enters an endpoint and API key in Settings. The page ships no default endpoint and never authenticates on the author's behalf.
+- **Per-conversation resume chat**: continue an existing conversation (same Settings gate)
 - **Marginalia**: annotate messages and conversations with free-form notes, inline in the browser
+
+Treat an exported bundle as public. By default it leaves out archived conversations (`--include-archived` keeps them), conversations marked sensitive and their subagent threads, the content of messages marked sensitive and the notes on them, redaction-undo copies and the search index; `--no-notes` empties the notes table. The export prints how many sensitive rows it left out; `--include-sensitive` keeps them.
+
+The destination must be missing, empty, or a previous HTML export (its viewer page beside `conversations.db.gz`). Anything else is refused before a file is written, so an export cannot overwrite a site's `index.html` or replace its `assets/`. Files you add beside an export, such as a `CNAME`, are kept.
+
+The viewer honors `?db=<path>` only for a database on its own origin (or, opened from disk, another local file).
 
 ## longecho archive
 
@@ -127,7 +143,7 @@ The folder holds:
 
 The viewer loads the whole database into the browser, so it is limited to archives whose database is at most 1 GiB. A larger archive still gets `data/` and `text/`, just no viewer database.
 
-Archived conversations (unless `--include-archived`) and notes (under `--no-notes`) are left out of every part.
+Archived conversations (unless `--include-archived`), conversations marked sensitive (with their subagent threads), the content of messages marked sensitive and the notes on them, and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out.
 
 Exporting again into the same folder is safe. Only the files the previous export listed in `SHA256SUMS` are replaced or removed; files you added by hand are kept, except under `data/arkiv/` and `data/assets/`, which the export rewrites whole: there it stops before changing anything and asks you to move them out. A folder that this command did not write (no `generator: llm-memex longecho` stamp in its `README.md`) is refused and left untouched. Every refusal happens before anything is deleted, so the previous export stays as it was. If an export fails partway (a full disk, Ctrl-C), run it again: it replaces what the failed run left.
 
@@ -145,6 +161,8 @@ llm-memex run note search "turning point"
 llm-memex run note delete <note_id> --apply
 ```
 
+`note list` and `note search` print full note ids, which `note delete` takes. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
+
 Notes are included in exports by default. Use `--no-notes` to strip them:
 
 ```bash
@@ -152,7 +170,7 @@ llm-memex export ./public --format html              # includes notes
 llm-memex export ./public --format html --no-notes   # strips notes
 ```
 
-In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB.
+A `--no-notes` bundle keeps an empty notes table, so its readers can still add notes. In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB or the arkiv archive.
 
 ## Multi-Database Config
 
@@ -173,14 +191,17 @@ All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) t
 
 ## MCP Tools
 
-When running as an MCP server, llm-memex exposes 6 tools:
+When running as an MCP server, llm-memex exposes 7 tools:
 
-- `execute_sql`: Primary read interface. All queries via SQL (read-only by default).
-- `get_conversation`: Tree-aware retrieval + export (metadata, messages, markdown/JSON).
-- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids) and optional full messages.
+- `get_record_kinds`: The record kinds this archive resolves (`llm-memex://conversation/<id>`), for the memex federation.
+- `execute_sql`: Primary read interface. All queries via SQL (read-only by default). At most 10,000 rows and about 4 MB per result, and a query is stopped after 30 s; BLOB values come back as `{"$blob": <length>}`.
+- `get_conversation`: Tree-aware retrieval + export (metadata, messages along a path with `offset`/`limit`, `format` = `markdown` or `json`).
+- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids, starred, pinned) and optional full messages. Returns a page, `{conversations, has_more, next_offset}`: `limit` defaults to the number of `ids` (else 20) and is clamped to 1..200 (1..20 with `include_messages`); pass `offset=next_offset` for the next page. With `include_messages`, each conversation carries at most 200 messages and 256 KiB of message content; `messages_truncated` marks a cut, and `get_conversation` reads the rest.
 - `update_conversations`: Modify properties, tags, and enrichments (bulk).
-- `append_message`: Add messages to conversation trees.
+- `append_message`: Add messages to conversation trees (role `user`, `assistant`, `system` or `tool`; content a list of typed blocks).
 - `add_note`: Annotate a message or conversation with a free-form text note.
+
+Every tool carries `readOnlyHint`, `destructiveHint` and `openWorldHint` annotations, and errors never include host paths.
 
 Resources: `llm-memex://schema` (DDL + query patterns), `llm-memex://databases` (multi-db discovery + stats).
 

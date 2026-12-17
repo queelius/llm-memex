@@ -4,6 +4,9 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+import contextlib
+import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -489,6 +492,70 @@ def _fetch(cursor: sqlite3.Cursor, max_rows: Optional[int]) -> List[Dict[str, An
     return cursor.fetchall()
 
 
+class QueryLimitError(Exception):
+    """Agent SQL stopped by its time or size bound (see execute_agent_sql)."""
+
+
+# The progress handler runs every this many SQLite VM instructions: often
+# enough to stop within milliseconds, rarely enough to cost nothing.
+_PROGRESS_STEPS = 10_000
+
+
+@contextmanager
+def _deadline(conn: sqlite3.Connection, seconds: Optional[float]):
+    """Interrupt any statement on *conn* still running *seconds* from now.
+
+    Yields a callable that tells whether the deadline fired. A progress
+    handler is the only way to stop a statement from Python: control stays
+    inside SQLite, so a signal handler would not run until it returned."""
+    if seconds is None:
+        yield lambda: False
+        return
+    end = time.monotonic() + seconds
+    fired = False
+
+    def handler() -> int:
+        nonlocal fired
+        if time.monotonic() > end:
+            fired = True
+            return 1  # non-zero interrupts the statement
+        return 0
+
+    conn.set_progress_handler(handler, _PROGRESS_STEPS)
+    try:
+        yield lambda: fired
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
+def _value_size(value: Any) -> int:
+    """Rough size of a value once in a JSON response."""
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return 16  # sent as {"$blob": <length>}, not as the bytes
+    return 8
+
+
+def _fetch_within(cursor: sqlite3.Cursor, max_rows: Optional[int],
+                  max_bytes: int) -> List[Dict[str, Any]]:
+    """Fetch rows as _fetch does, raising QueryLimitError once their
+    estimated JSON size passes *max_bytes*."""
+    rows: List[Dict[str, Any]] = []
+    used = 0
+    for row in cursor:
+        used += sum(len(k) + _value_size(v) + 6 for k, v in row.items())
+        if used > max_bytes:
+            raise QueryLimitError(
+                f"Query result is larger than {max_bytes} bytes; select fewer "
+                "columns or rows (LIMIT, or substr() on long text)."
+            )
+        rows.append(row)
+        if max_rows is not None and len(rows) >= max_rows:
+            break
+    return rows
+
+
 class Database:
     def __init__(self, path: str, readonly: bool = False):
         if path == ":memory:":
@@ -635,7 +702,9 @@ class Database:
 
     def execute_agent_sql(self, sql: str, params: tuple = (),
                           max_rows: Optional[int] = None, *,
-                          allow_writes: bool = False) -> List[Dict[str, Any]]:
+                          allow_writes: bool = False,
+                          timeout: Optional[float] = None,
+                          max_bytes: Optional[int] = None) -> List[Dict[str, Any]]:
         """Run SQL supplied by an MCP client rather than by llm-memex itself.
 
         Unless *allow_writes* (the ``sql_write`` setting), it runs on a
@@ -644,11 +713,37 @@ class Database:
         writable database, and it stops agent SQL from changing the main
         connection's state (``PRAGMA foreign_keys=OFF``, say) that those
         structured writes then run under.
+
+        *timeout* (seconds) interrupts a statement, fetching included, that
+        runs longer; *max_bytes* stops a result whose estimated JSON size is
+        larger. Either raises QueryLimitError. An interrupted write is rolled
+        back.
         """
-        if allow_writes and not self.readonly:
-            return self.execute_sql(sql, params, max_rows)
-        cursor = self._agent_connection().execute(sql, params)
-        return [] if cursor.description is None else _fetch(cursor, max_rows)
+        writing = allow_writes and not self.readonly
+        conn = self.conn if writing else self._agent_connection()
+        with _deadline(conn, timeout) as expired:
+            try:
+                cursor = conn.execute(sql, params)
+                # Closed when done, so a result cut short by max_rows or
+                # max_bytes does not keep its read snapshot open.
+                with contextlib.closing(cursor):
+                    if cursor.description is None:
+                        if writing:
+                            conn.commit()
+                        return []
+                    if max_bytes is None:
+                        return _fetch(cursor, max_rows)
+                    return _fetch_within(cursor, max_rows, max_bytes)
+            except sqlite3.OperationalError as e:
+                if not expired():
+                    raise
+                if conn.in_transaction:
+                    conn.rollback()
+                raise QueryLimitError(
+                    f"Query stopped after {timeout:g} s; narrow it (an FTS "
+                    "MATCH instead of LIKE over message text, a LIMIT, or "
+                    "fewer joins)."
+                ) from e
 
     def _agent_connection(self) -> sqlite3.Connection:
         if self.readonly:

@@ -158,6 +158,11 @@ def main():
                      help="Include soft-deleted (archived) conversations in the "
                           "export (every format, HTML and longecho included, "
                           "excludes them by default)")
+    exp.add_argument("--include-sensitive", action="store_true",
+                     help="Keep conversations and messages marked sensitive "
+                          "(and notes on them) in an html or longecho export, "
+                          "which leave them out by default. arkiv, json and "
+                          "markdown always keep them")
     exp.add_argument("--owner", default=None, metavar="NAME",
                      help="Name shown in a longecho archive's README "
                           "(other formats ignore it)")
@@ -1057,6 +1062,7 @@ def _cmd_export(args):
 
     include_notes = not getattr(args, "no_notes", False)
     include_archived = getattr(args, "include_archived", False)
+    include_sensitive = getattr(args, "include_sensitive", False)
 
     owner = getattr(args, "owner", None)
 
@@ -1071,6 +1077,7 @@ def _cmd_export(args):
                     db=db,
                     include_notes=include_notes,
                     include_archived=include_archived,
+                    include_sensitive=include_sensitive,
                     owner=owner,
                 )
             except ValueError as e:
@@ -1107,6 +1114,7 @@ def _cmd_export(args):
                 db=db,
                 include_notes=include_notes,
                 include_archived=include_archived,
+                include_sensitive=include_sensitive,
             )
         except ValueError as e:
             print(f"Error: {e}", file=sys.stderr)
