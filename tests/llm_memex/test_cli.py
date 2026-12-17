@@ -2081,9 +2081,10 @@ class TestImporterDiscoveryOnce:
 # ── keep_missing_messages: corrected parents (llm-A-B6) ─────────────────
 
 
-def _tree_conv(parents, rev, conv_id="t1"):
+def _tree_conv(parents, rev, conv_id="t1", source_hash=None):
     """A conversation with messages ``{id: parent}`` in insertion order,
-    provenance stamped with importer revision *rev*, accumulating."""
+    provenance stamped with importer revision *rev* and *source_hash*
+    (default ``h<rev>``), accumulating."""
     from datetime import datetime, timezone
 
     from llm_memex.models import Conversation, Message, text_block
@@ -2097,7 +2098,7 @@ def _tree_conv(parents, rev, conv_id="t1"):
             created_at=datetime(2026, 1, 1, 0, i, tzinfo=timezone.utc)))
     conv.metadata["_provenance"] = {
         "source_type": "x", "importer_version": f"x@{rev}",
-        "source_hash": f"h{rev}", "keep_missing_messages": True,
+        "source_hash": source_hash or f"h{rev}", "keep_missing_messages": True,
     }
     return conv
 
@@ -2129,13 +2130,21 @@ class TestKeepMissingParents:
 
     def test_parent_change_counts_as_change_for_a_subset(self, tmp_path):
         """A shorter read that also moves a parent is not a 'preserved
-        superset' to skip: the correction must be saved."""
+        superset' to skip: the correction must be saved.
+
+        Same importer revision, new source hash: only the change count can
+        tell this read from a preserved superset (a new revision alone
+        already defeats both unchanged checks)."""
         from llm_memex.db import Database
         with Database(str(tmp_path / "db")) as db:
             self._save(tmp_path, db,
-                       _tree_conv({"a": None, "b": "a", "c": "b", "d": "c"}, 1))
-            self._save(tmp_path, db, _tree_conv({"a": None, "b": "a", "c": "a"}, 2))
+                       _tree_conv({"a": None, "b": "a", "c": "b", "d": "c"}, 1,
+                                  source_hash="h1"))
+            result = self._save(tmp_path, db,
+                                _tree_conv({"a": None, "b": "a", "c": "a"}, 1,
+                                           source_hash="h2"))
             parents, _ = self._parents(db)
+        assert result == (1, 0)
         assert parents == {"a": None, "b": "a", "c": "a", "d": "c"}
 
     def test_truncated_read_keeps_stored_parents(self, tmp_path):
