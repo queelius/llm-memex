@@ -107,6 +107,10 @@ def _list(db, args):
 
     notes = db.get_notes(conversation_id=args.conv, message_id=args.msg)
     if not notes:
+        # A missing target is an error, not an empty list. Checked only when
+        # nothing matched, so notes on a message a re-import dropped stay
+        # listable by --msg.
+        _check_target(db, args.conv, args.msg)
         print("No notes found.")
         return {"action": "list", "count": 0}
 

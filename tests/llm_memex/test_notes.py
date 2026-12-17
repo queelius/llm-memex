@@ -700,6 +700,27 @@ class TestNoteScript:
         err = self._fail(db, ["add", "--conv", "c1", "--msg", "nope", "x"], 1, capsys)
         assert "message nope not found" in err
 
+    def test_list_missing_conversation_exits_1(self, db_with_conversation, capsys):
+        """`note list --conv <missing>` printed "No notes found." and exited 0."""
+        err = self._fail(db_with_conversation, ["list", "--conv", "nope"], 1, capsys,
+                         apply=False)
+        assert "conversation nope not found" in err
+
+    def test_list_missing_message_exits_1(self, db_with_conversation, capsys):
+        err = self._fail(db_with_conversation, ["list", "--conv", "c1", "--msg", "nope"],
+                         1, capsys, apply=False)
+        assert "message nope not found" in err
+
+    def test_list_keeps_notes_on_a_dropped_message(self, db_with_conversation, capsys):
+        """A note outlives its message (a re-import can drop one); --msg
+        still lists it rather than calling the message missing."""
+        db = db_with_conversation
+        db.add_note(conversation_id="c1", message_id="m1", text="outlived")
+        db.conn.execute("DELETE FROM messages WHERE conversation_id = 'c1' AND id = 'm1'")
+        db.conn.commit()
+        out = self._run(db, ["list", "--conv", "c1", "--msg", "m1"], capsys=capsys)
+        assert "outlived" in out
+
     def test_missing_action_fails(self, db_with_conversation, capsys):
         self._fail(db_with_conversation, [], 2, capsys, apply=False)
 
