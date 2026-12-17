@@ -1,6 +1,7 @@
 """Tests for memex exporters: Markdown, JSON."""
 import json
 from datetime import datetime
+import pytest
 
 from llm_memex.models import Conversation, Message, text_block, media_block
 from llm_memex.exporters.markdown import export as md_export
@@ -347,3 +348,40 @@ class TestArkivStreaming:
         write_directory(gen(), out)
         assert sizes[0] == 0
         assert sizes[0] < sizes[1] < sizes[2]
+
+
+class TestSensitiveInterchange:
+    """llm-B5: arkiv, json and markdown are the owner's own copies, so they
+    keep sensitive rows, but they say how many they carry."""
+
+    @staticmethod
+    def _convs():
+        from llm_memex.models import Conversation, Message, text_block
+
+        now = datetime(2025, 1, 1)
+        plain = Conversation(id="plain", created_at=now, updated_at=now)
+        plain.add_message(Message(id="m1", role="user", content=[text_block("hi")]))
+        secret = Conversation(id="secret", created_at=now, updated_at=now, sensitive=True)
+        secret.add_message(Message(id="m1", role="user", content=[text_block("SECRET-X")]))
+        return [plain, secret]
+
+    @pytest.mark.parametrize("module, name", [
+        ("arkiv_export", "out-arkiv"), ("json_export", "out.json"), ("markdown", "out.md"),
+    ])
+    def test_kept_and_counted(self, tmp_path, capsys, module, name):
+        import importlib
+
+        exporter = importlib.import_module(f"llm_memex.exporters.{module}")
+        out = tmp_path / name
+        exporter.export(self._convs(), str(out))
+        blob = b"".join(p.read_bytes() for p in ([out] if out.is_file() else out.rglob("*")))
+        assert b"SECRET-X" in blob
+        err = capsys.readouterr().err
+        assert "includes 1 conversation(s) and 0 message(s) marked sensitive" in err
+        assert "SECRET-X" not in err
+
+    def test_silent_without_sensitive_rows(self, tmp_path, capsys):
+        from llm_memex.exporters import json_export
+
+        json_export.export(self._convs()[:1], str(tmp_path / "out.json"))
+        assert capsys.readouterr().err == ""

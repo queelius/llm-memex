@@ -2,17 +2,19 @@
 
 A published bundle must be built from a consistent, sanitized copy of the
 database, never from the live file: these helpers take that copy, strip what
-must not travel (FTS5 shadow tables, redaction-undo plaintext, archived
-conversations, optionally notes), gzip it, and copy only the media it
-references.
+must not travel (FTS5 shadow tables, redaction-undo plaintext, archived and
+sensitive conversations, optionally notes), gzip it, and copy only the media
+it references.
 """
 import contextlib
 import gzip
 import json
 import shutil
 import sqlite3
+import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlsplit
 
 _FTS5_TABLES = ("messages_fts", "notes_fts")
@@ -21,24 +23,45 @@ _FTS5_TABLES = ("messages_fts", "notes_fts")
 _DB_GZIP_LEVEL = 6
 
 
-def _hidden_ids_sql(conn: sqlite3.Connection) -> str:
-    """SELECT of archived conversation ids plus everything descended from them."""
+def _hidden_ids_sql(conn: sqlite3.Connection, roots: str) -> str:
+    """SELECT of the conversation ids matching *roots* (a WHERE condition on
+    ``conversations``) plus everything descended from them."""
     columns = {row[1] for row in conn.execute("PRAGMA table_info(conversations)")}
-    archived = "SELECT id FROM conversations WHERE archived_at IS NOT NULL"
+    matching = f"SELECT id FROM conversations WHERE {roots}"
     if "parent_conversation_id" not in columns:  # pre-v3 schema
-        return archived
+        return matching
     return (
-        f"WITH RECURSIVE h(id) AS ({archived} UNION SELECT c.id FROM conversations c "
+        f"WITH RECURSIVE h(id) AS ({matching} UNION SELECT c.id FROM conversations c "
         "JOIN h ON c.parent_conversation_id = h.id) SELECT id FROM h"
     )
 
 
+def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+@dataclass(frozen=True)
+class SnapshotReport:
+    """What a sanitized snapshot left out, as counts (never content)."""
+
+    # Conversations removed because they, or a conversation they descend
+    # from, are marked sensitive (and were not already removed as archived).
+    sensitive_conversations: int = 0
+    # Messages marked sensitive inside kept conversations whose content and
+    # metadata were withheld.
+    sensitive_messages: int = 0
+
+
 def strip_fts5_and_vacuum(
-    db_path: Path, *, drop_notes: bool = False, include_archived: bool = False
-) -> None:
+    db_path: Path,
+    *,
+    drop_notes: bool = False,
+    include_archived: bool = False,
+    include_sensitive: bool = False,
+) -> SnapshotReport:
     """Sanitize the exported DB copy: drop FTS5 tables, remove redaction-undo
-    plaintext, drop soft-deleted conversations, optionally drop marginalia,
-    and VACUUM.
+    plaintext, drop soft-deleted and sensitive conversations, optionally drop
+    marginalia, and VACUUM. Returns what was left out for privacy, as counts.
 
     sql.js (used by the HTML SPA) cannot query FTS5 — it's not compiled in.
     The shadow tables are ~50% of a typical DB, so dropping them before
@@ -64,6 +87,11 @@ def strip_fts5_and_vacuum(
     search, and librarian SQL of a public bundle. Treat any exported HTML as
     potentially public.
 
+    Unless ``include_sensitive`` is true, conversations marked ``sensitive``
+    and their descendants are removed the same way, and messages marked
+    ``sensitive`` inside kept conversations keep their place in the tree but
+    lose their content and metadata (so no media they refer to is copied).
+
     Orphaned notes (``conversation_id`` NULL, their conversation deleted) are
     always removed: nothing in the bundle shows what they were written about.
 
@@ -71,6 +99,7 @@ def strip_fts5_and_vacuum(
     files are left next to the exported database when the process is
     interrupted, and a subsequent VACUUM produces a fully-packed file.
     """
+    sensitive_conversations = sensitive_messages = 0
     with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
         for fts in _FTS5_TABLES:
@@ -79,19 +108,38 @@ def strip_fts5_and_vacuum(
             conn.execute("DELETE FROM enrichments WHERE type='original_content'")
         except sqlite3.OperationalError:
             pass  # no enrichments table (pre-v2 schema): nothing to strip
+        hide_sensitive = not include_sensitive and _has_column(
+            conn, "conversations", "sensitive"
+        )
+        conn.execute("CREATE TEMP TABLE hidden(id TEXT PRIMARY KEY)")
         if not include_archived:
-            # Remove soft-deleted conversations and their child rows. Done
-            # explicitly per table (rather than relying on FK cascade, which
-            # needs PRAGMA foreign_keys=ON set before any transaction) so it
-            # is robust across schema versions and ON DELETE SET NULL on
-            # notes (which would otherwise orphan a note's text in the copy).
-            conn.execute(f"CREATE TEMP TABLE hidden AS {_hidden_ids_sql(conn)}")
-            for tbl in ("messages", "tags", "enrichments", "provenance", "notes"):
-                with contextlib.suppress(sqlite3.OperationalError):
-                    conn.execute(
-                        f"DELETE FROM {tbl} WHERE conversation_id IN (SELECT id FROM hidden)"
-                    )
-            conn.execute("DELETE FROM conversations WHERE id IN (SELECT id FROM hidden)")
+            conn.execute(
+                "INSERT OR IGNORE INTO hidden "
+                + _hidden_ids_sql(conn, "archived_at IS NOT NULL")
+            )
+        if hide_sensitive:
+            before = conn.execute("SELECT COUNT(*) FROM hidden").fetchone()[0]
+            conn.execute(
+                "INSERT OR IGNORE INTO hidden " + _hidden_ids_sql(conn, "sensitive != 0")
+            )
+            sensitive_conversations = (
+                conn.execute("SELECT COUNT(*) FROM hidden").fetchone()[0] - before
+            )
+        # Remove hidden conversations and their child rows. Done explicitly
+        # per table (rather than relying on FK cascade, which needs PRAGMA
+        # foreign_keys=ON set before any transaction) so it is robust across
+        # schema versions and ON DELETE SET NULL on notes (which would
+        # otherwise orphan a note's text in the copy).
+        for tbl in ("messages", "tags", "enrichments", "provenance", "notes"):
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(
+                    f"DELETE FROM {tbl} WHERE conversation_id IN (SELECT id FROM hidden)"
+                )
+        conn.execute("DELETE FROM conversations WHERE id IN (SELECT id FROM hidden)")
+        if not include_sensitive and _has_column(conn, "messages", "sensitive"):
+            sensitive_messages = conn.execute(
+                "UPDATE messages SET content = '[]', metadata = '{}' WHERE sensitive != 0"
+            ).rowcount
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("DELETE FROM notes WHERE conversation_id IS NULL")
         if drop_notes:
@@ -99,6 +147,10 @@ def strip_fts5_and_vacuum(
         conn.commit()
     with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("VACUUM")
+    return SnapshotReport(
+        sensitive_conversations=sensitive_conversations,
+        sensitive_messages=sensitive_messages,
+    )
 
 
 def gzip_file(
@@ -197,9 +249,15 @@ def check_destination(db_path: Path, out_dir: Path) -> None:
 
 
 def take_snapshot(
-    db_path: Path, dest_db: Path, *, include_notes: bool, include_archived: bool
-) -> None:
-    """Copy the live database to ``dest_db`` and sanitize the copy.
+    db_path: Path,
+    dest_db: Path,
+    *,
+    include_notes: bool,
+    include_archived: bool,
+    include_sensitive: bool = False,
+) -> SnapshotReport:
+    """Copy the live database to ``dest_db`` and sanitize the copy; return
+    what the sanitizing left out (see :func:`strip_fts5_and_vacuum`).
 
     A filesystem copy omits committed WAL frames, including an entire
     newly-created schema. SQLite's backup API includes committed changes
@@ -209,6 +267,51 @@ def take_snapshot(
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as source:
         with contextlib.closing(sqlite3.connect(dest_db)) as destination:
             source.backup(destination)
-    strip_fts5_and_vacuum(
-        dest_db, drop_notes=not include_notes, include_archived=include_archived
+    return strip_fts5_and_vacuum(
+        dest_db,
+        drop_notes=not include_notes,
+        include_archived=include_archived,
+        include_sensitive=include_sensitive,
     )
+
+
+def report_left_out(report: SnapshotReport, *, stream=None) -> None:
+    """Tell the person exporting what privacy rules kept out, as counts."""
+    stream = stream if stream is not None else sys.stderr
+    if report.sensitive_conversations:
+        print(
+            f"Left out {report.sensitive_conversations} conversation(s) marked "
+            "sensitive (or descended from one); export with --include-sensitive "
+            "to publish them.",
+            file=stream,
+        )
+    if report.sensitive_messages:
+        print(
+            f"Withheld the content of {report.sensitive_messages} message(s) "
+            "marked sensitive; export with --include-sensitive to publish it.",
+            file=stream,
+        )
+
+
+def report_sensitive_kept(conversations: Iterable[Any], fmt: str, *, stream=None) -> None:
+    """Tell the person exporting that an interchange format (arkiv, json,
+    markdown) kept rows marked sensitive. These formats are copies for the
+    owner, not publications, so nothing is dropped; the count is printed so
+    it is never a surprise."""
+    stream = stream if stream is not None else sys.stderr
+    sensitive_conversations = sensitive_messages = 0
+    for conv in conversations:
+        if getattr(conv, "sensitive", False):
+            sensitive_conversations += 1
+        sensitive_messages += sum(
+            1 for m in getattr(conv, "messages", {}).values()
+            if getattr(m, "sensitive", False)
+        )
+    if sensitive_conversations or sensitive_messages:
+        print(
+            f"Note: this {fmt} export includes {sensitive_conversations} "
+            f"conversation(s) and {sensitive_messages} message(s) marked "
+            "sensitive. Do not publish it as is; the html and longecho "
+            "exports leave them out.",
+            file=stream,
+        )

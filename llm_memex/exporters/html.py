@@ -9,6 +9,7 @@ from llm_memex.exporters._snapshot import (
     check_destination,
     copy_retained_assets,
     gzip_file,
+    report_left_out,
     take_snapshot,
 )
 from llm_memex.exporters.html_template import get_template
@@ -46,6 +47,13 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         compress_db : bool, optional
             Whether to gzip the exported DB (default True). Set False for
             tooling that needs the raw .db file inline.
+        include_notes : bool, optional
+            Keep notes (default True).
+        include_archived : bool, optional
+            Keep archived conversations (default False).
+        include_sensitive : bool, optional
+            Keep conversations and messages marked sensitive (default False).
+            How many were left out is printed to stderr.
     """
     out_dir = Path(path)
     db_path = kwargs.get("db_path")
@@ -69,6 +77,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     # Privacy default: soft-deleted conversations never travel in a published
     # bundle unless the caller explicitly opts in.
     include_archived = kwargs.get("include_archived", False)
+    # Same for conversations (and messages) the user marked sensitive.
+    include_sensitive = kwargs.get("include_sensitive", False)
 
     # Extract schema DDL from the database if available
     schema_ddl = ""
@@ -94,9 +104,11 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     # Copy DB (stripping FTS5 shadow tables), optionally gzip, and copy assets
     if has_db:
         dest_db = out_dir / "conversations.db"
-        take_snapshot(
-            Path(db_path), dest_db, include_notes=include_notes, include_archived=include_archived
+        report = take_snapshot(
+            Path(db_path), dest_db, include_notes=include_notes,
+            include_archived=include_archived, include_sensitive=include_sensitive,
         )
+        report_left_out(report)
         copy_retained_assets(dest_db, Path(db_path).parent / "assets", out_dir / "assets")
         if compress_db:
             gzip_file(dest_db, out_dir / "conversations.db.gz")

@@ -1130,6 +1130,37 @@ class TestHtmlExporter:
         assert "dead" not in ids, "archived conversation leaked into bundle"
         assert "dead" not in msg_convs
 
+    def test_export_excludes_sensitive_by_default(self, tmp_path, capsys):
+        """llm-B5: a conversation marked sensitive (and its subagent
+        threads) never ships in a published bundle unless asked for."""
+        import gzip as _gz
+        from llm_memex.db import Database
+        from llm_memex.exporters.html import export
+
+        db_dir = tmp_path / "db"
+        live = _make_conv(conv_id="live", title="Live")
+        secret = _make_conv(conv_id="secret", title="SENSITIVE-TITLE-MARKER")
+        child = _make_conv(conv_id="secret-sub", title="SENSITIVE-CHILD-MARKER")
+        child.parent_conversation_id = "secret"
+        with Database(str(db_dir)) as db:
+            for conv in (live, secret, child):
+                db.save_conversation(conv)
+            db.update_conversation("secret", sensitive=True)
+
+        out_dir = tmp_path / "site"
+        export([], str(out_dir), db_path=str(db_dir / "conversations.db"))
+        raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
+        assert b"SENSITIVE-TITLE-MARKER" not in raw
+        assert b"SENSITIVE-CHILD-MARKER" not in raw
+        assert b"Live" in raw
+        assert "Left out 2 conversation(s) marked sensitive" in capsys.readouterr().err
+
+        export([], str(out_dir), db_path=str(db_dir / "conversations.db"),
+               include_sensitive=True)
+        raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
+        assert b"SENSITIVE-TITLE-MARKER" in raw
+        assert "sensitive" not in capsys.readouterr().err
+
     def test_export_include_archived_opt_in(self, tmp_path):
         """--include-archived keeps soft-deleted conversations in the copy."""
         from datetime import datetime

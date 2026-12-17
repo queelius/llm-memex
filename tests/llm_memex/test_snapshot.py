@@ -7,9 +7,11 @@ import pytest
 
 from llm_memex.db import Database
 from llm_memex.exporters._snapshot import (
+    SnapshotReport,
     check_destination,
     copy_retained_assets,
     gzip_file,
+    report_left_out,
     take_snapshot,
 )
 from llm_memex.models import Conversation, Message
@@ -152,3 +154,70 @@ def test_malformed_media_url_is_skipped_not_fatal(tmp_path, bad_url):
     dest = tmp_path / "out"
     copy_retained_assets(source / "conversations.db", source / "assets", dest)
     assert [p.name for p in dest.iterdir()] == ["real.png"]
+
+
+def _seed_sensitive(tmp_path):
+    source = tmp_path / "source"
+    with Database(str(source)) as db:
+        db.save_conversation(_conversation("live"))
+        db.save_conversation(_conversation("secret"))
+        db.update_conversation("secret", sensitive=True)
+        child = _conversation("secret-sub")
+        child.parent_conversation_id = "secret"
+        db.save_conversation(child)
+        db.save_conversation(_conversation("gone", archived=True))
+        db.update_conversation("gone", sensitive=True)
+        now = datetime(2026, 10, 29)
+        mixed = Conversation("mixed", now, now)
+        mixed.add_message(Message(id="a", role="user", content=[{"type": "text", "text": "open"}]))
+        mixed.add_message(Message(
+            id="b", role="assistant", parent_id="a", sensitive=True,
+            content=[{"type": "text", "text": "SENSITIVE-MSG"},
+                     {"type": "media", "url": "assets/secret.png"}],
+            metadata={"cwd": "/home/someone"},
+        ))
+        db.save_conversation(mixed)
+        db.add_note(conversation_id="secret", text="NOTE-ON-SENSITIVE")
+    return source / "conversations.db"
+
+
+def test_snapshot_leaves_out_sensitive_by_default(tmp_path):
+    """llm-B5: sensitive conversations (and their subagent threads) never
+    reach a published copy unless asked for; sensitive messages keep their
+    place in the tree but lose content and metadata."""
+    db_path = _seed_sensitive(tmp_path)
+    dest = tmp_path / "snap.db"
+    report = take_snapshot(db_path, dest, include_notes=True, include_archived=False)
+    # "gone" is archived and sensitive: counted once, as archived.
+    assert report.sensitive_conversations == 2
+    assert report.sensitive_messages == 1
+    with sqlite3.connect(dest) as conn:
+        assert {r[0] for r in conn.execute("SELECT id FROM conversations")} == {"live", "mixed"}
+        assert conn.execute(
+            "SELECT content, metadata, parent_id FROM messages WHERE id = 'b'"
+        ).fetchone() == ("[]", "{}", "a")
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
+    assert b"SENSITIVE-MSG" not in dest.read_bytes()
+    assert b"NOTE-ON-SENSITIVE" not in dest.read_bytes()
+
+
+def test_snapshot_include_sensitive_keeps_everything(tmp_path):
+    db_path = _seed_sensitive(tmp_path)
+    dest = tmp_path / "snap.db"
+    report = take_snapshot(db_path, dest, include_notes=True, include_archived=True,
+                           include_sensitive=True)
+    assert report == SnapshotReport()
+    with sqlite3.connect(dest) as conn:
+        assert {r[0] for r in conn.execute("SELECT id FROM conversations")} == {
+            "live", "secret", "secret-sub", "gone", "mixed"}
+    assert b"SENSITIVE-MSG" in dest.read_bytes()
+
+
+def test_report_left_out_counts_only(capsys):
+    report_left_out(SnapshotReport(sensitive_conversations=3, sensitive_messages=2))
+    err = capsys.readouterr().err
+    assert "Left out 3 conversation(s) marked sensitive" in err
+    assert "--include-sensitive" in err
+    assert "Withheld the content of 2 message(s)" in err
+    report_left_out(SnapshotReport())
+    assert capsys.readouterr().err == ""

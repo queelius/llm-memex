@@ -773,3 +773,63 @@ def test_source_untouched(source, tmp_path):
         count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
         notes = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
     assert (count, notes) == (3, 2)
+
+
+# ---------------------------------------------------------------- sensitive
+
+SENSITIVE_TEXT = "SENSITIVE-CONV-TEXT-QQQ"
+SENSITIVE_CHILD_TEXT = "SENSITIVE-CHILD-TEXT-QQQ"
+SENSITIVE_MSG_TEXT = "SENSITIVE-MSG-TEXT-QQQ"
+
+
+@pytest.fixture
+def sensitive_source(source):
+    """``source`` plus a sensitive conversation with a subagent thread, and a
+    message marked sensitive inside an ordinary conversation."""
+    with Database(str(source.parent)) as db:
+        db.save_conversation(_conv(
+            "secret", "Secret talk", "openai", 14,
+            [_msg("s1", "user", SENSITIVE_TEXT)]))
+        db.update_conversation("secret", sensitive=True)
+        child = _conv("secret-sub", "Subagent", "openai", 15,
+                      [_msg("c1", "user", SENSITIVE_CHILD_TEXT)])
+        child.parent_conversation_id = "secret"
+        db.save_conversation(child)
+        quiet = _msg("q2", "assistant", SENSITIVE_MSG_TEXT, "q1")
+        quiet.sensitive = True
+        db.save_conversation(_conv(
+            "mostly-open", "Mostly open", "openai", 16,
+            [_msg("q1", "user", "an ordinary question"), quiet]))
+    return source
+
+
+def test_sensitive_left_out_of_every_part(sensitive_source, tmp_path, capsys):
+    """llm-B5: the sensitive flag kept nothing out of a published folder."""
+    out = tmp_path / "out"
+    assert _export(sensitive_source, out) == 3  # branchy, pictured, mostly-open
+    leaks = [SENSITIVE_TEXT.encode(), SENSITIVE_CHILD_TEXT.encode(),
+             SENSITIVE_MSG_TEXT.encode(), b"secret-sub"]
+    parts = {"site db chunks": _site_db_bytes(out)}
+    for path in _all_files(out):
+        parts[path.relative_to(out).as_posix()] = path.read_bytes()
+    for name, blob in parts.items():
+        for leak in leaks:
+            assert leak not in blob, f"{leak!r} leaked into {name}"
+    with contextlib.closing(sqlite3.connect(out / "data" / "conversations.db")) as conn:
+        assert conn.execute(
+            "SELECT content FROM messages WHERE id = 'q2'").fetchone() == ("[]",)
+    readme = (out / "README.md").read_text()
+    assert "marked sensitive are left out" in readme
+    err = capsys.readouterr().err
+    assert "Left out 2 conversation(s) marked sensitive" in err
+    assert "Withheld the content of 1 message(s)" in err
+
+
+def test_include_sensitive_keeps_it(sensitive_source, tmp_path, capsys):
+    out = tmp_path / "out"
+    assert _export(sensitive_source, out, include_sensitive=True) == 5
+    jsonl = (out / "data" / "arkiv" / "conversations.jsonl").read_bytes()
+    for text in (SENSITIVE_TEXT, SENSITIVE_CHILD_TEXT, SENSITIVE_MSG_TEXT):
+        assert text.encode() in jsonl
+    assert "marked sensitive are included" in (out / "README.md").read_text()
+    assert "sensitive" not in capsys.readouterr().err

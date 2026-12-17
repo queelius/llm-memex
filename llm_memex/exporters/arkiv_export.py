@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, Iterator, List
 
 from arkiv import records_to_jsonl, write_bundle
 
+from llm_memex.exporters._snapshot import report_sensitive_kept
 from llm_memex.models import Conversation
 
 MEMBER = "conversations.jsonl"
@@ -42,6 +43,7 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     include_notes = kwargs.get("include_notes", True)
     db = kwargs.get("db")
     records = _build_records(conversations, include_notes=include_notes, db=db)
+    report_sensitive_kept(conversations, "arkiv")
 
     write_bundle(path, {
         MEMBER: records_to_jsonl(records),
