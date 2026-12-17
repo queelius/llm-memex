@@ -284,7 +284,8 @@ def _root_body(summary: ArchiveSummary) -> str:
     else:
         add("- Conversations the owner marked sensitive are left out, like "
             "archived ones. Messages marked sensitive keep their place in a "
-            "conversation, but their content is left out.")
+            "conversation, but their content and any notes on them are left "
+            "out.")
     if summary.include_notes:
         add("- Notes the owner attached to conversations are included. You will "
             "find them as quoted notes in the `text/` files and in the "

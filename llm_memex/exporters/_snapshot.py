@@ -47,6 +47,38 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
     return column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _drop_orphan_replies(conn: sqlite3.Connection) -> None:
+    """Delete replies whose parent note is gone, and their replies in turn.
+
+    Foreign-key cascades are off on the copy, so removing a note leaves its
+    replies behind; a reply often quotes what it answers."""
+    if not _has_column(conn, "notes", "parent_note_id"):
+        return  # pre-v5 schema: notes have no replies
+    conn.execute(
+        "WITH RECURSIVE gone(id) AS ("
+        "SELECT id FROM notes WHERE parent_note_id IS NOT NULL "
+        "AND parent_note_id NOT IN (SELECT id FROM notes) "
+        "UNION SELECT n.id FROM notes n JOIN gone g ON n.parent_note_id = g.id) "
+        "DELETE FROM notes WHERE id IN (SELECT id FROM gone)"
+    )
+
+
+def _drop_notes_on_sensitive_messages(conn: sqlite3.Connection) -> int:
+    """Delete notes attached to messages marked sensitive, and their replies;
+    return how many. Such a note often quotes the message it annotates."""
+    try:
+        before = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+    except sqlite3.OperationalError:
+        return 0  # no notes table (pre-v4 schema)
+    conn.execute(
+        "DELETE FROM notes WHERE message_id IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM messages m WHERE m.conversation_id = notes.conversation_id "
+        "AND m.id = notes.message_id AND m.sensitive != 0)"
+    )
+    _drop_orphan_replies(conn)
+    return before - conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+
+
 @dataclass(frozen=True)
 class SnapshotReport:
     """What a sanitized snapshot left out, as counts (never content)."""
@@ -57,6 +89,8 @@ class SnapshotReport:
     # Messages marked sensitive inside kept conversations whose content and
     # metadata were withheld.
     sensitive_messages: int = 0
+    # Notes (and replies to them) on those messages, removed.
+    sensitive_message_notes: int = 0
 
 
 def strip_fts5_and_vacuum(
@@ -98,6 +132,11 @@ def strip_fts5_and_vacuum(
     and their descendants are removed the same way, and messages marked
     ``sensitive`` inside kept conversations keep their place in the tree but
     lose their content and metadata (so no media they refer to is copied).
+    Notes on those messages, and replies to such notes, are removed: a note
+    often quotes the message it annotates.
+
+    Replies whose parent note was removed (with a hidden conversation, say)
+    are always removed too, since cascades are off on the copy.
 
     The arkiv importer's note side-channel keys (``_arkiv_notes``,
     ``_arkiv_conversation_notes``), which older imports left in message and
@@ -111,7 +150,7 @@ def strip_fts5_and_vacuum(
     files are left next to the exported database when the process is
     interrupted, and a subsequent VACUUM produces a fully-packed file.
     """
-    sensitive_conversations = sensitive_messages = 0
+    sensitive_conversations = sensitive_messages = sensitive_message_notes = 0
     with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
         for fts in _FTS5_TABLES:
@@ -148,7 +187,12 @@ def strip_fts5_and_vacuum(
                     f"DELETE FROM {tbl} WHERE conversation_id IN (SELECT id FROM hidden)"
                 )
         conn.execute("DELETE FROM conversations WHERE id IN (SELECT id FROM hidden)")
+        with contextlib.suppress(sqlite3.OperationalError):
+            conn.execute("DELETE FROM notes WHERE conversation_id IS NULL")
+            _drop_orphan_replies(conn)
         if not include_sensitive and _has_column(conn, "messages", "sensitive"):
+            if not drop_notes:  # otherwise every note is removed below
+                sensitive_message_notes = _drop_notes_on_sensitive_messages(conn)
             sensitive_messages = conn.execute(
                 "UPDATE messages SET content = '[]', metadata = '{}' WHERE sensitive != 0"
             ).rowcount
@@ -161,8 +205,6 @@ def strip_fts5_and_vacuum(
                     f"WHERE instr(metadata, '\"{key}\"') > 0 AND json_valid(metadata) "
                     f"AND json_type(metadata, '$.{key}') IS NOT NULL"
                 )
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("DELETE FROM notes WHERE conversation_id IS NULL")
         if drop_notes:
             with contextlib.suppress(sqlite3.OperationalError):
                 conn.execute("DELETE FROM notes")
@@ -172,6 +214,7 @@ def strip_fts5_and_vacuum(
     return SnapshotReport(
         sensitive_conversations=sensitive_conversations,
         sensitive_messages=sensitive_messages,
+        sensitive_message_notes=sensitive_message_notes,
     )
 
 
@@ -311,6 +354,12 @@ def report_left_out(report: SnapshotReport, *, stream=None) -> None:
         print(
             f"Withheld the content of {report.sensitive_messages} message(s) "
             "marked sensitive; export with --include-sensitive to publish it.",
+            file=stream,
+        )
+    if report.sensitive_message_notes:
+        print(
+            f"Left out {report.sensitive_message_notes} note(s) on messages "
+            "marked sensitive (replies included).",
             file=stream,
         )
 

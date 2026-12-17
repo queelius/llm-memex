@@ -1149,19 +1149,29 @@ class TestHtmlExporter:
             for conv in (live, secret, child):
                 db.save_conversation(conv)
             db.update_conversation("secret", sensitive=True)
+            # A message marked sensitive in a kept conversation, with a note
+            # quoting it: the note must go with the message's content.
+            db.execute_sql("UPDATE messages SET sensitive = 1 "
+                           "WHERE conversation_id = 'live' AND id = 'm1'")
+            db.add_note(conversation_id="live", message_id="m1",
+                        text="NOTE-QUOTING-SENSITIVE-MSG")
 
         out_dir = tmp_path / "site"
         export([], str(out_dir), db_path=str(db_dir / "conversations.db"))
         raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
         assert b"SENSITIVE-TITLE-MARKER" not in raw
         assert b"SENSITIVE-CHILD-MARKER" not in raw
+        assert b"NOTE-QUOTING-SENSITIVE-MSG" not in raw
         assert b"Live" in raw
-        assert "Left out 2 conversation(s) marked sensitive" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "Left out 2 conversation(s) marked sensitive" in err
+        assert "Left out 1 note(s) on messages marked sensitive" in err
 
         export([], str(out_dir), db_path=str(db_dir / "conversations.db"),
                include_sensitive=True)
         raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
         assert b"SENSITIVE-TITLE-MARKER" in raw
+        assert b"NOTE-QUOTING-SENSITIVE-MSG" in raw
         assert "sensitive" not in capsys.readouterr().err
 
     def test_export_include_archived_opt_in(self, tmp_path):
