@@ -150,3 +150,74 @@ def test_arkiv_download_keeps_notes_on_their_own_conversation(tmp_path):
     """)
     by_conv = {cid: [n["text"] for n in notes] for cid, notes in result}
     assert by_conv == {"conv-g1": [], "conv-g2": ["note on g2"]}
+
+
+def _run_page(tmp_path: Path, program: str):
+    """Run ``program`` against the default page's script, with no database."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    inline = get_template().split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+    script = tmp_path / "inline.js"
+    script.write_text(inline, encoding="utf-8")
+    proc = subprocess.run(
+        [NODE, str(DATA / "viewer_harness.js"), str(script)],
+        input=program, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+# Each of these resolves to https://evil.example/x.db under the WHATWG URL
+# parser that fetch() uses; the old string check let the first five through.
+CROSS_ORIGIN = [
+    " https://evil.example/x.db", "\thttps://evil.example/x.db",
+    " //evil.example/x.db", "/\\evil.example/x.db", "\\\\evil.example/x.db",
+    "https://evil.example/x.db", "//evil.example/x.db", "HTTPS://evil.example/x.db",
+    "data:application/octet-stream;base64,AAAA", "javascript:alert(1)",
+    "blob:https://evil.example/0f0f", "http://archive.example/site/x.db",
+]
+
+
+def _resolve(tmp_path, href, values):
+    origin = href.split("/", 3)
+    location = {"href": href, "protocol": href.split(":", 1)[0] + ":",
+                "origin": "null" if href.startswith("file:") else "/".join(origin[:3]),
+                "search": ""}
+    return _run_page(tmp_path, f"""
+        ctx.location = {json.dumps(location)};
+        return {json.dumps(values)}.map(ctx.sameOriginDbUrl);
+    """)
+
+
+def test_db_param_cross_origin_values_are_refused(tmp_path):
+    """llm-B7: ?db= must not load a database from another origin."""
+    got = _resolve(tmp_path, "https://archive.example/site/index.html", CROSS_ORIGIN)
+    assert got == [None] * len(CROSS_ORIGIN), dict(zip(CROSS_ORIGIN, got))
+
+
+def test_db_param_same_origin_values_resolve(tmp_path):
+    got = _resolve(tmp_path, "https://archive.example/site/index.html", [
+        "conversations.db.gz", "../other/x.db", "/root.db",
+        "https://archive.example/a.db", "", None,
+    ])
+    assert got == [
+        "https://archive.example/site/conversations.db.gz",
+        "https://archive.example/other/x.db",
+        "https://archive.example/root.db",
+        "https://archive.example/a.db",
+        None, None,
+    ]
+
+
+def test_db_param_on_a_file_page_stays_local(tmp_path):
+    got = _resolve(tmp_path, "file:///home/reader/site/index.html", [
+        "x.db.gz", "data:application/octet-stream;base64,AAAA",
+        "//evil.example/x.db", "https://evil.example/x.db", "file://evil.example/x.db",
+    ])
+    assert got == ["file:///home/reader/site/x.db.gz", None, None, None, None]
+
+
+def test_init_app_fetches_only_the_checked_url():
+    page = get_template()
+    body = page.split("async function initApp() {", 1)[1].split("\n}\n", 1)[0]
+    assert "var dbUrl = sameOriginDbUrl(dbParam);" in body
+    assert "fetchDb(dbUrl)" in body and "fetchDb(dbParam)" not in body

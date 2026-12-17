@@ -1244,16 +1244,16 @@ async function initApp() {
   var urlParams = new URLSearchParams(window.location.search);
   var dbParam = urlParams.get("db");
 
-  // Only honor a same-origin relative ?db= path. Reject absolute or
-  // protocol-relative URLs so a crafted link cannot load an attacker-
-  // controlled database into this trusted origin.
-  var dbParamSafe = dbParam && !/^[a-z][a-z0-9+.\-]*:/i.test(dbParam) && dbParam.slice(0, 2) !== "//";
-  if (dbParam && !dbParamSafe) {
-    console.warn("Ignoring ?db= with a non-relative URL (same-origin only):", dbParam);
+  // Only honor a ?db= that stays on this page's own origin, so a crafted
+  // link cannot load an attacker-controlled database into this trusted
+  // origin (where the reader's API key lives in localStorage).
+  var dbUrl = sameOriginDbUrl(dbParam);
+  if (dbParam && !dbUrl) {
+    console.warn("Ignoring ?db= that leaves this site (same-origin only):", dbParam);
   }
-  if (dbParamSafe) {
+  if (dbUrl) {
     try {
-      var buf = await fetchDb(dbParam);
+      var buf = await fetchDb(dbUrl);
       db = new SQL.Database(new Uint8Array(buf));
       onDbLoaded();
       return;
@@ -1282,6 +1282,26 @@ async function initApp() {
 
   // 4. Fall back to file picker
   showFilePicker(SQL);
+}
+
+/**
+ * Resolve a ?db= value against this page and return the absolute URL
+ * only when it stays on this page's own origin (for a file:// page:
+ * another local file). The URL parser is the one fetch() uses, so
+ * leading whitespace, tabs and backslashes cannot smuggle in another
+ * host; data: and other opaque URLs are refused.
+ * @param {string|null} value - the raw ?db= parameter
+ * @returns {string|null}
+ */
+function sameOriginDbUrl(value) {
+  if (!value) return null;
+  var here = window.location;
+  var u;
+  try { u = new URL(value, here.href); } catch (e) { return null; }
+  if (here.protocol === "file:") {
+    return (u.protocol === "file:" && u.host === "") ? u.href : null;
+  }
+  return (u.origin !== "null" && u.origin === here.origin) ? u.href : null;
 }
 
 /**

@@ -587,9 +587,11 @@ class TestXssSafety:
         assert 'data-action="delete-note"' in html
 
     def test_db_param_rejects_cross_origin(self):
-        """?db= must only accept same-origin relative paths, not arbitrary URLs (HTML-4)."""
+        """?db= must stay on the page's own origin (HTML-4, llm-B7). The
+        behaviour is exercised in Node by test_html_viewer_js.py."""
         html = get_template()
-        assert 'dbParam.slice(0, 2) !== "//"' in html
+        assert "function sameOriginDbUrl(value)" in html
+        assert "u.origin === here.origin" in html
 
     def test_external_links_have_noopener(self):
         """target=_blank links must carry rel=noopener noreferrer (HTML-5)."""

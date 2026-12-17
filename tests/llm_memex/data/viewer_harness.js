@@ -64,7 +64,7 @@ const document = {
 
 ctx = vm.createContext({
   document, atob, Blob, Response, DecompressionStream, TextDecoder, TextEncoder,
-  WebAssembly, URLSearchParams, setTimeout,
+  WebAssembly, URL, URLSearchParams, setTimeout,
   console: new console.Console(process.stderr),  // keep stdout for the result
   location: { search: "" },
 });
