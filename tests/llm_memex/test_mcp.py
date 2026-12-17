@@ -6,6 +6,7 @@ Full MCP protocol testing is deferred to integration tests.
 """
 import json
 from datetime import datetime
+import sqlite3
 
 import pytest
 
@@ -391,7 +392,7 @@ class TestGetConversations:
     def test_by_tag(self, multi_db):
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python")
+        result = fn(tag="python")["conversations"]
         assert len(result) >= 1
         for r in result:
             assert "python" in r["tags"]
@@ -399,7 +400,7 @@ class TestGetConversations:
     def test_by_source(self, multi_db):
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(source="openai")
+        result = fn(source="openai")["conversations"]
         assert len(result) >= 1
         for r in result:
             assert r["source"] == "openai"
@@ -407,7 +408,7 @@ class TestGetConversations:
     def test_by_ids(self, multi_db):
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(ids=["c1", "c3"])
+        result = fn(ids=["c1", "c3"])["conversations"]
         assert len(result) == 2
         ids = {r["id"] for r in result}
         assert ids == {"c1", "c3"}
@@ -416,7 +417,7 @@ class TestGetConversations:
         """Default: includes first/last message preview, not full messages."""
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python")
+        result = fn(tag="python")["conversations"]
         assert len(result) >= 1
         r = result[0]
         assert "first_message" in r
@@ -427,7 +428,7 @@ class TestGetConversations:
         """include_messages=True returns full message content."""
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python", include_messages=True)
+        result = fn(tag="python", include_messages=True)["conversations"]
         assert len(result) >= 1
         r = result[0]
         assert "messages" in r
@@ -437,7 +438,7 @@ class TestGetConversations:
         multi_db.save_enrichment("c2", "topic", "coding", "claude")
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(ids=["c2"])
+        result = fn(ids=["c2"])["conversations"]
         assert len(result) == 1
         assert len(result[0]["enrichments"]) == 1
         assert result[0]["enrichments"][0]["value"] == "coding"
@@ -445,7 +446,7 @@ class TestGetConversations:
     def test_limit(self, multi_db):
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(source="openai", limit=1)
+        result = fn(source="openai", limit=1)["conversations"]
         assert len(result) == 1
 
     def test_requires_filter(self, multi_db):
@@ -458,14 +459,14 @@ class TestGetConversations:
     def test_fts_search(self, multi_db):
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(search="topic 2")
+        result = fn(search="topic 2")["conversations"]
         assert len(result) >= 1
 
     def test_starred_filter(self, multi_db):
         multi_db.update_conversation("c1", starred=True)
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
-        result = fn(starred=True)
+        result = fn(starred=True)["conversations"]
         assert len(result) == 1
         assert result[0]["id"] == "c1"
 
@@ -743,7 +744,7 @@ class TestSqlBoundsAndContract:
             d.save_conversation(conv)
         server = create_server(db=d, sql_write=False)
         fn = _get_tool_fn(server, "get_conversations")
-        rows = fn(search="needle", limit=5)
+        rows = fn(search="needle", limit=5)["conversations"]
         ids = [r["id"] for r in rows]
         assert "c1000" in ids
         assert ids[0] == "c1000"
@@ -776,3 +777,187 @@ class TestSqlBoundsAndContract:
             mcp_mod._get_db_from_ctx(object(), object(), "does-not-exist")
 
 
+
+
+@pytest.fixture(scope="module")
+def _many_db_file(tmp_path_factory):
+    """Built once: 250 conversations sharing a tag, updated one minute apart
+    (c000 oldest)."""
+    from datetime import timedelta
+    directory = tmp_path_factory.mktemp("many")
+    with Database(str(directory)) as d:
+        base = datetime(2026, 1, 1)
+        for i in range(250):
+            t = base + timedelta(minutes=i)
+            conv = Conversation(id=f"c{i:03d}", created_at=t, updated_at=t,
+                                title=f"chat {i}", source="test", tags=["bulk"])
+            conv.add_message(Message(id="m1", role="user", content=[text_block(f"hi {i}")]))
+            d.save_conversation(conv)
+    return directory / "conversations.db"
+
+
+@pytest.fixture
+def many_db(_many_db_file, tmp_db_path):
+    """A private copy of the 250-conversation database."""
+    import shutil
+    shutil.copyfile(_many_db_file, f"{tmp_db_path}/conversations.db")
+    d = Database(tmp_db_path)
+    yield d
+    d.close()
+
+
+class TestGetConversationsBounds:
+    """llm-B12: limit was unbounded (-1 returned everything), an ids list
+    was silently cut to 20, and nothing past the first page was reachable."""
+
+    def _fn(self, d):
+        return _get_tool_fn(create_server(db=d), "get_conversations")
+
+    def test_negative_and_huge_limits_are_clamped(self, many_db):
+        fn = self._fn(many_db)
+        page = fn(tag="bulk", limit=-1)
+        assert len(page["conversations"]) == 1 and page["has_more"] is True
+        page = fn(tag="bulk", limit=10_000)
+        assert len(page["conversations"]) == 200
+        assert page["has_more"] is True and page["next_offset"] == 200
+
+    def test_ids_default_to_their_own_count(self, many_db):
+        fn = self._fn(many_db)
+        wanted = [f"c{i:03d}" for i in range(30)]
+        page = fn(ids=wanted)
+        assert {c["id"] for c in page["conversations"]} == set(wanted)
+        assert page["has_more"] is False and page["next_offset"] is None
+
+    def test_offset_pages_through_every_match_once(self, many_db):
+        fn = self._fn(many_db)
+        seen, offset = [], 0
+        while True:
+            page = fn(tag="bulk", limit=64, offset=offset)
+            seen += [c["id"] for c in page["conversations"]]
+            if not page["has_more"]:
+                break
+            offset = page["next_offset"]
+        assert len(seen) == 250 and len(set(seen)) == 250
+        assert seen[0] == "c249"  # newest first
+
+    def test_include_messages_pages_are_smaller_and_parsed(self, many_db):
+        fn = self._fn(many_db)
+        page = fn(tag="bulk", include_messages=True, limit=100)
+        assert len(page["conversations"]) == 20 and page["has_more"] is True
+        content = page["conversations"][0]["messages"][0]["content"]
+        assert content == [{"type": "text", "text": "hi 249"}]
+
+    def test_negative_offset_is_an_error(self, many_db):
+        from fastmcp.exceptions import ToolError
+        with pytest.raises(ToolError, match="offset"):
+            self._fn(many_db)(tag="bulk", offset=-5)
+
+    def test_empty_search_returns_an_empty_page(self, multi_db):
+        page = self._fn(multi_db)(search="!!!")
+        assert page == {"conversations": [], "has_more": False, "next_offset": None}
+
+    def test_sql_errors_are_scrubbed(self, multi_db, monkeypatch):
+        from fastmcp.exceptions import ToolError
+
+        def boom(*a, **k):
+            raise sqlite3.OperationalError("unable to open /home/someone/private/x.db")
+
+        monkeypatch.setattr(multi_db, "execute_sql", boom)
+        with pytest.raises(ToolError) as info:
+            self._fn(multi_db)(tag="python")
+        assert "/home/someone" not in str(info.value) and "<path>" in str(info.value)
+
+
+class TestGetConversationValidation:
+    """llm-B18: unknown formats and negative offsets were not rejected."""
+
+    def _fn(self, d):
+        return _get_tool_fn(create_server(db=d), "get_conversation")
+
+    def test_unknown_format_is_an_error(self, db):
+        from fastmcp.exceptions import ToolError
+        with pytest.raises(ToolError, match="Unknown format"):
+            self._fn(db)(id="c1", format="html")
+
+    @pytest.mark.parametrize("kwargs", [{"offset": -1}, {"limit": -1}])
+    def test_negative_offset_or_limit_is_an_error(self, db, kwargs):
+        from fastmcp.exceptions import ToolError
+        with pytest.raises(ToolError, match="0 or more"):
+            self._fn(db)(id="c1", path_index=0, **kwargs)
+
+    def test_valid_paging_still_works(self, db):
+        result = self._fn(db)(id="c1", path_index=0, offset=1, limit=1)
+        assert [m["id"] for m in result["messages"]] == ["m2"]
+
+
+class TestAppendMessageValidation:
+    def _fn(self, d):
+        return _get_tool_fn(create_server(db=d), "append_message")
+
+    def test_unknown_role_is_an_error(self, db):
+        from fastmcp.exceptions import ToolError
+        with pytest.raises(ToolError, match="Unknown role"):
+            self._fn(db)(conversation_id="c1", role="wizard",
+                         content=[text_block("x")], parent_message_id="m2")
+
+    @pytest.mark.parametrize("content", [[], [{"text": "no type"}], [{"type": ""}], ["str"]])
+    def test_blocks_need_a_type(self, db, content):
+        from fastmcp.exceptions import ToolError
+        with pytest.raises(ToolError, match="type"):
+            self._fn(db)(conversation_id="c1", role="user", content=content,
+                         parent_message_id="m2")
+        assert db.load_conversation("c1").message_count == 2
+
+
+class TestAddNoteValidation:
+    def test_missing_conversation_is_a_clear_error(self, db):
+        from fastmcp.exceptions import ToolError
+        fn = _get_tool_fn(create_server(db=db), "add_note")
+        with pytest.raises(ToolError, match="Conversation not found"):
+            fn(conversation_id="nope", text="x")
+
+
+class TestExecuteSqlBlobs:
+    def test_blob_values_are_encoded(self, db):
+        """llm-B17: a BLOB in the result crashed the response serializer."""
+        fn = _get_tool_fn(create_server(db=db), "execute_sql")
+        rows = fn(sql="SELECT x'fffe' AS b, randomblob(4) AS r, 1 AS n")
+        assert rows == [{"b": {"$blob": 2}, "r": {"$blob": 4}, "n": 1}]
+        json.dumps(rows)
+
+
+class TestToolAnnotations:
+    """Every tool states readOnlyHint and destructiveHint (contract C19)."""
+
+    EXPECTED = {
+        "get_record_kinds": (True, False),
+        "execute_sql": (True, False),
+        "get_conversation": (True, False),
+        "get_conversations": (True, False),
+        "update_conversations": (False, True),
+        "append_message": (False, False),
+        "add_note": (False, False),
+    }
+
+    def test_hints(self, db):
+        server = create_server(db=db)
+        for name, (read_only, destructive) in self.EXPECTED.items():
+            ann = server._tool_manager._tools[name].annotations
+            assert ann.readOnlyHint is read_only, name
+            assert ann.destructiveHint is destructive, name
+            assert ann.openWorldHint is False, name
+
+
+class TestInMemoryClient:
+    """The tools answer through a real MCP client session as well."""
+
+    @pytest.mark.asyncio
+    async def test_blob_and_paging_round_trip(self, many_db):
+        from fastmcp import Client
+
+        async with Client(create_server(db=many_db)) as client:
+            page = await client.call_tool("get_conversations", {"tag": "bulk", "limit": 3})
+            assert page.data["has_more"] is True
+            assert len(page.data["conversations"]) == 3
+            blob = await client.call_tool("execute_sql", {"sql": "SELECT x'00' AS b"})
+            assert blob.structured_content["result"] == [{"b": {"$blob": 1}}]
