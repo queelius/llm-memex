@@ -153,6 +153,27 @@ class TestArkivReadme:
         assert "https://github.com/queelius/arkiv" in readme
         assert "alonzo-church" not in readme
 
+    def test_readme_round_trip_command_merges(self):
+        """llm-B1: following the bundle README without --merge replaced the
+        source conversations with this text-only linear copy. Every
+        llm-memex import command the README shows must carry --merge."""
+        from llm_memex.exporters.arkiv_export import _readme_bytes
+
+        readme = _readme_bytes(num_conversations=3).decode("utf-8")
+        commands = [
+            line for line in readme.splitlines()
+            if line.strip().startswith("llm-memex import")
+        ]
+        assert commands
+        assert all("--merge" in line.split() for line in commands)
+
+    def test_spa_round_trip_help_merges(self):
+        """The HTML viewer's download-arkiv help names the same command."""
+        from llm_memex.exporters.html_template import get_template
+
+        page = get_template()
+        assert "<code>llm-memex import &lt;file&gt; --merge</code>" in page
+
 
 class TestExportEncoding:
     """R2: text exporters must write UTF-8 regardless of the locale default.

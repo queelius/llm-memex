@@ -1160,7 +1160,7 @@ html, body {
     <div class="settings-divider"></div>
     <div class="settings-field">
       <label>Round-trip</label>
-      <p class="settings-help">Download your archive as arkiv JSONL (gzipped). Feed the file to <code>llm-memex import</code> to merge annotations and chat continuations back into your primary DB.</p>
+      <p class="settings-help">Download your archive as arkiv JSONL (gzipped). Merge it back into your primary DB with <code>llm-memex import &lt;file&gt; --merge</code> to keep your annotations and chat continuations.</p>
       <button class="btn" id="download-arkiv-btn" onclick="downloadArkiv()">download archive (.jsonl.gz)</button>
       <button class="btn" onclick="downloadDb()" style="margin-left: 8px;">download raw .db</button>
     </div>
@@ -3366,7 +3366,7 @@ async function _gzipBytes(bytes) {
 
 /** Export all conversations as arkiv JSONL, gzipped, and trigger a
   * browser download. The resulting .jsonl.gz is consumable by
-  * `llm-memex import ... --format arkiv` for the round-trip. */
+  * `llm-memex import <file> --merge` for the round-trip. */
 async function downloadArkiv() {
   if (!db) return;
   var btn = document.getElementById("download-arkiv-btn");
