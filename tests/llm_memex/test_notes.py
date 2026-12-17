@@ -511,6 +511,15 @@ class TestNoteScript:
             return capsys.readouterr().out
         return ""
 
+    def _fail(self, db, script_args, status, capsys, apply=True):
+        """Run a call that must fail; return its stderr."""
+        with pytest.raises(SystemExit) as info:
+            self._run(db, script_args, apply=apply)
+        assert info.value.code == status
+        captured = capsys.readouterr()
+        assert "Error" in captured.err
+        return captured.err
+
     def test_note_script_discovered(self):
         """note script is discoverable via the framework."""
         from llm_memex.scripts import load_script
@@ -555,19 +564,11 @@ class TestNoteScript:
 
     def test_add_missing_conv(self, db_with_conversation, capsys):
         db = db_with_conversation
-        out = self._run(
-            db, ["add", "orphan", "text"],
-            apply=True, capsys=capsys,
-        )
-        assert "Error" in out
+        self._fail(db, ["add", "orphan", "text"], 2, capsys)
 
     def test_add_missing_text(self, db_with_conversation, capsys):
         db = db_with_conversation
-        out = self._run(
-            db, ["add", "--conv", "c1"],
-            apply=True, capsys=capsys,
-        )
-        assert "Error" in out
+        self._fail(db, ["add", "--conv", "c1"], 2, capsys)
 
     def test_list(self, db_with_conversation, capsys):
         db = db_with_conversation
@@ -591,11 +592,7 @@ class TestNoteScript:
 
     def test_list_missing_conv(self, db_with_conversation, capsys):
         db = db_with_conversation
-        out = self._run(
-            db, ["list"],
-            apply=False, capsys=capsys,
-        )
-        assert "Error" in out
+        self._fail(db, ["list"], 2, capsys, apply=False)
 
     def test_list_filters_by_msg(self, db_with_conversation, capsys):
         db = db_with_conversation
@@ -631,11 +628,7 @@ class TestNoteScript:
 
     def test_search_missing_query(self, db_with_conversation, capsys):
         db = db_with_conversation
-        out = self._run(
-            db, ["search"],
-            apply=False, capsys=capsys,
-        )
-        assert "Error" in out
+        self._fail(db, ["search"], 2, capsys, apply=False)
 
     def test_search_multi_word_query(self, db_with_conversation, capsys):
         db = db_with_conversation
@@ -669,19 +662,46 @@ class TestNoteScript:
 
     def test_delete_missing_id(self, db_with_conversation, capsys):
         db = db_with_conversation
-        out = self._run(
-            db, ["delete"],
-            apply=True, capsys=capsys,
-        )
-        assert "Error" in out
+        self._fail(db, ["delete"], 2, capsys)
 
-    def test_delete_nonexistent(self, db_with_conversation, capsys):
+    @pytest.mark.parametrize("apply", [False, True])
+    def test_delete_nonexistent(self, db_with_conversation, capsys, apply):
+        """llm-B16: deleting an unknown id printed 'not found' and exited 0."""
         db = db_with_conversation
-        out = self._run(
-            db, ["delete", "bogus-id"],
-            apply=True, capsys=capsys,
-        )
-        assert "not found" in out
+        err = self._fail(db, ["delete", "bogus-id"], 1, capsys, apply=apply)
+        assert "not found" in err
+
+    def test_list_prints_ids_delete_accepts(self, db_with_conversation, capsys):
+        """llm-B16: list printed a 12-character prefix that delete then
+        refused. The printed id must be the whole id."""
+        db = db_with_conversation
+        note_id = db.add_note(conversation_id="c1", text="find me")
+        out = self._run(db, ["list", "--conv", "c1"], capsys=capsys)
+        assert f"[{note_id}]" in out
+        out = self._run(db, ["search", "find"], capsys=capsys)
+        assert f"[{note_id}]" in out and "conv c1 " in out
+        printed = out.split("[", 1)[1].split("]", 1)[0]
+        out = self._run(db, ["delete", printed], apply=True, capsys=capsys)
+        assert "Deleted" in out
+        assert db.get_notes(conversation_id="c1") == []
+
+    @pytest.mark.parametrize("apply", [False, True])
+    def test_add_to_missing_conversation_fails_cleanly(
+        self, db_with_conversation, capsys, apply
+    ):
+        """llm-B16: add --conv <missing> raised a raw IntegrityError."""
+        db = db_with_conversation
+        err = self._fail(db, ["add", "--conv", "nope", "text"], 1, capsys, apply=apply)
+        assert "conversation nope not found" in err
+        assert db.get_notes() == []
+
+    def test_add_to_missing_message_fails_cleanly(self, db_with_conversation, capsys):
+        db = db_with_conversation
+        err = self._fail(db, ["add", "--conv", "c1", "--msg", "nope", "x"], 1, capsys)
+        assert "message nope not found" in err
+
+    def test_missing_action_fails(self, db_with_conversation, capsys):
+        self._fail(db_with_conversation, [], 2, capsys, apply=False)
 
 
 # ---------------------------------------------------------------------------
