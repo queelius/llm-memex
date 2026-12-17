@@ -18,7 +18,7 @@ from fastmcp.exceptions import ToolError
 from pydantic import Field
 
 from llm_memex.config import load_config, DatabaseRegistry
-from llm_memex.db import _fmt_dt
+from llm_memex.db import QueryLimitError, _fmt_dt
 from llm_memex.models import Message
 
 # Absolute filesystem paths, scrubbed from error strings before they cross the
@@ -107,6 +107,13 @@ def _get_registry(ctx) -> DatabaseRegistry | None:
 # Upper bound on rows execute_sql will return, so an unbounded query (e.g. a
 # cartesian product or a SELECT * over a huge table) cannot exhaust memory.
 _MAX_SQL_ROWS = 10000
+# execute_sql's time and size bounds. A tool call runs on the server's event
+# loop, so a runaway query (a recursive CTE without an end, say) would
+# otherwise freeze every tool. Generous on purpose: a LIKE scan over a
+# multi-GB archive is slow but legitimate. The shared contract (C12) may
+# tighten them.
+_SQL_TIMEOUT_SECONDS = 30.0
+_MAX_SQL_BYTES = 4 * 1024 * 1024
 
 # get_conversations page sizes: the most conversations one call returns, and
 # the (smaller) most when each carries all of its messages.
@@ -308,7 +315,9 @@ Enrichments:
 Starred/pinned (use IS NOT NULL for boolean timestamp columns):
   SELECT id, title FROM conversations WHERE starred_at IS NOT NULL
 
-BLOB values come back as {"$blob": <length in bytes>}.
+BLOB values come back as {"$blob": <length in bytes>}. A query is stopped after 30 s, and a
+result over 10,000 rows or about 4 MB is an error: add a LIMIT, select fewer columns, or
+substr() long text.
 """
         database = _get_db_from_ctx(mcp, ctx, db)
         allow_writes = _sql_write_from_ctx(mcp, ctx)
@@ -316,7 +325,10 @@ BLOB values come back as {"$blob": <length in bytes>}.
             rows = database.execute_agent_sql(
                 sql, tuple(params) if params else (), max_rows=_MAX_SQL_ROWS + 1,
                 allow_writes=allow_writes,
+                timeout=_SQL_TIMEOUT_SECONDS, max_bytes=_MAX_SQL_BYTES,
             )
+        except QueryLimitError as e:
+            raise ToolError(str(e))
         except Exception as e:
             raise _sql_error_to_tool_error(e, database.readonly or not allow_writes)
         if len(rows) > _MAX_SQL_ROWS:

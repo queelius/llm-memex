@@ -993,6 +993,85 @@ class TestExecuteSqlBlobs:
         json.dumps(rows)
 
 
+_RUNAWAY = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
+
+
+class TestExecuteSqlBounds:
+    """llm-B11: a runaway query froze every tool (the audit's runaway.py: a
+    recursive CTE was still running when a 60 s timeout killed the
+    process), and nothing capped the bytes of a result."""
+
+    @pytest.fixture
+    def quick(self, monkeypatch):
+        import llm_memex.mcp
+        monkeypatch.setattr(llm_memex.mcp, "_SQL_TIMEOUT_SECONDS", 0.3)
+
+    def test_runaway_query_is_stopped(self, multi_db, quick):
+        import time
+        from fastmcp.exceptions import ToolError
+        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
+        start = time.monotonic()
+        with pytest.raises(ToolError, match="stopped after 0.3 s"):
+            fn(sql=_RUNAWAY + "SELECT count(*) FROM c")
+        assert time.monotonic() - start < 10
+        # The connection is usable afterwards, with no deadline left on it.
+        assert fn(sql="SELECT COUNT(*) AS n FROM conversations") == [{"n": 3}]
+
+    def test_runaway_during_fetch_is_stopped(self, multi_db, quick):
+        """Rows stream out while the deadline runs; a slow producer is cut too."""
+        from fastmcp.exceptions import ToolError
+        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
+        # The first row is instant (execute returns); the second runs away.
+        slow = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c "
+                "WHERE x < 10) SELECT x, CASE WHEN x > 1 THEN (SELECT count(*) FROM "
+                "(WITH RECURSIVE d(y) AS (SELECT 1 UNION ALL SELECT y+1 FROM d) "
+                "SELECT y FROM d LIMIT 1000000000)) END AS n FROM c")
+        with pytest.raises(ToolError, match="stopped after"):
+            fn(sql=slow)
+
+    def test_runaway_write_is_stopped_and_rolled_back(self, multi_db, quick):
+        from fastmcp.exceptions import ToolError
+        fn = _get_tool_fn(create_server(db=multi_db, sql_write=True), "execute_sql")
+        with pytest.raises(ToolError, match="stopped after"):
+            fn(sql=_RUNAWAY + "INSERT INTO tags(conversation_id, tag) "
+                              "SELECT 'c1', 'runaway-' || x FROM c")
+        assert multi_db.execute_sql(
+            "SELECT COUNT(*) AS n FROM tags WHERE tag LIKE 'runaway-%'") == [{"n": 0}]
+        # Structured writes still work on the same connection.
+        update = _get_tool_fn(create_server(db=multi_db), "update_conversations")
+        update(ids=["c1"], add_tags=["after"])
+        assert multi_db.execute_sql(
+            "SELECT COUNT(*) AS n FROM tags WHERE tag = 'after'") == [{"n": 1}]
+
+    def test_large_result_is_refused(self, multi_db, monkeypatch):
+        """A single row of group_concat(content) was 0.9 MB on a tiny DB."""
+        import llm_memex.mcp
+        from fastmcp.exceptions import ToolError
+        monkeypatch.setattr(llm_memex.mcp, "_MAX_SQL_BYTES", 1000)
+        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
+        with pytest.raises(ToolError, match="larger than 1000 bytes"):
+            fn(sql="SELECT replace(hex(zeroblob(1000)), '0', 'x') AS pad")
+        with pytest.raises(ToolError, match="larger than 1000 bytes"):
+            fn(sql=_RUNAWAY + "SELECT x, 'some text' AS t FROM c LIMIT 5000")
+        # Within the budget, the result is whole.
+        assert len(fn(sql="SELECT id FROM conversations")) == 3
+
+    def test_default_budget_allows_a_full_page_of_ids(self, multi_db):
+        """The federation pages ids 500 at a time; 10,000 is the row cap."""
+        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
+        rows = fn(sql=_RUNAWAY + "SELECT printf('%036d', x) AS id FROM c LIMIT 10000")
+        assert len(rows) == 10000
+
+    def test_database_level_bounds(self, multi_db):
+        from llm_memex.db import QueryLimitError
+        with pytest.raises(QueryLimitError):
+            multi_db.execute_agent_sql(_RUNAWAY + "SELECT count(*) FROM c", timeout=0.2)
+        assert multi_db.execute_agent_sql(
+            "SELECT 1 AS one", timeout=0.2, max_bytes=100) == [{"one": 1}]
+        # Without bounds, behavior is unchanged.
+        assert multi_db.execute_agent_sql("SELECT 2 AS two") == [{"two": 2}]
+
+
 class TestToolAnnotations:
     """Every tool states readOnlyHint and destructiveHint (contract C19)."""
 
