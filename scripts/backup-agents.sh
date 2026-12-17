@@ -27,8 +27,12 @@
 # Compared with backup-claude-code.sh this adds the agy step and Codex's
 # archived_sessions root (threads archived before a backup saw them were
 # never imported), and:
-#   - one run at a time: flock on $BACKUP_LOCK; a second run logs a line
-#     and exits 0;
+#   - one run at a time: flock on $BACKUP_LOCK, which records when the
+#     holding run started. A second run logs a line and exits 0, unless
+#     the holder started more than BACKUP_HUNG_HOURS (12) ago: then it is
+#     probably hung (an orphaned import keeps the lock after its script
+#     dies), so the second run logs an ERROR, raises the desktop
+#     notification and exits 1, every day until the holder is gone;
 #   - every import runs under nice and ionice, and logs its UTC start,
 #     duration, exit status and peak RSS (from GNU time, when installed);
 #   - a failing step no longer stops the later ones; the run then exits 1
@@ -48,13 +52,16 @@
 #   AGY_HOME        Antigravity CLI home   (~/.gemini/antigravity-cli)
 #   BACKUP_STEPS    space-separated subset of the steps above (default: all)
 #   BACKUP_LOG, BACKUP_STATUS, BACKUP_LOCK   file locations under MEMEX_HOME
-#   BACKUP_NOTIFY   0 disables the failure notification
+#   BACKUP_NOTIFY   0 disables the failure and hung-run notifications
+#   BACKUP_HUNG_HOURS  age in hours past which a lock holder counts as hung (12)
 #   BACKUP_NICE     0 runs imports at normal CPU and I/O priority
 #
 # Installing (Wave 3, Alex): merge the llm-memex branch into the live tree
 # first (this script relies on its --db checks), run it once by hand
-# against a scratch HOME as the R4 backup guard, then point the cron entry
-# (`crontab -l`) at it. The agy step loads every stored agy conversation on
+# against a scratch HOME as the R4 backup guard (set HOME, MEMEX_CONFIG
+# and TMPDIR to the scratch tree, as tests/llm_memex/test_backup_script.py
+# does; with no overrides it writes the live ~/.memex databases), then
+# point the cron entry (`crontab -l`) at it. The agy step loads every stored agy conversation on
 # each run (accumulating importer); expect it to add minutes until the
 # skip-before-parse work lands.
 #
@@ -80,13 +87,38 @@ exec >>"$LOG" 2>&1
 
 ts() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 
+notify() {  # notify SUMMARY BODY: a desktop alert, unless BACKUP_NOTIFY=0
+  [[ "${BACKUP_NOTIFY:-1}" == "0" ]] && return 0
+  # cron has no session env; reach the user's desktop bus explicitly.
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+    notify-send --urgency=critical "$1" "$2" 2>/dev/null || true
+}
+
 # One run at a time. A run still going when the next one starts (a slow
-# full re-import) must not be joined by a second writer.
-exec 9>"$LOCK"
+# full re-import) must not be joined by a second writer. Every import
+# inherits the lock, so an import that outlives its script keeps it; the
+# holder's start time (first word of the lock file) tells a slow run from
+# a hung one. Open for append: a waiting run must not clobber that record.
+HUNG_HOURS="${BACKUP_HUNG_HOURS:-12}"
+[[ $HUNG_HOURS =~ ^(0|[1-9][0-9]{0,5})$ ]] || HUNG_HOURS=12
+exec 9>>"$LOCK"
 if ! flock -n 9; then
+  held_since="" holder_pid=""
+  read -r held_since holder_pid _ <"$LOCK" 2>/dev/null || true
+  [[ $holder_pid =~ ^[0-9]+$ ]] || holder_pid="?"
+  if [[ $held_since =~ ^[1-9][0-9]{0,11}$ ]] \
+      && (( $(date +%s) - held_since >= HUNG_HOURS * 3600 )); then
+    echo "ERROR: backup skipped @ $(ts): the run holding $LOCK" \
+      "(script pid $holder_pid) started $(date -u -d "@$held_since" '+%Y-%m-%dT%H:%M:%SZ')," \
+      "over ${HUNG_HOURS}h ago; it may be hung"
+    notify "llm-memex agent backup stuck" \
+      "a run has held the lock for over ${HUNG_HOURS}h; see $LOG"
+    exit 1
+  fi
   echo "===== backup skipped @ $(ts): another run holds $LOCK ====="
   exit 0
 fi
+printf '%s %s\n' "$(date +%s)" "$$" >"$LOCK"
 
 CURRENT_STEP="(setup)"
 FAILED=0
@@ -98,11 +130,7 @@ notify_failure() {
   rm -rf "$WORK"
   [[ $status -eq 0 ]] && return
   echo "ERROR: backup failed with exit $status @ $(ts) (last step: $CURRENT_STEP)"
-  [[ "${BACKUP_NOTIFY:-1}" == "0" ]] && return
-  # cron has no session env; reach the user's desktop bus explicitly.
-  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
-    notify-send --urgency=critical "llm-memex agent backup failed" \
-    "exit $status; see $LOG" 2>/dev/null || true
+  notify "llm-memex agent backup failed" "exit $status; see $LOG"
 }
 trap notify_failure EXIT
 trap 'echo "ERROR: interrupted by SIGTERM @ $(ts) during $CURRENT_STEP"; exit 143' TERM

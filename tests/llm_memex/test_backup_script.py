@@ -196,18 +196,79 @@ def test_full_run_imports_every_source_and_writes_status(scratch, tmp_path):
         "codex/sessions", "codex/archived_sessions", "agy"]
 
 
-def test_a_held_lock_skips_the_run(scratch, tmp_path):
-    home = scratch
+def _notify_spy(tmp_path):
+    """A notify-send that records its arguments. Returns (PATH, record file)."""
+    bin_dir = tmp_path / "notify-bin"
+    bin_dir.mkdir(exist_ok=True)
+    record = tmp_path / "notifications.txt"
+    spy = bin_dir / "notify-send"
+    spy.write_text(f'#!/bin/sh\nprintf "%s|" "$@" >> "{record}"\necho >> "{record}"\n')
+    spy.chmod(0o755)
+    return f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}", record
+
+
+def _hold_lock_and_run(home, tmp_path, age, **env_extra):
+    """Run the script while another 'run' (script pid 4242) that started
+    *age* seconds ago holds the lock; *age* None leaves its start unknown.
+    Returns (result, lock file text afterwards)."""
+    import time
     lock = home / ".memex" / "backup-agents.lock"
     with open(lock, "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = _run(home, _wrapper(tmp_path))
-    assert result.returncode == 0
+        held.write(f"{int(time.time()) - age} 4242\n" if age is not None else "")
+        held.flush()
+        result = _run(home, _wrapper(tmp_path), **env_extra)
+        return result, lock.read_text()
+
+
+def test_a_held_lock_skips_the_run(scratch, tmp_path):
+    home = scratch
+    path, notes = _notify_spy(tmp_path)
+    for age in (None, 3600):  # holder start unknown, or one hour ago
+        result, lock_text = _hold_lock_and_run(home, tmp_path, age,
+                                               PATH=path, BACKUP_NOTIFY="1")
+        assert result.returncode == 0
+        if age is not None:  # the waiting run left the holder's record alone
+            assert lock_text.endswith(" 4242\n")
     log = (home / ".memex" / "backup-agents.log").read_text()
-    assert "backup skipped" in log and "another run holds" in log
-    assert "backup run @" not in log
+    assert log.count("another run holds") == 2
+    assert "backup run @" not in log and "ERROR" not in log
+    assert not notes.exists()
     assert not (home / ".memex" / "backup-status.json").exists()
     assert not (home / ".memex" / "codex").exists()
+
+
+def test_a_lock_held_too_long_raises_an_alert(scratch, tmp_path):
+    """An import that outlives its script keeps the lock. Skipping quietly
+    every day after that would hide a stopped backup (review llm-A-R4)."""
+    home = scratch
+    path, notes = _notify_spy(tmp_path)
+    result, lock_text = _hold_lock_and_run(home, tmp_path, 13 * 3600,
+                                           PATH=path, BACKUP_NOTIFY="1")
+    assert result.returncode == 1
+    assert result.stdout == "" and result.stderr == ""
+    log = (home / ".memex" / "backup-agents.log").read_text()
+    assert "ERROR: backup skipped" in log and "it may be hung" in log
+    assert "script pid 4242" in log
+    assert "backup run @" not in log
+    assert notes.read_text().count("llm-memex agent backup stuck") == 1
+    assert lock_text.endswith(" 4242\n")
+    assert not (home / ".memex" / "codex").exists()
+    # The threshold is configurable; below it the skip stays quiet.
+    result, _ = _hold_lock_and_run(home, tmp_path, 13 * 3600, PATH=path,
+                                   BACKUP_NOTIFY="1", BACKUP_HUNG_HOURS="24")
+    assert result.returncode == 0
+    assert notes.read_text().count("llm-memex agent backup stuck") == 1
+
+
+def test_a_run_records_its_start_in_the_lock(scratch, tmp_path):
+    import time
+    home = scratch
+    before = int(time.time())
+    result = _run(home, _wrapper(tmp_path), BACKUP_STEPS="agy")
+    assert result.returncode == 0
+    started, pid = (home / ".memex" / "backup-agents.lock").read_text().split()
+    assert before <= int(started) <= int(time.time()) and pid.isdigit()
 
 
 def test_a_failed_step_does_not_stop_the_others_or_claim_success(scratch, tmp_path):
