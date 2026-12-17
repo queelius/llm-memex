@@ -1,5 +1,6 @@
 """Tests for HTML SPA template."""
 
+import pytest
 from llm_memex.exporters.html_template import get_template
 
 
@@ -1363,17 +1364,103 @@ class TestHtmlExporter:
         (assets_dir / "new.png").write_bytes(b"new")
 
         out_dir = tmp_path / "site"
-        out_dir.mkdir()
-        # Pre-existing dest assets with a stale file
-        dest_assets = out_dir / "assets"
-        dest_assets.mkdir()
-        (dest_assets / "old.png").write_bytes(b"old")
-
         db_path = str(db_dir / "conversations.db")
+        # A previous export, whose assets/ holds a file no longer referenced
+        export([_make_conv()], str(out_dir), db_path=db_path)
+        (out_dir / "assets" / "old.png").write_bytes(b"old")
+
         export([_make_conv()], str(out_dir), db_path=db_path)
 
         assert (out_dir / "assets" / "new.png").exists()
         assert not (out_dir / "assets" / "old.png").exists()
+
+    @staticmethod
+    def _source_db(tmp_path):
+        from llm_memex.db import Database
+
+        db_dir = tmp_path / "db"
+        with Database(str(db_dir)) as db:
+            db.save_conversation(_make_conv())
+        return str(db_dir / "conversations.db")
+
+    def test_export_refuses_a_foreign_site(self, tmp_path):
+        """llm-B8: exporting into someone's site silently replaced its
+        index.html and deleted its assets/ tree."""
+        from llm_memex.exporters.html import export
+
+        site = tmp_path / "mysite"
+        (site / "assets" / "css").mkdir(parents=True)
+        (site / "assets" / "css" / "site.css").write_text("body {}")
+        (site / "index.html").write_text("<html><title>My site</title></html>")
+        before = sorted(p.relative_to(site).as_posix() for p in site.rglob("*"))
+        with pytest.raises(ValueError, match="does not hold an llm-memex HTML export"):
+            export([], str(site), db_path=self._source_db(tmp_path))
+        assert sorted(p.relative_to(site).as_posix() for p in site.rglob("*")) == before
+        assert (site / "assets" / "css" / "site.css").read_text() == "body {}"
+        assert "My site" in (site / "index.html").read_text()
+
+    @pytest.mark.parametrize("stray", ["notes.txt", "assets"])
+    def test_export_refuses_a_non_empty_folder_without_a_viewer(self, tmp_path, stray):
+        from llm_memex.exporters.html import export
+
+        out = tmp_path / "out"
+        out.mkdir()
+        if stray == "assets":
+            (out / "assets").mkdir()
+            (out / "assets" / "keep.png").write_bytes(b"keep")
+        else:
+            (out / stray).write_text("keep")
+        with pytest.raises(ValueError, match="not empty"):
+            export([], str(out), db_path=self._source_db(tmp_path))
+        assert not (out / "index.html").exists()
+
+    def test_export_over_a_previous_export_keeps_other_files(self, tmp_path):
+        """A previous export (no marker; the viewer page plus its database)
+        is refreshed in place, and files beside it, such as a CNAME, stay."""
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source)
+        (out / "CNAME").write_text("archive.example")
+        export([], str(out), db_path=source)
+        assert (out / "CNAME").read_text() == "archive.example"
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_over_a_legacy_raw_db_export(self, tmp_path):
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source, compress_db=False)
+        assert (out / "conversations.db").is_file()
+        export([], str(out), db_path=source)
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_over_a_failed_export(self, tmp_path):
+        """A run that died after writing the page but before the database
+        left only the export's own names; the next run may finish it."""
+        from llm_memex.exporters.html import export
+
+        out = tmp_path / "out"
+        export([], str(out))  # page and sql.js only
+        assert not (out / "conversations.db.gz").exists()
+        export([], str(out), db_path=self._source_db(tmp_path))
+        assert (out / "conversations.db.gz").is_file()
+
+    def test_export_refuses_symlinked_bundle_names(self, tmp_path):
+        from llm_memex.exporters.html import export
+
+        source = self._source_db(tmp_path)
+        out = tmp_path / "out"
+        export([], str(out), db_path=source)
+        elsewhere = tmp_path / "elsewhere.html"
+        elsewhere.write_text("not ours")
+        (out / "index.html").unlink()
+        (out / "index.html").symlink_to(elsewhere)
+        with pytest.raises(ValueError, match="symbolic link"):
+            export([], str(out), db_path=source)
+        assert elsewhere.read_text() == "not ours"
 
     def test_export_vendors_sql_js(self, tmp_path):
         """sql-wasm.js and sql-wasm.wasm are shipped alongside index.html."""

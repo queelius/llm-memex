@@ -37,7 +37,8 @@ def test_assets_follow_retained_content_not_sibling_directory(tmp_path):
     (assets / "private.png").write_bytes(b"private")
     (assets / "orphan.png").write_bytes(b"orphan")
     output = tmp_path / "output"
-    (output / "assets").mkdir(parents=True)
+    # A previous export, whose assets/ holds a file no longer referenced
+    export([], str(output), db_path=str(source / "conversations.db"), compress_db=False)
     (output / "assets/stale.png").write_bytes(b"previous export")
     export([], str(output), db_path=str(source / "conversations.db"), compress_db=False)
     files = {p.relative_to(output / "assets").as_posix() for p in (output / "assets").rglob("*") if p.is_file()}

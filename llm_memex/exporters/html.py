@@ -18,6 +18,61 @@ from llm_memex.models import Conversation
 
 _VENDORED_DIR = Path(__file__).parent / "vendored"
 _SQL_JS_FILES = ("sql-wasm.js", "sql-wasm.wasm")
+_DB_FILES = ("conversations.db", "conversations.db.gz")
+# Every name an HTML export writes into its destination. assets/ is
+# replaced wholesale.
+_BUNDLE_NAMES = frozenset(("index.html", "assets", *_SQL_JS_FILES, *_DB_FILES))
+# Strings in the index.html of every llm-memex HTML export, from the first
+# template on, which together tell its viewer apart from another page.
+_VIEWER_SIGNATURE = ("<title>memex</title>", "initSqlJs", "conversations.db")
+
+
+def _is_viewer_page(path: Path) -> bool:
+    """True when *path* is a regular file holding the llm-memex viewer."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return all(marker in text for marker in _VIEWER_SIGNATURE)
+
+
+def check_bundle_destination(out_dir: Path) -> None:
+    """Refuse a destination that holds anything but an llm-memex HTML export.
+
+    An export rewrites ``index.html``, the sql.js files and the database
+    and replaces ``assets/`` wholesale, so it may only write into a missing
+    or empty folder or over a previous export: its viewer page beside a
+    ``conversations.db(.gz)`` (other files, such as a CNAME, stay), or a
+    failed export holding only the export's own names. Exports made before
+    this check carry no marker, so the viewer page itself is the signature.
+    No name the export writes may be a symbolic link. Called before any
+    file is touched; raises ``ValueError``.
+    """
+    out_dir = Path(out_dir)
+    if not out_dir.exists() and not out_dir.is_symlink():
+        return
+    if not out_dir.is_dir():
+        raise ValueError(f"{out_dir} exists and is not a folder")
+    entries = list(out_dir.iterdir())
+    if not entries:
+        return
+    for name in sorted(_BUNDLE_NAMES):
+        if (out_dir / name).is_symlink():
+            raise ValueError(
+                f"{out_dir / name} is a symbolic link; refusing to write through it"
+            )
+    if _is_viewer_page(out_dir / "index.html") and (
+        any((out_dir / name).is_file() for name in _DB_FILES)
+        or all(entry.name in _BUNDLE_NAMES for entry in entries)
+    ):
+        return
+    raise ValueError(
+        f"{out_dir} is not empty and does not hold an llm-memex HTML export; "
+        "refusing to overwrite its index.html or replace its assets/. "
+        "Export to a new or empty folder."
+    )
 
 
 def export(conversations: List[Conversation], path: str, **kwargs) -> None:
@@ -38,7 +93,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         Not used directly (the DB copy carries all data), but accepted for
         exporter API compatibility.
     path : str
-        Destination directory to create/populate.
+        Destination directory: missing, empty, or a previous HTML export
+        (see :func:`check_bundle_destination`).
     **kwargs :
         db_path : str, optional
             Path to the source conversations.db file.  When provided (and not
@@ -67,6 +123,7 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         if aliases_db:
             raise ValueError("Export destination must not overwrite the source database or assets")
         check_destination(Path(db_path), out_dir)
+    check_bundle_destination(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     compress_db = kwargs.get("compress_db", True)
     # The CLI passes include_notes=False for `--no-notes`. The DB copy is
