@@ -130,3 +130,23 @@ def test_on_db_loaded_ensures_the_notes_table():
     page = get_template()
     body = page.split("function onDbLoaded() {", 1)[1].split("\n}\n", 1)[0]
     assert "ensureNotesTable();" in body
+
+
+def test_arkiv_download_keeps_notes_on_their_own_conversation(tmp_path):
+    """llm-B4: notes were grouped by message id alone, and message ids repeat
+    across conversations (msg_0, msg_1, ...), so a note on one conversation
+    was attached to every conversation sharing the id."""
+    src = tmp_path / "src"
+    with Database(str(src)) as db:
+        for cid in ("conv-g1", "conv-g2"):
+            db.save_conversation(_conv(cid, Message(
+                id="msg_0", role="user", content=[text_block(f"hello from {cid}")])))
+        db.add_note(conversation_id="conv-g2", message_id="msg_0", text="note on g2")
+    out = tmp_path / "bundle"
+    html_export([], str(out), db_path=str(src / "conversations.db"))
+    result = _run(tmp_path / "run", out / "conversations.db.gz", """
+        return ctx._buildArkivRecords().map(r => [r.metadata.conversation_id,
+                                                  r.metadata.notes || []]);
+    """)
+    by_conv = {cid: [n["text"] for n in notes] for cid, notes in result}
+    assert by_conv == {"conv-g1": [], "conv-g2": ["note on g2"]}

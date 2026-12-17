@@ -3313,15 +3313,20 @@ function _buildArkivRecords() {
       tags: c.tags_joined ? c.tags_joined.split("\u0001") : []
     };
   }
-  /* Message-level notes grouped by message_id for inline attachment. */
+  /* Message-level notes grouped by (conversation_id, message_id) for
+     inline attachment. Message ids are unique only within a
+     conversation (several importers number them msg_0, msg_1, ...),
+     so the message id alone would hand a note to every conversation
+     that shares it. */
   var noteRows = _queryNotes(
-    "SELECT id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
+    "SELECT id, conversation_id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
   );
   var notesByMsg = {};
   for (var ni = 0; ni < noteRows.length; ni++) {
     var nr = noteRows[ni];
-    if (!notesByMsg[nr.message_id]) notesByMsg[nr.message_id] = [];
-    notesByMsg[nr.message_id].push({ id: nr.id, text: nr.text });
+    var nkey = nr.conversation_id + "\u0001" + nr.message_id;
+    if (!notesByMsg[nkey]) notesByMsg[nkey] = [];
+    notesByMsg[nkey].push({ id: nr.id, text: nr.text });
   }
   var msgs = query(
     "SELECT conversation_id, id, role, content, model, created_at FROM messages ORDER BY conversation_id, created_at"
@@ -3345,7 +3350,7 @@ function _buildArkivRecords() {
     else if (conv.model) meta.model = conv.model;
     meta.message_id = msg.id;
     if (conv.tags && conv.tags.length) meta.tags = conv.tags;
-    var notes = notesByMsg[msg.id];
+    var notes = notesByMsg[msg.conversation_id + "\u0001" + msg.id];
     if (notes && notes.length) meta.notes = notes;
     records.push({
       mimetype: "text/plain",
