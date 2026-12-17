@@ -25,7 +25,10 @@ replaces a full transcript; ``metadata.session_id`` links the two.
 Pasted text is kept: ``display`` shows ``[Pasted text #N ...]`` and the
 pasted content follows as its own text block, inline (``content``) or from
 ``<claude home>/paste-cache/<contentHash>.txt``. A paste whose cache file is
-gone is counted, not fatal.
+gone is counted, not fatal. Claude Code cleans that cache, while this
+archive exists to outlive pruning, so each message that lost a paste this
+way is listed in ``_provenance["unreadable_parts"]`` (message id -> count),
+and the CLI keeps the stored copy's paste blocks for it (llm-A-B3).
 """
 import hashlib
 import json
@@ -133,11 +136,13 @@ def _group(rec: Dict[str, Any], when: datetime) -> Tuple[str, str]:
 
 
 def _pasted_blocks(rec: Dict[str, Any], paste_cache: Path,
-                   skipped: Counter) -> List[Dict[str, Any]]:
+                   skipped: Counter) -> Tuple[List[Dict[str, Any]], int]:
+    """``(text blocks, number of pastes whose cache file is gone)``."""
     pasted = rec.get("pastedContents")
     if not isinstance(pasted, dict):
-        return []
+        return [], 0
     blocks = []
+    gone = 0
     # Keys are paste numbers ("1", "2", ...), matching "[Pasted text #N]".
     for key in sorted(pasted, key=lambda k: (0, int(k), k) if k.isdigit() else (1, 0, k)):
         item = pasted[key]
@@ -155,10 +160,11 @@ def _pasted_blocks(rec: Dict[str, Any], paste_cache: Path,
                     content = None
             if content is None:
                 skipped["paste/<cache file missing>"] += 1
+                gone += 1
                 continue
         if content.strip():
             blocks.append(text_block(content))
-    return blocks
+    return blocks, gone
 
 
 def _title(prompts: List[str]) -> str:
@@ -226,9 +232,11 @@ def _import_files(paths: List[Path], skipped: Counter) -> List[Conversation]:
         )
         parent: Optional[str] = None
         seen: set = set()
+        unreadable: Dict[str, int] = {}
         for when, rec, paste_cache in items:
             blocks = ([text_block(rec["display"])] if rec["display"].strip() else [])
-            blocks += _pasted_blocks(rec, paste_cache, skipped)
+            pasted, gone = _pasted_blocks(rec, paste_cache, skipped)
+            blocks += pasted
             if not blocks:
                 skipped["<empty prompt>"] += 1
                 continue
@@ -239,6 +247,8 @@ def _import_files(paths: List[Path], skipped: Counter) -> List[Conversation]:
                     n += 1
                 msg_id = f"{msg_id}~{n}"
             seen.add(msg_id)
+            if gone:
+                unreadable[msg_id] = gone
             conv.add_message(Message(id=msg_id, role="user", content=blocks,
                                      parent_id=parent, created_at=when))
             parent = msg_id
@@ -257,5 +267,7 @@ def _import_files(paths: List[Path], skipped: Counter) -> List[Conversation]:
             "source_id": g["session"] if g["layout"] == LAYOUT_SESSION else conv_id,
             "source_format": g["layout"],
         }
+        if unreadable:
+            conv.metadata["_provenance"]["unreadable_parts"] = unreadable
         convs.append(conv)
     return convs

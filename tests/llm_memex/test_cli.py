@@ -2172,3 +2172,92 @@ class TestKeepMissingParents:
             parents, conv = self._parents(db)
         assert parents == {"a": None, "b": "a"}
         assert {m.id for p in conv.get_all_paths() for m in p} == {"a", "b"}
+
+
+# ── claude_code_history: pastes whose cache file is gone (llm-A-B3) ─────
+
+
+class TestHistoryPasteCacheLoss:
+    T0 = 1767225600000
+
+    def _entry(self, display, ts, pasted=None):
+        return {"display": display, "pastedContents": pasted or {},
+                "timestamp": ts, "project": "/p", "sessionId": "s1"}
+
+    def _setup(self, tmp_path, pastes):
+        home = tmp_path / "claude"
+        (home / "paste-cache").mkdir(parents=True)
+        pasted = {}
+        for n, (digest, text) in enumerate(pastes.items(), start=1):
+            (home / "paste-cache" / f"{digest}.txt").write_text(text)
+            pasted[str(n)] = {"id": n, "type": "text", "contentHash": digest}
+        hist = home / "history.jsonl"
+        hist.write_text(json.dumps(self._entry("look at [Pasted text #1]", self.T0,
+                                               pasted)) + "\n")
+        return home, hist
+
+    def _import(self, hist, db_dir, *extra):
+        return _run_cli([*_CLI_PREFIX, "import", str(hist), "--format",
+                         "claude_code_history", "--db", str(db_dir), *extra])
+
+    def _blocks(self, db_dir):
+        from llm_memex.db import Database
+        with Database(str(db_dir), readonly=True) as db:
+            conv = db.load_conversation("history:s1")
+            return [[b["text"] for b in m.content] for m in conv.messages.values()]
+
+    def test_resumed_session_keeps_paste_whose_cache_was_cleaned(self, tmp_path):
+        """The audit repro: the cache file is cleaned, then the session
+        resumes, so the conversation is re-imported."""
+        home, hist = self._setup(tmp_path, {"abc": "PASTED SYNTHETIC TEXT"})
+        db_dir = tmp_path / "db"
+        assert self._import(hist, db_dir).returncode == 0
+        assert self._blocks(db_dir) == [["look at [Pasted text #1]",
+                                         "PASTED SYNTHETIC TEXT"]]
+        (home / "paste-cache" / "abc.txt").unlink()
+        with hist.open("a") as f:
+            f.write(json.dumps(self._entry("follow-up prompt", self.T0 + 60000)) + "\n")
+        result = self._import(hist, db_dir)
+        assert result.returncode == 0, result.stderr
+        assert "Imported 1 conversation(s)" in result.stdout
+        assert self._blocks(db_dir) == [
+            ["look at [Pasted text #1]", "PASTED SYNTHETIC TEXT"],
+            ["follow-up prompt"],
+        ]
+        # A forced re-import (as after an IMPORTER_REVISION bump) too.
+        assert self._import(hist, db_dir, "--force").returncode == 0
+        assert self._blocks(db_dir)[0][1] == "PASTED SYNTHETIC TEXT"
+
+    def test_only_the_missing_parts_are_kept(self, tmp_path):
+        """Not 'whichever copy has more blocks': with one paste gone, a
+        stored copy holding two blocks more than the read is not kept."""
+        from llm_memex.db import Database
+        home, hist = self._setup(tmp_path, {"p1": "first paste", "p2": "second paste"})
+        db_dir = tmp_path / "db"
+        assert self._import(hist, db_dir).returncode == 0
+        with Database(str(db_dir)) as db:  # a stored copy with a junk block
+            db.conn.execute(
+                "UPDATE messages SET content=? WHERE conversation_id='history:s1'",
+                (json.dumps([{"type": "text", "text": t} for t in
+                             ["look at [Pasted text #1]", "first paste",
+                              "junk", "second paste"]]),))
+            db.conn.commit()
+        (home / "paste-cache" / "p2.txt").unlink()
+        assert self._import(hist, db_dir, "--force").returncode == 0
+        assert self._blocks(db_dir) == [["look at [Pasted text #1]", "first paste"]]
+
+    def test_side_channel_is_not_stored(self, tmp_path):
+        from llm_memex.db import Database
+        from llm_memex.importers.claude_code_history import import_path
+        home, hist = self._setup(tmp_path, {"abc": "x"})
+        (home / "paste-cache" / "abc.txt").unlink()
+        conv = import_path(str(hist))[0]
+        msg_id = next(iter(conv.messages))
+        assert conv.metadata["_provenance"]["unreadable_parts"] == {msg_id: 1}
+        db_dir = tmp_path / "db"
+        assert self._import(hist, db_dir).returncode == 0
+        with Database(str(db_dir), readonly=True) as db:
+            rows = db.conn.execute(
+                "SELECT metadata FROM conversations UNION ALL "
+                "SELECT metadata FROM messages").fetchall()
+        assert not any("unreadable_parts" in (r["metadata"] or "") for r in rows)

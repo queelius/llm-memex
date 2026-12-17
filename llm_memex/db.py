@@ -768,6 +768,16 @@ class Database:
             found.update(r["id"] for r in rows)
         return found
 
+    def get_message_content(
+        self, conversation_id: str, message_id: str
+    ) -> Optional[List[Dict[str, Any]]]:
+        """A stored message's content blocks, or None if it is not stored."""
+        row = self.conn.execute(
+            "SELECT content FROM messages WHERE conversation_id=? AND id=?",
+            (conversation_id, message_id),
+        ).fetchone()
+        return None if row is None else json.loads(row["content"] or "[]")
+
     def save_conversation(self, conv: Conversation) -> None:
         c = self.conn.cursor()
         try:

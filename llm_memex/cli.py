@@ -453,6 +453,38 @@ def _keep_existing_content(old, new):
                    for b in new.content)
 
 
+def _is_subsequence(short, long) -> bool:
+    """True when every item of *short* appears in *long*, in order."""
+    it = iter(long)
+    return all(any(item == other for other in it) for item in short)
+
+
+def _keep_parts_of_gone_sources(conv, db, unreadable) -> int:
+    """Keep stored content blocks whose side source is gone (llm-A-B3).
+
+    *unreadable* maps message id to the number of parts the importer could
+    not read because their source no longer exists (Claude Code's
+    ``paste-cache`` files, which it cleans). For each such message already
+    stored, the stored blocks are kept when they are the incoming blocks
+    plus at most that many more, in order: exactly the parts that went
+    missing, never "whichever copy has more blocks". Returns how many
+    messages kept stored content.
+    """
+    kept = 0
+    for msg_id, gone in (unreadable or {}).items():
+        new = conv.messages.get(msg_id)
+        if new is None or not isinstance(gone, int) or gone <= 0:
+            continue
+        stored = db.get_message_content(conv.id, msg_id)
+        if stored is None:
+            continue
+        extra = len(stored) - len(new.content)
+        if 0 < extra <= gone and _is_subsequence(new.content, stored):
+            new.content = stored
+            kept += 1
+    return kept
+
+
 def _keep_stored_parent(old, new, incoming) -> bool:
     """Whether a re-read message keeps its stored parent (llm-A-B6).
 
@@ -710,6 +742,8 @@ def _save_convs(convs, source_path, args, db, *, importer=None):
                 db.merge_notes(pending_notes)
             continue
 
+        if prov and prov.get("unreadable_parts"):
+            _keep_parts_of_gone_sources(conv, db, prov["unreadable_parts"])
         if not args.no_copy_assets and (not prov or prov.get("copy_assets", True)):
             source_type = prov.get("source_type", "") if prov else ""
             resolve_source_assets(conv, source_dir, source_type)
