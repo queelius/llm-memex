@@ -1884,3 +1884,195 @@ class TestCLIUnknownArguments:
         result = _run_cli([*_CLI_PREFIX, "run", "note", "list", "--conv", "c1",
                            "--bogus", "--db", str(db_dir)])
         assert result.returncode == 2
+
+
+# ── arkiv import safety (llm-B1, llm-A-B5, llm-A-M1, llm-B-M1) ──────────
+
+
+def _seed_full_fidelity_db(db_dir):
+    """A conversation an arkiv bundle cannot represent: thinking and tool
+    blocks, a branch, provenance, plus a message note and a conversation
+    note. Returns nothing; the DB is closed."""
+    from datetime import datetime, timezone
+
+    from llm_memex.db import Database
+    from llm_memex.models import (
+        Conversation, Message, text_block, thinking_block, tool_use_block,
+    )
+
+    def t(minute):
+        return datetime(2026, 1, 1, 0, minute, tzinfo=timezone.utc)
+
+    conv = Conversation(id="c1", created_at=t(0), updated_at=t(3), title="t",
+                        source="claude_code")
+    conv.add_message(Message(id="a", role="user", content=[text_block("q")],
+                             created_at=t(1)))
+    conv.add_message(Message(
+        id="b", role="assistant", parent_id="a", created_at=t(2),
+        content=[thinking_block("hmm"), text_block("ans"),
+                 tool_use_block("t1", "Bash", {"cmd": "ls"})]))
+    conv.add_message(Message(id="b2", role="assistant", parent_id="a",
+                             content=[text_block("alt branch")], created_at=t(3)))
+    with Database(str(db_dir)) as db:
+        db.save_conversation(conv)
+        db.save_provenance("c1", source_type="claude_code_full",
+                           source_file="/synthetic/s.jsonl")
+        db.add_note(conversation_id="c1", message_id="b", text="message note")
+        db.add_note(conversation_id="c1", text="conversation note")
+
+
+def _shape(db_dir):
+    from llm_memex.db import Database
+    with Database(str(db_dir), readonly=True) as db:
+        conv = db.load_conversation("c1")
+        return {
+            "messages": {m.id: (m.parent_id, [b["type"] for b in m.content])
+                         for m in conv.messages.values()},
+            "paths": len(conv.get_all_paths()),
+            "provenance": [p["source_type"] for p in db.get_provenance("c1")],
+        }
+
+
+def _internal_metadata_keys(db_dir):
+    """Every stored metadata key that starts with ``_arkiv``."""
+    from llm_memex.db import Database
+    keys = []
+    with Database(str(db_dir), readonly=True) as db:
+        for table in ("conversations", "messages"):
+            for row in db.conn.execute(f"SELECT metadata FROM {table}"):
+                meta = json.loads(row["metadata"] or "{}")
+                keys += [k for k in meta if k.startswith("_arkiv")]
+    return keys
+
+
+def _note_texts(db_dir):
+    from llm_memex.db import Database
+    with Database(str(db_dir), readonly=True) as db:
+        return sorted(n["text"] for n in db.get_notes())
+
+
+class TestArkivImportSafety:
+    def _bundle(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _seed_full_fidelity_db(db_dir)
+        bundle = tmp_path / "bundle"
+        _run_cli([*_CLI_PREFIX, "export", str(bundle), "--format", "arkiv",
+                  "--db", str(db_dir)], check=True)
+        return db_dir, bundle
+
+    def test_import_without_merge_onto_existing_ids_is_refused(self, tmp_path):
+        """What the bundle README used to tell readers to run: it flattened
+        the stored conversation and dropped its provenance."""
+        db_dir, bundle = self._bundle(tmp_path)
+        before = _shape(db_dir)
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--db", str(db_dir)])
+        assert result.returncode == 1
+        assert "already exist" in result.stderr
+        assert "--merge" in result.stderr and "--force" in result.stderr
+        assert _shape(db_dir) == before
+        assert before["paths"] == 2
+        assert before["provenance"] == ["claude_code_full"]
+        assert _internal_metadata_keys(db_dir) == []
+
+    def test_refusal_writes_nothing_even_for_new_ids(self, tmp_path):
+        from llm_memex.db import Database
+        from llm_memex.importers.arkiv import import_path
+        db_dir, bundle = self._bundle(tmp_path)
+        # A second bundle conversation the DB does not have yet.
+        lines = (bundle / "conversations.jsonl").read_text().splitlines()
+        extra = json.loads(lines[0])
+        extra["metadata"]["conversation_id"] = "c-new"
+        extra["metadata"]["message_id"] = "x"
+        (bundle / "conversations.jsonl").write_text(
+            "\n".join(lines + [json.dumps(extra)]) + "\n")
+        assert {c.id for c in import_path(str(bundle))} == {"c1", "c-new"}
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--db", str(db_dir)])
+        assert result.returncode == 1
+        assert "1 of 2 conversation(s)" in result.stderr
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("c-new") is None
+
+    def test_force_replaces_without_leaking_side_channels(self, tmp_path):
+        db_dir, bundle = self._bundle(tmp_path)
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--force",
+                           "--db", str(db_dir)])
+        assert result.returncode == 0, result.stderr
+        assert _internal_metadata_keys(db_dir) == []
+        assert _note_texts(db_dir) == ["conversation note", "message note"]
+
+    def test_merge_onto_source_keeps_it_whole(self, tmp_path):
+        db_dir, bundle = self._bundle(tmp_path)
+        before = _shape(db_dir)
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--merge",
+                           "--db", str(db_dir)])
+        assert result.returncode == 0, result.stderr
+        assert _shape(db_dir) == before
+        assert _internal_metadata_keys(db_dir) == []
+
+    def test_merge_into_fresh_db_materializes_notes_without_keys(self, tmp_path):
+        _, bundle = self._bundle(tmp_path)
+        fresh = tmp_path / "fresh"
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--merge",
+                           "--db", str(fresh)])
+        assert result.returncode == 0, result.stderr
+        assert _note_texts(fresh) == ["conversation note", "message note"]
+        assert _internal_metadata_keys(fresh) == []
+
+    def test_plain_import_into_fresh_db_materializes_notes(self, tmp_path):
+        """Without --merge the notes used to stay in metadata only."""
+        _, bundle = self._bundle(tmp_path)
+        fresh = tmp_path / "fresh"
+        result = _run_cli([*_CLI_PREFIX, "import", str(bundle), "--db", str(fresh)])
+        assert result.returncode == 0, result.stderr
+        assert _note_texts(fresh) == ["conversation note", "message note"]
+        assert _internal_metadata_keys(fresh) == []
+
+    def test_deleted_note_text_does_not_survive_in_metadata(self, tmp_path):
+        from llm_memex.db import Database
+        _, bundle = self._bundle(tmp_path)
+        fresh = tmp_path / "fresh"
+        _run_cli([*_CLI_PREFIX, "import", str(bundle), "--merge",
+                  "--db", str(fresh)], check=True)
+        with Database(str(fresh)) as db:
+            for note in db.get_notes():
+                db.delete_note(note["id"])
+        with Database(str(fresh), readonly=True) as db:
+            stored = [r["metadata"] for t in ("conversations", "messages")
+                      for r in db.conn.execute(f"SELECT metadata FROM {t}")]
+        assert not any("note" in (m or "") for m in stored)
+
+    def test_recursive_import_skips_a_refused_file_and_exits_1(self, tmp_path):
+        db_dir, bundle = self._bundle(tmp_path)
+        walk = tmp_path / "walk"
+        (walk / "sub").mkdir(parents=True)
+        (walk / "sub" / "copy.jsonl").write_text(
+            (bundle / "conversations.jsonl").read_text())
+        _write_openai_export(walk / "other.json", conv_id="c-other")
+        before = _shape(db_dir)
+        result = _run_cli([*_CLI_PREFIX, "import", str(walk), "-r",
+                           "--db", str(db_dir)])
+        assert result.returncode == 1
+        assert "skipped" in result.stderr and "copy.jsonl" in result.stderr
+        assert "Imported 1 conversation(s)" in result.stdout
+        assert _shape(db_dir) == before
+
+
+class TestImporterDiscoveryOnce:
+    def test_recursive_import_discovers_importers_once(self, tmp_path, monkeypatch):
+        """llm-A-P9: discovery executes every importer module; a recursive
+        import used to repeat it for every file."""
+        from llm_memex import cli
+        calls = []
+        real = cli._discover_importers
+        monkeypatch.setattr(cli, "_discover_importers",
+                            lambda: calls.append(1) or real())
+        walk = tmp_path / "walk"
+        walk.mkdir()
+        for i in range(4):
+            _write_openai_export(walk / f"e{i}.json", conv_id=f"c{i}")
+            (walk / f"junk{i}.txt").write_text("not an export")
+        result = _run_cli([*_CLI_PREFIX, "import", str(walk), "-r",
+                           "--db", str(tmp_path / "db")])
+        assert result.returncode == 0, result.stderr
+        assert "Imported 4 conversation(s) from 4 file(s)" in result.stdout
+        assert len(calls) == 1

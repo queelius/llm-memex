@@ -35,9 +35,16 @@ Round-trip fidelity notes:
     per-conversation record with metadata.target_kind="conversation" and
     metadata.conversation_notes, materialized back on import.
 
-    Import uses INSERT OR IGNORE semantics via the Database layer
-    (`save_conversation` uses INSERT OR REPLACE, which is idempotent for the
-    same conversation_id — re-importing the same arkiv bundle is safe).
+    Because the copy is lossy, this importer sets ``REPLACES_EXISTING =
+    False``: ``llm-memex import <bundle>`` adds conversations the database
+    does not have, but refuses (before writing anything) when any bundle
+    conversation already exists. ``--merge`` is the round-trip mode: it adds
+    only new messages, tags and notes and leaves stored conversations whole.
+    ``--force`` replaces them with the bundle's text-only copy.
+
+    Notes ride on side channels (``msg.metadata["_arkiv_notes"]`` and
+    ``conv.metadata["_arkiv_conversation_notes"]``) that the CLI pops before
+    saving and writes to the ``notes`` table after, in every mode.
 """
 from __future__ import annotations
 
@@ -53,6 +60,12 @@ from llm_memex.models import Conversation, Message, text_block
 # Bump when a change makes this importer read the same source differently;
 # conversations stamped with an older revision are re-imported (cli.py).
 IMPORTER_REVISION = 1
+
+# An arkiv bundle is a lossy copy (text only, a linear chain, no tool calls,
+# media or provenance). Without --merge or --force the CLI refuses to let it
+# replace a stored conversation (llm-B1: following the bundle README without
+# --merge used to destroy full-fidelity conversations).
+REPLACES_EXISTING = False
 
 
 # ── detection ──────────────────────────────────────────────────

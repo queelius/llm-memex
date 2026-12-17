@@ -754,6 +754,20 @@ class Database:
             return False
         return True
 
+    def existing_conversation_ids(self, ids: List[str]) -> set:
+        """The subset of *ids* that are stored conversations."""
+        wanted = list(dict.fromkeys(ids))
+        found: set = set()
+        for i in range(0, len(wanted), 500):
+            chunk = wanted[i:i + 500]
+            rows = self.conn.execute(
+                "SELECT id FROM conversations WHERE id IN "
+                f"({','.join('?' * len(chunk))})",
+                chunk,
+            ).fetchall()
+            found.update(r["id"] for r in rows)
+        return found
+
     def save_conversation(self, conv: Conversation) -> None:
         c = self.conn.cursor()
         try:

@@ -240,21 +240,26 @@ def _print_import_result(imported, unchanged, db_path):
     print(" ".join(parts))
 
 
+class _ImportRefused(Exception):
+    """An import that would replace stored conversations with a lossy copy."""
+
+
 def _cmd_import(args):
     import logging
     logging.basicConfig(
         level=logging.INFO, format="%(message)s", stream=sys.stderr,
     )
+    # Discover importers once per run: discovery executes every importer
+    # module, and a recursive import would otherwise repeat it per file.
+    importers = _discover_importers()
     if args.list_formats:
-        _list_formats(_discover_importers(), "import")
+        _list_formats(importers, "import")
         return
-    if args.format:
-        importers = _discover_importers()
-        if args.format not in importers:
-            print(f"Error: unknown format '{args.format}'. "
-                  f"Available: {', '.join(sorted(importers))}",
-                  file=sys.stderr)
-            sys.exit(1)
+    if args.format and args.format not in importers:
+        print(f"Error: unknown format '{args.format}'. "
+              f"Available: {', '.join(sorted(importers))}",
+              file=sys.stderr)
+        sys.exit(1)
     if not args.file:
         print("Error: the following arguments are required: file", file=sys.stderr)
         sys.exit(1)
@@ -264,70 +269,108 @@ def _cmd_import(args):
     db_path = _db_path(args)
     file_path = Path(args.file).resolve()
 
-    if _is_platform_export_zip(file_path):
-        with tempfile.TemporaryDirectory(prefix="llm-memex-import-") as tmp, \
-                zipfile.ZipFile(file_path) as bundle:
-            bundle.extractall(tmp)
-            convs = _auto_import(tmp, args.format)
-            for conv in convs:
-                conv.metadata.get("_provenance", {})["source_file"] = str(file_path)
-            with Database(db_path) as db:
-                n_imp, n_unch = _save_convs(convs, Path(tmp), args, db)
-                _print_import_result(n_imp, n_unch, db_path)
-    elif file_path.is_dir():
-        # Try importers directly on the directory first
-        convs = _auto_import(str(file_path), args.format, exit_on_fail=False)
-        if convs is not None:
-            # An importer claimed the directory
-            with Database(db_path) as db:
-                n_imp, n_unch = _save_convs(convs, file_path, args, db)
-                _print_import_result(n_imp, n_unch, db_path)
-        elif args.recursive:
-            # Fallback: walk directory, try each file
-            with Database(db_path) as db:
-                stats = {"imported": 0, "unchanged": 0, "files_imported": 0, "files_skipped": 0}
-                for child in sorted(file_path.rglob("*")):
-                    if not child.is_file():
-                        continue
-                    n_imp, n_unch = _import_one(child, args, db)
-                    if n_imp > 0 or n_unch > 0:
-                        stats["imported"] += n_imp
-                        stats["unchanged"] += n_unch
-                        stats["files_imported"] += 1
-                    else:
-                        stats["files_skipped"] += 1
-                parts = [f"Imported {stats['imported']} conversation(s) from "
-                         f"{stats['files_imported']} file(s) "
-                         f"({stats['files_skipped']} skipped)"]
-                if stats["unchanged"]:
-                    parts.append(f"({stats['unchanged']} unchanged)")
-                parts.append(f"into {db_path}")
-                print(" ".join(parts))
+    try:
+        if _is_platform_export_zip(file_path):
+            with tempfile.TemporaryDirectory(prefix="llm-memex-import-") as tmp, \
+                    zipfile.ZipFile(file_path) as bundle:
+                bundle.extractall(tmp)
+                module, convs = _auto_import_with_module(
+                    tmp, args.format, importers=importers
+                )
+                for conv in convs:
+                    conv.metadata.get("_provenance", {})["source_file"] = str(file_path)
+                with Database(db_path) as db:
+                    n_imp, n_unch = _save_convs(
+                        convs, Path(tmp), args, db, importer=module
+                    )
+                    _print_import_result(n_imp, n_unch, db_path)
+        elif file_path.is_dir():
+            # Try importers directly on the directory first
+            found = _auto_import_with_module(
+                str(file_path), args.format, exit_on_fail=False, importers=importers
+            )
+            if found is not None:
+                # An importer claimed the directory
+                module, convs = found
+                with Database(db_path) as db:
+                    n_imp, n_unch = _save_convs(
+                        convs, file_path, args, db, importer=module
+                    )
+                    _print_import_result(n_imp, n_unch, db_path)
+            elif args.recursive:
+                _import_tree(file_path, args, db_path, importers)
+            else:
+                print(f"Error: '{args.file}' is a directory. "
+                      f"Use --recursive to import all files, "
+                      f"or point at a recognized export directory.",
+                      file=sys.stderr)
+                sys.exit(1)
         else:
-            print(f"Error: '{args.file}' is a directory. "
-                  f"Use --recursive to import all files, "
-                  f"or point at a recognized export directory.",
-                  file=sys.stderr)
-            sys.exit(1)
-    else:
-        with Database(db_path) as db:
-            n_imp, n_unch = _import_one(file_path, args, db, exit_on_miss=True)
-            _print_import_result(n_imp, n_unch, db_path)
+            with Database(db_path) as db:
+                n_imp, n_unch = _import_one(
+                    file_path, args, db, exit_on_miss=True, importers=importers
+                )
+                _print_import_result(n_imp, n_unch, db_path)
+    except _ImportRefused as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
-def _materialize_arkiv_notes(conv, db):
-    """Pull any _arkiv_notes off each message's metadata and INSERT OR IGNORE
-    into the notes table. The arkiv importer stashes message-level notes
-    there during import so the conversation-save step doesn't need to know
-    about notes. INSERT OR IGNORE keeps this idempotent on re-imports.
+def _import_tree(root, args, db_path, importers):
+    """``import -r``: walk *root* and import every file an importer claims.
+
+    A file whose import is refused (a lossy copy over stored conversations)
+    is skipped with a warning; the walk goes on, and the command exits 1.
+    """
+    from llm_memex.db import Database
+
+    refused = 0
+    with Database(db_path) as db:
+        stats = {"imported": 0, "unchanged": 0, "files_imported": 0, "files_skipped": 0}
+        for child in sorted(root.rglob("*")):
+            if not child.is_file():
+                continue
+            try:
+                n_imp, n_unch = _import_one(child, args, db, importers=importers)
+            except _ImportRefused as e:
+                print(f"Warning: skipped {child}: {e}", file=sys.stderr)
+                refused += 1
+                n_imp = n_unch = 0
+            if n_imp > 0 or n_unch > 0:
+                stats["imported"] += n_imp
+                stats["unchanged"] += n_unch
+                stats["files_imported"] += 1
+            else:
+                stats["files_skipped"] += 1
+        parts = [f"Imported {stats['imported']} conversation(s) from "
+                 f"{stats['files_imported']} file(s) "
+                 f"({stats['files_skipped']} skipped)"]
+        if stats["unchanged"]:
+            parts.append(f"({stats['unchanged']} unchanged)")
+        parts.append(f"into {db_path}")
+        print(" ".join(parts))
+    if refused:
+        print(f"Error: {refused} file(s) refused; see the warnings above.",
+              file=sys.stderr)
+        sys.exit(1)
+
+
+def _take_arkiv_notes(conv):
+    """Pop the arkiv importer's note side channels off *conv*; return note rows.
+
+    The arkiv importer carries message notes on
+    ``msg.metadata["_arkiv_notes"]`` and conversation notes on
+    ``conv.metadata["_arkiv_conversation_notes"]``. Both are popped here,
+    before any save or merge, so they never reach the stored metadata JSON
+    (where a note's text would outlive its deletion from ``notes`` and
+    travel in a ``--no-notes`` export). The returned rows go to
+    ``Database.merge_notes`` once the conversation is stored.
     """
     notes = []
     for msg in conv.messages.values():
-        arkiv_notes = msg.metadata.get("_arkiv_notes") if msg.metadata else None
-        if not arkiv_notes:
-            continue
-        for n in arkiv_notes:
-            if not n.get("id") or not n.get("text"):
+        arkiv_notes = msg.metadata.pop("_arkiv_notes", None) if msg.metadata else None
+        for n in arkiv_notes or []:
+            if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
                 continue
             notes.append({
                 "id": n["id"],
@@ -336,21 +379,27 @@ def _materialize_arkiv_notes(conv, db):
                 "target_kind": "message",
                 "text": n["text"],
             })
-        # Clean up so save_conversation doesn't re-serialize internal metadata.
-        msg.metadata.pop("_arkiv_notes", None)
-
     # Conversation-level notes (no message_id). merge_notes defaults
     # target_kind="conversation" when message_id is absent.
-    conv_notes = conv.metadata.pop("_arkiv_conversation_notes", None) if conv.metadata else None
+    conv_notes = (
+        conv.metadata.pop("_arkiv_conversation_notes", None) if conv.metadata else None
+    )
     for n in conv_notes or []:
-        if not n.get("id") or not n.get("text"):
+        if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
             continue
         notes.append({
             "id": n["id"],
             "conversation_id": conv.id,
             "text": n["text"],
         })
+    return notes
 
+
+def _materialize_arkiv_notes(conv, db):
+    """Pop *conv*'s arkiv note side channels and INSERT OR IGNORE them into
+    the notes table (idempotent on re-imports). The conversation must
+    already be stored."""
+    notes = _take_arkiv_notes(conv)
     if notes:
         db.merge_notes(notes)
 
@@ -475,35 +524,73 @@ def _link_existing_parent(conv, db) -> None:
         conv.parent_conversation_id = meta_parent
 
 
-def _save_convs(convs, source_path, args, db):
+def _refuse_lossy_overwrite(convs, args, db, importer) -> None:
+    """Raise _ImportRefused when a lossy source would replace stored data.
+
+    An importer module that sets ``REPLACES_EXISTING = False`` reads a lossy
+    copy (the arkiv importer: text only, one linear chain, no tool calls,
+    media or provenance). Without --merge or --force it may add new
+    conversations but never replace stored ones, so the whole import is
+    refused before anything is written.
+    """
+    if importer is None or getattr(importer, "REPLACES_EXISTING", True):
+        return
+    if getattr(args, "merge", False) or getattr(args, "force", False):
+        return
+    existing = db.existing_conversation_ids([c.id for c in convs])
+    if not existing:
+        return
+    name = getattr(importer, "__name__", "this").rsplit(".", 1)[-1]
+    raise _ImportRefused(
+        f"{len(existing)} of {len(convs)} conversation(s) in this {name} "
+        f"import already exist in {db.db_path}. The {name} format is a lossy "
+        f"copy (text only: no branches, tool calls, media or provenance), so "
+        f"importing it would replace the stored conversations. Use --merge "
+        f"to add only new conversations, messages, tags and notes, or "
+        f"--force to replace them anyway."
+    )
+
+
+def _save_convs(convs, source_path, args, db, *, importer=None):
     """Save imported conversations to the database.
 
     Returns (imported_count, unchanged_count).
-    source_path is used as the base for asset resolution.
+    source_path is used as the base for asset resolution. *importer* is the
+    importer module that produced *convs*, when known (see
+    ``_refuse_lossy_overwrite``).
 
     Behavior modes:
-      - default:  INSERT OR REPLACE per conversation (cascade delete
-                  messages/tags/enrichments/provenance first). Used for
-                  fresh imports from platform exports.
-      - --force:  same as default but also bypass the unchanged-check.
+      - default:  upsert each changed conversation (``save_conversation``:
+                  the row is updated in place, messages, FTS rows and
+                  provenance are rewritten from the source; notes, tags,
+                  user flags and enrichments survive). Conversations whose
+                  timestamps, message count, importer revision and source
+                  hash all match the stored copy are skipped as unchanged.
+                  An importer with ``REPLACES_EXISTING = False`` (arkiv) is
+                  refused when any of its conversations already exist.
+      - --force:  bypass the unchanged check and the arkiv refusal.
       - --merge:  for each conversation, keep existing DB state and only
                   INSERT OR IGNORE new messages + tags. Preserves
-                  enrichments and provenance. Materialize any message-level
-                  notes present in arkiv metadata as notes rows. This is
-                  the round-trip mode for merging SPA-added annotations
-                  back into the primary DB.
+                  enrichments and provenance. This is the round-trip mode
+                  for merging SPA-added annotations back into the primary DB.
+    In every mode, notes carried by an arkiv bundle are taken off the
+    conversation before it is saved and written to ``notes`` after.
     """
     from llm_memex.assets import resolve_source_assets, copy_assets
 
+    _refuse_lossy_overwrite(convs, args, db, importer)
     db_path = _db_path(args)
     source_dir = source_path if source_path.is_dir() else source_path.parent
     asset_dir = Path(db_path) / "assets"
     imported = 0
     unchanged = 0
     for conv in convs:
+        # Before any save: arkiv notes must never be serialized into the
+        # stored metadata JSON (llm-A-M1, llm-B-M1).
+        pending_notes = _take_arkiv_notes(conv)
         if getattr(args, "merge", False):
             # Merge mode: preserve existing state, add only new messages and
-            # tags. Also materialize any arkiv message-level notes.
+            # tags.
             #
             # Pop _provenance BEFORE merge so a newly created conversation
             # (merge falls through to save_conversation) does not serialize
@@ -535,7 +622,8 @@ def _save_convs(convs, source_path, args, db):
                 imported += 1
             else:
                 unchanged += 1
-            _materialize_arkiv_notes(conv, db)
+            if pending_notes:
+                db.merge_notes(pending_notes)
             continue
 
         # Skip-if-unchanged check (bypass with --force). With provenance, a
@@ -565,6 +653,8 @@ def _save_convs(convs, source_path, args, db):
             )
         ):
             unchanged += 1
+            if pending_notes:
+                db.merge_notes(pending_notes)
             continue
 
         if not args.no_copy_assets and (not prov or prov.get("copy_assets", True)):
@@ -594,6 +684,8 @@ def _save_convs(convs, source_path, args, db):
                 importer_version=prov.get("importer_version"),
                 source_format=prov.get("source_format"),
             )
+        if pending_notes:
+            db.merge_notes(pending_notes)
         imported += 1
 
         # Progress to stderr (every 50 conversations)
@@ -609,16 +701,19 @@ def _save_convs(convs, source_path, args, db):
     return (imported, unchanged)
 
 
-def _import_one(file_path, args, db, exit_on_miss=False):
+def _import_one(file_path, args, db, exit_on_miss=False, importers=None):
     """Import a single file into the database.
 
     Returns (imported_count, unchanged_count).
     If exit_on_miss=True, calls sys.exit(1) when no importer matches.
     """
-    convs = _auto_import(str(file_path), args.format, exit_on_fail=exit_on_miss)
-    if convs is None:
+    found = _auto_import_with_module(
+        str(file_path), args.format, exit_on_fail=exit_on_miss, importers=importers
+    )
+    if found is None:
         return (0, 0)
-    return _save_convs(convs, file_path, args, db)
+    module, convs = found
+    return _save_convs(convs, file_path, args, db, importer=module)
 
 
 def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""):
@@ -716,21 +811,33 @@ def _run_import_path(name, module, file_path, exit_on_fail):
     return convs
 
 
-def _auto_import(file_path, format_name=None, exit_on_fail=True):
+def _auto_import(file_path, format_name=None, exit_on_fail=True, importers=None):
     """Auto-detect importer and import path (file or directory).
 
     Returns list of conversations, or None if no importer matched and exit_on_fail=False.
     """
-    importers = _discover_importers()
+    found = _auto_import_with_module(file_path, format_name, exit_on_fail, importers)
+    return None if found is None else found[1]
+
+
+def _auto_import_with_module(file_path, format_name=None, exit_on_fail=True,
+                             importers=None):
+    """Like :func:`_auto_import`, but returns ``(module, conversations)``.
+
+    *importers* is a table from :func:`_discover_importers`; pass it to
+    avoid re-discovering (re-executing every importer module) per file.
+    """
+    if importers is None:
+        importers = _discover_importers()
     if format_name:
         if format_name not in importers:
             print(f"Error: unknown format '{format_name}'. "
                   f"Available: {', '.join(sorted(importers))}",
                   file=sys.stderr)
             sys.exit(1)
-        return _run_import_path(
-            format_name, importers[format_name]["module"], file_path, exit_on_fail
-        )
+        module = importers[format_name]["module"]
+        convs = _run_import_path(format_name, module, file_path, exit_on_fail)
+        return None if convs is None else (module, convs)
     # Preferred order: the full-fidelity importers win over their
     # conversation-only twins when both detect (each pair shares one detect
     # function, so otherwise the alphabetically-earlier skeleton would win).
@@ -743,7 +850,9 @@ def _auto_import(file_path, format_name=None, exit_on_fail=True):
         if info is None:
             continue
         if info["module"].detect(file_path):
-            return _run_import_path(name, info["module"], file_path, exit_on_fail)
+            module = info["module"]
+            convs = _run_import_path(name, module, file_path, exit_on_fail)
+            return None if convs is None else (module, convs)
     if exit_on_fail:
         print(f"Error: no importer found for {file_path}", file=sys.stderr)
         sys.exit(1)
