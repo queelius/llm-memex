@@ -1,6 +1,8 @@
 """Export conversations as a self-contained HTML SPA directory."""
+import contextlib
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 from typing import List
 
@@ -15,6 +17,10 @@ from llm_memex.exporters._snapshot import (
 from llm_memex.exporters.html_template import get_template
 from llm_memex.models import Conversation
 
+
+# The CLI must not load every conversation for this exporter: the bundle is
+# a sanitized snapshot of the database, not the conversations passed in.
+READS_DATABASE = True
 
 _VENDORED_DIR = Path(__file__).parent / "vendored"
 _SQL_JS_FILES = ("sql-wasm.js", "sql-wasm.wasm")
@@ -75,8 +81,9 @@ def check_bundle_destination(out_dir: Path) -> None:
     )
 
 
-def export(conversations: List[Conversation], path: str, **kwargs) -> None:
-    """Export as HTML SPA directory.
+def export(conversations: List[Conversation], path: str, **kwargs) -> int:
+    """Export as HTML SPA directory; return how many conversations the
+    bundle's database holds (0 without a source database).
 
     Emitted files:
     - ``index.html``                     the single-page application
@@ -166,6 +173,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
             include_archived=include_archived, include_sensitive=include_sensitive,
         )
         report_left_out(report)
+        with contextlib.closing(sqlite3.connect(dest_db)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
         copy_retained_assets(dest_db, Path(db_path).parent / "assets", out_dir / "assets")
         if compress_db:
             gzip_file(dest_db, out_dir / "conversations.db.gz")
@@ -173,3 +182,5 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
             # The browser tries gzip first; an older bundle must not mask the
             # new snapshot or keep excluded data available beside it.
             (out_dir / "conversations.db.gz").unlink(missing_ok=True)
+        return count
+    return 0

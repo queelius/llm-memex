@@ -117,7 +117,7 @@ The HTML exporter builds a self-contained single-page app that loads the SQLite 
 - **Per-conversation resume chat**: continue an existing conversation (same Settings gate)
 - **Marginalia**: annotate messages and conversations with free-form notes, inline in the browser
 
-Treat an exported bundle as public. By default it leaves out archived conversations (`--include-archived` keeps them), conversations marked sensitive and their subagent threads, the content of messages marked sensitive and the notes on them, redaction-undo copies and the search index; `--no-notes` empties the notes table. The export prints how many sensitive rows it left out. The exporter's `include_sensitive=True` option keeps them; the matching CLI flag, `--include-sensitive`, comes with the CLI change that wires it.
+Treat an exported bundle as public. By default it leaves out archived conversations (`--include-archived` keeps them), conversations marked sensitive and their subagent threads, the content of messages marked sensitive and the notes on them, redaction-undo copies and the search index; `--no-notes` empties the notes table. The export prints how many sensitive rows it left out; `--include-sensitive` keeps them.
 
 The destination must be missing, empty, or a previous HTML export (its viewer page beside `conversations.db.gz`). Anything else is refused before a file is written, so an export cannot overwrite a site's `index.html` or replace its `assets/`. Files you add beside an export, such as a `CNAME`, are kept.
 
@@ -141,7 +141,7 @@ The folder holds:
 
 The viewer loads the whole database into the browser, so it is limited to archives whose database is at most 1 GiB. A larger archive still gets `data/` and `text/`, just no viewer database.
 
-Archived conversations (unless `--include-archived`), conversations marked sensitive (with their subagent threads), the content of messages marked sensitive and the notes on them, and notes (under `--no-notes`) are left out of every part. The README in the folder says what was left out.
+Archived conversations (unless `--include-archived`), conversations marked sensitive (with their subagent threads), the content of messages marked sensitive and the notes on them, and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out.
 
 Exporting again into the same folder is safe. Only the files the previous export listed in `SHA256SUMS` are replaced or removed; files you added by hand are kept, except under `data/arkiv/` and `data/assets/`, which the export rewrites whole: there it stops before changing anything and asks you to move them out. A folder that this command did not write (no `generator: llm-memex longecho` stamp in its `README.md`) is refused and left untouched. Every refusal happens before anything is deleted, so the previous export stays as it was. If an export fails partway (a full disk, Ctrl-C), run it again: it replaces what the failed run left.
 

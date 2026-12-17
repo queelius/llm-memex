@@ -1157,7 +1157,8 @@ class TestHtmlExporter:
                         text="NOTE-QUOTING-SENSITIVE-MSG")
 
         out_dir = tmp_path / "site"
-        export([], str(out_dir), db_path=str(db_dir / "conversations.db"))
+        # The count is what the bundle holds: "live" only.
+        assert export([], str(out_dir), db_path=str(db_dir / "conversations.db")) == 1
         raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
         assert b"SENSITIVE-TITLE-MARKER" not in raw
         assert b"SENSITIVE-CHILD-MARKER" not in raw
@@ -1167,8 +1168,8 @@ class TestHtmlExporter:
         assert "Left out 2 conversation(s) marked sensitive" in err
         assert "Left out 1 note(s) on messages marked sensitive" in err
 
-        export([], str(out_dir), db_path=str(db_dir / "conversations.db"),
-               include_sensitive=True)
+        assert export([], str(out_dir), db_path=str(db_dir / "conversations.db"),
+                      include_sensitive=True) == 3
         raw = _gz.decompress((out_dir / "conversations.db.gz").read_bytes())
         assert b"SENSITIVE-TITLE-MARKER" in raw
         assert b"NOTE-QUOTING-SENSITIVE-MSG" in raw
