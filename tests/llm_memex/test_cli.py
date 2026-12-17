@@ -1,8 +1,61 @@
 """Tests for memex CLI: import, export, mcp, version, show."""
+import contextlib
+import io
 import json
+import logging
 import os
 import subprocess
 import sys
+import traceback
+
+_CLI_PREFIX = [sys.executable, "-m", "llm_memex"]
+
+
+def _run_cli(argv, *, capture_output=True, text=True, check=False):
+    """Run ``python -m llm_memex ...`` in-process and return a CompletedProcess.
+
+    Mirrors the subset of ``subprocess.run`` these tests use. In-process runs
+    are much faster than a subprocess per call and let coverage see
+    ``_cmd_import``. Importer log lines go to the captured stderr, as they
+    do in a real process; an uncaught exception becomes exit status 1 with
+    its traceback on stderr.
+    """
+    from llm_memex import cli
+
+    argv = list(argv)
+    assert argv[:3] == _CLI_PREFIX, argv
+    out, err = io.StringIO(), io.StringIO()
+    handler = logging.StreamHandler(err)
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    old_argv = sys.argv
+    sys.argv = ["llm-memex", *argv[3:]]
+    code = 0
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                cli.main()
+            except SystemExit as e:
+                if e.code is None:
+                    code = 0
+                elif isinstance(e.code, int):
+                    code = e.code
+                else:
+                    err.write(f"{e.code}\n")
+                    code = 1
+            except Exception:
+                err.write(traceback.format_exc())
+                code = 1
+    finally:
+        sys.argv = old_argv
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+    result = subprocess.CompletedProcess(argv, code, out.getvalue(), err.getvalue())
+    if check:
+        result.check_returncode()
+    return result
 
 
 class TestCLIVersion:
@@ -11,7 +64,7 @@ class TestCLIVersion:
         # pytest's tests/llm_memex/__init__.py shadowing the real llm_memex package.
         from importlib.metadata import version
         pkg_version = version("llm-memex")
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "--version"],
             capture_output=True, text=True,
         )
@@ -32,7 +85,7 @@ class TestCLIVersion:
         assert _get_version() == "unknown"
 
     def test_include_archived_help_names_longecho(self):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", "--help"],
             capture_output=True, text=True,
         )
@@ -60,7 +113,7 @@ class TestCLIImport:
                 },
             },
         }]))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -84,7 +137,7 @@ class TestCLIImport:
                 },
             },
         }]))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--format", "openai", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -96,7 +149,7 @@ class TestCLIImport:
         db_dir = tmp_path / "db"
         export_file = tmp_path / "unknown.json"
         export_file.write_text(json.dumps({"random": "data"}))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -127,7 +180,7 @@ class TestCLIImportClaudeCode:
             },
         ]
         export_file.write_text("\n".join(json.dumps(e) for e in events))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -161,7 +214,7 @@ class TestCLIImportProvenance:
                 },
             },
         }]))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -193,7 +246,7 @@ class TestCLIImporterRevision:
         }]))
 
     def _import(self, export_file, db_dir):
-        return subprocess.run(
+        return _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
@@ -261,7 +314,7 @@ class TestCLIImportCodex:
         sessions, db_dir = self._sessions(tmp_path), tmp_path / "db"
         cmd = [sys.executable, "-m", "llm_memex", "import", str(sessions),
                "--db", str(db_dir)]
-        first = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        first = _run_cli(cmd, capture_output=True, text=True, check=True)
         assert "Imported 2 conversation(s)" in first.stdout
         with Database(str(db_dir)) as db:
             row = db.conn.execute(
@@ -273,7 +326,7 @@ class TestCLIImportCodex:
         # Like Claude Code, autodetect prefers the full-fidelity importer.
         assert prov["importer_version"].startswith("codex_full@")
         assert prov["source_type"] == "codex_full"
-        second = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        second = _run_cli(cmd, capture_output=True, text=True, check=True)
         assert "Imported 0 conversation(s)" in second.stdout
         assert "2 unchanged" in second.stdout
 
@@ -283,7 +336,7 @@ class TestCLIImportCopilotAndHistory:
     """Both new importers end to end: autodetected, saved, a no-op re-import."""
 
     def _run(self, src, db_dir):
-        return subprocess.run(
+        return _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src), "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         ).stdout
@@ -373,7 +426,7 @@ class TestCLIImportRecursive:
         # Use a named file (not conversations.json) so OpenAI dir detection doesn't claim it
         self._make_openai_file(src_dir / "export.json")
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -391,7 +444,7 @@ class TestCLIImportRecursive:
         (src_dir / "README.md").write_text("# Not importable")
         (src_dir / "config.yaml").write_text("key: value")
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -407,7 +460,7 @@ class TestCLIImportRecursive:
         # Files that no importer claims as a directory structure
         (src_dir / "random.txt").write_text("hello")
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--db", str(tmp_path / "db")],
             capture_output=True, text=True,
@@ -429,7 +482,7 @@ class TestCLIImportRecursive:
         # Non-importable at root level
         (src_dir / "notes.txt").write_text("just notes")
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -454,7 +507,7 @@ class TestCLIImportRecursive:
         # Write OpenAI data with a non-standard extension
         self._make_openai_file(src_dir / "data.txt", conv_id="forced")
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--format", "openai", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -486,7 +539,7 @@ class TestCLIImportDirectory:
             },
         }]))
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -520,7 +573,7 @@ class TestCLIImportDirectory:
             "\n".join(json.dumps(e) for e in events)
         )
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -557,13 +610,13 @@ class TestCLIImportSkipUnchanged:
         self._make_openai_file(export_file)
 
         # First import
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         )
         # Second import — should skip
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -579,13 +632,13 @@ class TestCLIImportSkipUnchanged:
         self._make_openai_file(export_file)
 
         # First import
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         )
         # Second import with --force
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--force", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -602,14 +655,14 @@ class TestCLIImportSkipUnchanged:
 
         # First import
         self._make_openai_file(export_file, update_time=1700000001)
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         )
         # Update the file with a new update_time
         self._make_openai_file(export_file, update_time=1700099999)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -627,13 +680,13 @@ class TestCLIImportSkipUnchanged:
         self._make_openai_file(src_dir / "conv2.json", conv_id="c2")
 
         # First import
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         )
         # Re-import — both should be unchanged
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(src_dir),
              "--recursive", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -810,13 +863,13 @@ class TestCLIExport:
             },
         }]))
         # Import
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
         # Export
         out_file = tmp_path / "out.md"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_file),
              "--format", "markdown", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -843,12 +896,12 @@ class TestCLIExport:
                 },
             },
         }]))
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
         out_file = tmp_path / "out.json"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_file),
              "--format", "json", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -890,7 +943,7 @@ class TestCLIExportArkiv:
                 },
             },
         }]))
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
         )
@@ -899,7 +952,7 @@ class TestCLIExportArkiv:
     def test_export_creates_directory_with_files(self, tmp_path):
         db_dir = self._import_conversation(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -913,7 +966,7 @@ class TestCLIExportArkiv:
     def test_jsonl_records_have_correct_fields(self, tmp_path):
         db_dir = self._import_conversation(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
@@ -946,7 +999,7 @@ class TestCLIExportArkiv:
     def test_readme_has_yaml_frontmatter(self, tmp_path):
         db_dir = self._import_conversation(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
@@ -961,7 +1014,7 @@ class TestCLIExportArkiv:
     def test_schema_yaml_has_metadata_keys(self, tmp_path):
         db_dir = self._import_conversation(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
@@ -985,7 +1038,7 @@ class TestCLIExportArkiv:
             pass  # just creates schema
 
         out_dir = tmp_path / "arkiv_out"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1045,7 +1098,7 @@ class TestCLIExportArchivedExclusion:
                 },
             },
         ]))
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--db", str(db_dir)],
             capture_output=True, text=True, check=True,
@@ -1059,7 +1112,7 @@ class TestCLIExportArchivedExclusion:
     def test_arkiv_excludes_archived_by_default(self, tmp_path):
         db_dir = self._import_two(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1072,7 +1125,7 @@ class TestCLIExportArchivedExclusion:
     def test_arkiv_includes_archived_with_opt_in(self, tmp_path):
         db_dir = self._import_two(tmp_path)
         out_dir = tmp_path / "arkiv_out"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_dir),
              "--format", "arkiv", "--db", str(db_dir), "--include-archived"],
             capture_output=True, text=True,
@@ -1085,7 +1138,7 @@ class TestCLIExportArchivedExclusion:
     def test_json_excludes_archived_by_default(self, tmp_path):
         db_dir = self._import_two(tmp_path)
         out_file = tmp_path / "out.json"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_file),
              "--format", "json", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1099,7 +1152,7 @@ class TestCLIExportArchivedExclusion:
     def test_markdown_excludes_archived_by_default(self, tmp_path):
         db_dir = self._import_two(tmp_path)
         out_file = tmp_path / "out.md"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out_file),
              "--format", "markdown", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1129,7 +1182,7 @@ class TestCLIExportLongecho:
     def test_export_longecho_end_to_end(self, tmp_path):
         db_dir = self._make_db(tmp_path)
         out = tmp_path / "out"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out),
              "--format", "longecho", "--db", str(db_dir), "--owner", "Ada"],
             capture_output=True, text=True,
@@ -1160,7 +1213,7 @@ class TestCLIExportLongecho:
         out = tmp_path / "out"
         out.mkdir()
         (out / "README.md").write_text("# my own notes\n")
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(out),
              "--format", "longecho", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1200,7 +1253,7 @@ class TestCLIShow:
                 },
             },
         }]))
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1208,7 +1261,7 @@ class TestCLIShow:
 
     def test_show_list(self, tmp_path):
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1218,7 +1271,7 @@ class TestCLIShow:
 
     def test_show_conversation(self, tmp_path):
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "c1", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1229,7 +1282,7 @@ class TestCLIShow:
 
     def test_show_not_found(self, tmp_path):
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "nope", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1258,7 +1311,7 @@ class TestCLIShowSearch:
                 },
             },
         }]))
-        subprocess.run(
+        _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1271,7 +1324,7 @@ class TestCLIShowSearch:
         from llm_memex.db import Database
         with Database(str(db_dir)) as _db:
             pass
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1281,7 +1334,7 @@ class TestCLIShowSearch:
     def test_search_with_match(self, tmp_path):
         """--search with matching term shows the conversation."""
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "--search", "quantum", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1292,7 +1345,7 @@ class TestCLIShowSearch:
     def test_search_no_match(self, tmp_path):
         """--search with no matching term shows appropriate message."""
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "--search", "xyznonexistent", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1302,7 +1355,7 @@ class TestCLIShowSearch:
     def test_search_ignored_when_id_given(self, tmp_path):
         """--search is ignored when a conversation ID is provided."""
         db_dir = self._import_one(tmp_path)
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "c1", "--search", "quantum", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1352,7 +1405,7 @@ class TestCLIImportAssets:
             },
         }]))
 
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import",
              str(export_file), "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1368,7 +1421,7 @@ class TestCLIImportAssets:
         assert asset_files[0].read_bytes() == b"\x89PNG fake image data"
 
         # Verify `memex show` renders the image as markdown
-        show_result = subprocess.run(
+        show_result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show", "c-media", "--db", str(db_dir)],
             capture_output=True, text=True,
         )
@@ -1393,7 +1446,7 @@ class TestCLIImportAssets:
                 },
             },
         }]))
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", str(export_file),
              "--no-copy-assets", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1405,7 +1458,7 @@ class TestCLIImportAssets:
 
 class TestCLIListFormats:
     def test_import_list_formats(self):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", "--list-formats"],
             capture_output=True, text=True,
         )
@@ -1416,7 +1469,7 @@ class TestCLIListFormats:
             assert name in result.stdout
 
     def test_export_list_formats(self):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", "--list-formats"],
             capture_output=True, text=True,
         )
@@ -1427,7 +1480,7 @@ class TestCLIListFormats:
             assert name in result.stdout
 
     def test_import_unknown_format_shows_available(self):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", "/dev/null",
              "--format", "nonexistent"],
             capture_output=True, text=True,
@@ -1438,7 +1491,7 @@ class TestCLIListFormats:
 
     def test_import_unknown_format_without_file(self):
         """Bad --format should error about the format, not about missing file."""
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", "--format", "bogus"],
             capture_output=True, text=True,
         )
@@ -1448,7 +1501,7 @@ class TestCLIListFormats:
 
     def test_export_unknown_format_shows_available(self, tmp_path):
         db_dir = tmp_path / "db"
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(tmp_path / "out.txt"),
              "--format", "nonexistent", "--db", str(db_dir)],
             capture_output=True, text=True,
@@ -1459,7 +1512,7 @@ class TestCLIListFormats:
 
     def test_import_list_formats_without_file(self):
         """--list-formats should work without providing a file argument."""
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "import", "--list-formats"],
             capture_output=True, text=True,
         )
@@ -1468,7 +1521,7 @@ class TestCLIListFormats:
 
     def test_export_list_formats_without_output(self):
         """--list-formats should work without providing an output argument."""
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", "--list-formats"],
             capture_output=True, text=True,
         )
@@ -1542,7 +1595,7 @@ class TestCLIMissingDb:
     """Test that mistyped --db paths produce clear errors, not silent no-ops."""
 
     def test_show_missing_db_errors(self, tmp_path):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "show",
              "--db", str(tmp_path / "nonexistent")],
             capture_output=True, text=True,
@@ -1551,7 +1604,7 @@ class TestCLIMissingDb:
         assert "database not found" in result.stderr.lower()
 
     def test_export_missing_db_errors(self, tmp_path):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "export", str(tmp_path / "out.md"),
              "--format", "markdown", "--db", str(tmp_path / "nonexistent")],
             capture_output=True, text=True,
@@ -1560,7 +1613,7 @@ class TestCLIMissingDb:
         assert "database not found" in result.stderr.lower()
 
     def test_run_missing_db_errors(self, tmp_path):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex", "run", "enrich_trivial",
              "--db", str(tmp_path / "nonexistent")],
             capture_output=True, text=True,
@@ -1571,7 +1624,7 @@ class TestCLIMissingDb:
 
 class TestCLIHelp:
     def test_no_command_shows_help(self):
-        result = subprocess.run(
+        result = _run_cli(
             [sys.executable, "-m", "llm_memex"],
             capture_output=True, text=True,
         )
@@ -1617,7 +1670,7 @@ def _gpt_export(conv_id, nodes, update_time=1700000100):
 
 
 def _run_import(*args):
-    return subprocess.run([sys.executable, "-m", "llm_memex", "import", *map(str, args)],
+    return _run_cli([sys.executable, "-m", "llm_memex", "import", *map(str, args)],
                           capture_output=True, text=True)
 
 
