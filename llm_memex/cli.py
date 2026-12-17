@@ -453,14 +453,57 @@ def _keep_existing_content(old, new):
                    for b in new.content)
 
 
+def _keep_stored_parent(old, new, incoming) -> bool:
+    """Whether a re-read message keeps its stored parent (llm-A-B6).
+
+    The incoming parent wins when both it and the stored parent are messages
+    of the incoming read: that is the importer's current reading of the tree,
+    and an importer fix that corrects structure must reach the store. The
+    stored parent stays when the incoming read cannot speak for it: the
+    incoming parent is None or absent from the read (a truncated or shorter
+    snapshot), or the stored parent is a message the source no longer
+    delivers (an export that re-links the tree around nodes it omits, as
+    ChatGPT's ``openai-export/2`` does), so the tree around preserved
+    messages stays whole.
+    """
+    if new.parent_id == old.parent_id:
+        return True
+    if new.parent_id is None or new.parent_id not in incoming:
+        return True
+    return old.parent_id is not None and old.parent_id not in incoming
+
+
+def _undo_parent_cycles(messages, retaken) -> None:
+    """Revert incoming parents that would close a cycle with stored ones.
+
+    *retaken* maps message id to its stored parent for every message whose
+    parent was taken from the incoming read. Mixing two readings of a tree
+    can close a loop that neither had; reverting to the stored parents,
+    which formed a tree, removes it.
+    """
+    for msg_id in list(retaken):
+        seen = set()
+        current = msg_id
+        while current is not None and current not in seen:
+            seen.add(current)
+            msg = messages.get(current)
+            current = msg.parent_id if msg is not None else None
+        if current is not None:  # the walk from msg_id ran into a loop
+            for loop_id in list(seen):
+                if loop_id in retaken:
+                    messages[loop_id].parent_id = retaken.pop(loop_id)
+
+
 def _keep_missing_messages(conv, db) -> bool:
     """Fold the stored copy of *conv* into it, for a source that may omit what
     an earlier export held or re-deliver a shorter/truncated snapshot.
 
     Stored messages the source no longer has stay, stored messages keep their
-    parents so the tree around them stays whole, untruncated stored messages
-    are not downgraded by truncated copies, and conversation timestamps never
-    shrink past the preserved messages.
+    parents where the incoming read cannot speak for them (see
+    :func:`_keep_stored_parent`), so the tree around preserved messages stays
+    whole while an importer fix can still correct the tree, untruncated
+    stored messages are not downgraded by truncated copies, and conversation
+    timestamps never shrink past the preserved messages.
 
     Returns True when *conv* was a strict subset or truncated downgrade of the
     stored copy (no messages added or changed, and at least one stored message
@@ -474,31 +517,41 @@ def _keep_missing_messages(conv, db) -> bool:
     missing_from_incoming = 0
     kept_richer_existing = 0
     added_or_changed = 0
+    retaken = {}  # message id -> stored parent, where the incoming parent won
+    merged = {}
     for msg_id, old in existing.messages.items():
         new = incoming.get(msg_id)
         if new is None:
             missing_from_incoming += 1
-            conv.add_message(old)
+            merged[msg_id] = old
             continue
-        new.parent_id = old.parent_id
+        if _keep_stored_parent(old, new, incoming):
+            new.parent_id = old.parent_id
+        else:
+            retaken[msg_id] = old.parent_id
         if _keep_existing_content(old, new):
             new.content = old.content
             if _is_truncated_message(new) and not _is_truncated_message(old):
                 new.metadata = dict(old.metadata)
                 kept_richer_existing += 1
-        if (
-            new.role != old.role
-            or new.content != old.content
-            or new.model != old.model
-            or new.metadata != old.metadata
-            or _dt_sec(new.created_at) != _dt_sec(old.created_at)
-        ):
-            added_or_changed += 1
-        conv.add_message(new)
+        merged[msg_id] = new
     for msg_id, new in incoming.items():
         if msg_id not in existing.messages:
             added_or_changed += 1
-            conv.add_message(new)
+            merged[msg_id] = new
+    _undo_parent_cycles(merged, retaken)
+    for msg_id, msg in merged.items():
+        old = existing.messages.get(msg_id)
+        if old is not None and msg is not old and (
+            msg.role != old.role
+            or msg.parent_id != old.parent_id
+            or msg.content != old.content
+            or msg.model != old.model
+            or msg.metadata != old.metadata
+            or _dt_sec(msg.created_at) != _dt_sec(old.created_at)
+        ):
+            added_or_changed += 1
+        conv.add_message(msg)
     old_upd, new_upd = _dt_utc_naive(existing.updated_at), _dt_utc_naive(conv.updated_at)
     if old_upd is not None and (new_upd is None or old_upd > new_upd):
         conv.updated_at = existing.updated_at

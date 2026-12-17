@@ -2076,3 +2076,99 @@ class TestImporterDiscoveryOnce:
         assert result.returncode == 0, result.stderr
         assert "Imported 4 conversation(s) from 4 file(s)" in result.stdout
         assert len(calls) == 1
+
+
+# ── keep_missing_messages: corrected parents (llm-A-B6) ─────────────────
+
+
+def _tree_conv(parents, rev, conv_id="t1"):
+    """A conversation with messages ``{id: parent}`` in insertion order,
+    provenance stamped with importer revision *rev*, accumulating."""
+    from datetime import datetime, timezone
+
+    from llm_memex.models import Conversation, Message, text_block
+    conv = Conversation(id=conv_id, title="x",
+                        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        updated_at=datetime(2026, 1, 1, 0, 9, tzinfo=timezone.utc))
+    for i, (mid, parent) in enumerate(parents.items()):
+        conv.add_message(Message(
+            id=mid, role="user" if i % 2 == 0 else "assistant",
+            content=[text_block(mid)], parent_id=parent,
+            created_at=datetime(2026, 1, 1, 0, i, tzinfo=timezone.utc)))
+    conv.metadata["_provenance"] = {
+        "source_type": "x", "importer_version": f"x@{rev}",
+        "source_hash": f"h{rev}", "keep_missing_messages": True,
+    }
+    return conv
+
+
+class TestKeepMissingParents:
+    def _save(self, tmp_path, db, conv):
+        import types
+
+        from llm_memex.cli import _save_convs
+        args = types.SimpleNamespace(db=str(tmp_path / "db"), merge=False,
+                                     force=False, no_copy_assets=True)
+        return _save_convs([conv], tmp_path, args, db)
+
+    def _parents(self, db, conv_id="t1"):
+        conv = db.load_conversation(conv_id)
+        return {m.id: m.parent_id for m in conv.messages.values()}, conv
+
+    def test_importer_fix_corrects_a_stored_parent(self, tmp_path):
+        """The audit repro: rev 1 parented c on b; rev 2 says c branches off a."""
+        from llm_memex.db import Database
+        with Database(str(tmp_path / "db")) as db:
+            self._save(tmp_path, db, _tree_conv({"a": None, "b": "a", "c": "b"}, 1))
+            result = self._save(tmp_path, db,
+                                _tree_conv({"a": None, "b": "a", "c": "a"}, 2))
+            parents, conv = self._parents(db)
+        assert result == (1, 0)
+        assert parents == {"a": None, "b": "a", "c": "a"}
+        assert len(conv.get_all_paths()) == 2
+
+    def test_parent_change_counts_as_change_for_a_subset(self, tmp_path):
+        """A shorter read that also moves a parent is not a 'preserved
+        superset' to skip: the correction must be saved."""
+        from llm_memex.db import Database
+        with Database(str(tmp_path / "db")) as db:
+            self._save(tmp_path, db,
+                       _tree_conv({"a": None, "b": "a", "c": "b", "d": "c"}, 1))
+            self._save(tmp_path, db, _tree_conv({"a": None, "b": "a", "c": "a"}, 2))
+            parents, _ = self._parents(db)
+        assert parents == {"a": None, "b": "a", "c": "a", "d": "c"}
+
+    def test_truncated_read_keeps_stored_parents(self, tmp_path):
+        """Incoming parent missing from the read (pruned head) or None: the
+        stored parent stays."""
+        from llm_memex.db import Database
+        with Database(str(tmp_path / "db")) as db:
+            self._save(tmp_path, db, _tree_conv({"a": None, "b": "a", "c": "b"}, 1))
+            self._save(tmp_path, db, _tree_conv({"c": "b", "e": "c"}, 2))
+            self._save(tmp_path, db, _tree_conv({"b": None, "f": "b"}, 3))
+            parents, conv = self._parents(db)
+        assert parents == {"a": None, "b": "a", "c": "b", "e": "c", "f": "b"}
+        assert {m.id for p in conv.get_all_paths() for m in p} == set(parents)
+
+    def test_relinked_around_omitted_node_keeps_tree_whole(self, tmp_path):
+        """openai-export/2 drops system/tool nodes and re-links around them;
+        the preserved node keeps its place instead of becoming a stray leaf."""
+        from llm_memex.db import Database
+        with Database(str(tmp_path / "db")) as db:
+            self._save(tmp_path, db,
+                       _tree_conv({"r": None, "sys": "r", "u": "sys", "a": "u"}, 1))
+            self._save(tmp_path, db, _tree_conv({"r": None, "u": "r", "a": "u"}, 2))
+            parents, conv = self._parents(db)
+        assert parents == {"r": None, "sys": "r", "u": "sys", "a": "u"}
+        assert len(conv.get_all_paths()) == 1
+
+    def test_mixed_readings_never_close_a_cycle(self, tmp_path):
+        from llm_memex.db import Database
+        with Database(str(tmp_path / "db")) as db:
+            self._save(tmp_path, db, _tree_conv({"a": None, "b": "a"}, 1))
+            # Contradictory read: a under b, b a root. Taking a's incoming
+            # parent while b keeps its stored one would loop a <-> b.
+            self._save(tmp_path, db, _tree_conv({"a": "b", "b": None}, 2))
+            parents, conv = self._parents(db)
+        assert parents == {"a": None, "b": "a"}
+        assert {m.id for p in conv.get_all_paths() for m in p} == {"a", "b"}
