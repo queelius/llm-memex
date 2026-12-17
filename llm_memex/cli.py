@@ -516,21 +516,41 @@ def _undo_parent_cycles(messages, retaken) -> None:
     """Revert incoming parents that would close a cycle with stored ones.
 
     *retaken* maps message id to its stored parent for every message whose
-    parent was taken from the incoming read. Mixing two readings of a tree
-    can close a loop that neither had; reverting to the stored parents,
-    which formed a tree, removes it.
+    parent was taken from the incoming read; reverted entries are popped.
+    Mixing two readings of a tree can close a loop that neither had. On
+    each loop, the incoming parents are reverted to the stored ones, which
+    formed a tree; an incoming parent that only leads into a loop is kept.
+
+    Linear in the number of messages when there is no loop: a walk stops at
+    any message an earlier walk already settled, so a chain whose every
+    parent moved (an importer fix) costs one pass, not one walk to the root
+    per message.
     """
-    for msg_id in list(retaken):
-        seen = set()
-        current = msg_id
-        while current is not None and current not in seen:
-            seen.add(current)
+    if not retaken:
+        return
+    settled = set()  # messages known to reach a root, or an unfixable loop
+    for start in list(retaken):
+        path, index = [], {}
+        current = start
+        while current is not None and current not in settled:
             msg = messages.get(current)
-            current = msg.parent_id if msg is not None else None
-        if current is not None:  # the walk from msg_id ran into a loop
-            for loop_id in list(seen):
-                if loop_id in retaken:
+            if msg is None:  # parent outside the conversation: a root
+                break
+            if current in index:  # the walk ran into a loop
+                loop = path[index[current]:]
+                undo = [loop_id for loop_id in loop if loop_id in retaken]
+                if not undo:  # a loop in one reading alone: not ours to fix
+                    break
+                for loop_id in undo:
                     messages[loop_id].parent_id = retaken.pop(loop_id)
+                del path[index[current]:]
+                for loop_id in loop:
+                    del index[loop_id]
+                continue  # walk on from the loop's entry, reverted parents
+            index[current] = len(path)
+            path.append(current)
+            current = msg.parent_id
+        settled.update(path)
 
 
 def _keep_missing_messages(conv, db) -> bool:

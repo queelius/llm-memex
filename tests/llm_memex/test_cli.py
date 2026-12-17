@@ -2183,6 +2183,56 @@ class TestKeepMissingParents:
         assert {m.id for p in conv.get_all_paths() for m in p} == {"a", "b"}
 
 
+class TestUndoParentCycles:
+    """The cycle guard on its own: *messages* holds the merged parents,
+    *retaken* the stored parent of every message whose incoming parent won."""
+
+    @staticmethod
+    def _run(parents, retaken):
+        import types
+
+        from llm_memex.cli import _undo_parent_cycles
+        messages = {mid: types.SimpleNamespace(parent_id=p) for mid, p in parents.items()}
+        _undo_parent_cycles(messages, retaken)
+        return {mid: m.parent_id for mid, m in messages.items()}
+
+    def test_a_corrected_parent_leading_into_a_loop_is_kept(self):
+        """Only the loop's own incoming parents are reverted. d's corrected
+        parent a closes no loop, so it stays, even when d is walked first."""
+        retaken = {"d": "b", "a": None}
+        parents = self._run({"d": "a", "a": "b", "b": "a"}, retaken)
+        assert parents == {"d": "a", "a": None, "b": "a"}
+        assert retaken == {"d": "b"}
+
+    def test_a_loop_formed_by_a_revert_is_undone_too(self):
+        """Reverting a to its stored parent c meets c's incoming parent a:
+        that second loop is found on the same walk and undone."""
+        retaken = {"a": "c", "c": None}
+        parents = self._run({"a": "b", "b": "a", "c": "a"}, retaken)
+        assert parents == {"a": "c", "b": "a", "c": None}
+        assert retaken == {}
+
+    def test_a_loop_without_incoming_parents_is_left_alone(self):
+        retaken = {"x": "a"}
+        parents = self._run({"a": "b", "b": "a", "x": "b"}, retaken)
+        assert parents == {"a": "b", "b": "a", "x": "b"}
+        assert retaken == {"x": "a"}
+
+    def test_a_long_reparented_chain_is_checked_in_linear_time(self):
+        """An IMPORTER_REVISION bump that moves every parent of a long thread
+        (live Codex threads exceed 50k messages). The old guard walked to the
+        root from every moved message: about 36 s at 20k."""
+        import time
+        n = 20_000
+        ids = [f"m{i}" for i in range(n)]
+        parents = {ids[0]: None, **{ids[i]: ids[i - 1] for i in range(1, n)}}
+        retaken = {mid: None for mid in reversed(ids[1:])}
+        start = time.perf_counter()
+        result = self._run(parents, retaken)
+        assert time.perf_counter() - start < 1.0
+        assert result == parents and len(retaken) == n - 1
+
+
 # ── claude_code_history: pastes whose cache file is gone (llm-A-B3) ─────
 
 
