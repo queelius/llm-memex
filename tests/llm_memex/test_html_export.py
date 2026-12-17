@@ -1232,9 +1232,10 @@ class TestHtmlExporter:
         conn.close()
         assert n == 0 and leaked == 0, "redaction-undo plaintext leaked into the export"
 
-    def test_export_no_notes_drops_notes_table(self, tmp_path):
-        """--no-notes (include_notes=False) must drop the notes table so
-        private marginalia never ship in a published bundle (finding B5)."""
+    def test_export_no_notes_empties_notes_table(self, tmp_path):
+        """--no-notes (include_notes=False) must keep private marginalia out
+        of a published bundle (finding B5). The empty table stays so the
+        viewer can still save notes and download arkiv (llm-B9)."""
         import sqlite3 as _sqlite3
         from llm_memex.db import Database
         from llm_memex.exporters.html import export
@@ -1259,10 +1260,12 @@ class TestHtmlExporter:
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 ).fetchall()
             }
+            rows = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
         finally:
             conn.close()
-        assert "notes" not in tables, "notes table leaked into a --no-notes export"
+        assert "notes" in tables and rows == 0
         assert "notes_fts" not in tables
+        assert b"PRIVATE-NOTE-MARKER" not in (out_dir / "conversations.db").read_bytes()
 
     def test_export_default_keeps_notes_table(self, tmp_path):
         """Default export (include_notes implied true) retains marginalia."""

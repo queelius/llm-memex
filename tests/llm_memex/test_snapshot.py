@@ -43,16 +43,56 @@ def test_take_snapshot_drops_archived_and_fts(tmp_path):
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
-def test_take_snapshot_no_notes_drops_table(tmp_path):
+def test_take_snapshot_no_notes_keeps_an_empty_table(tmp_path):
+    """llm-B9: --no-notes used to drop the notes table, which broke saving a
+    note and downloading arkiv in the published viewer. The rows go; the
+    table stays."""
     db_path = _seed(tmp_path)
+    with Database(str(db_path.parent)) as db:
+        db.add_note(conversation_id="live", text="PRIVATE-NOTE-MARKER")
     kept = tmp_path / "kept.db"
-    dropped = tmp_path / "dropped.db"
+    emptied = tmp_path / "emptied.db"
     take_snapshot(db_path, kept, include_notes=True, include_archived=False)
-    take_snapshot(db_path, dropped, include_notes=False, include_archived=False)
+    take_snapshot(db_path, emptied, include_notes=False, include_archived=False)
     with sqlite3.connect(kept) as conn:
-        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='notes'").fetchone()
-    with sqlite3.connect(dropped) as conn:
-        assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='notes'").fetchone() is None
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+    with sqlite3.connect(emptied) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
+    assert b"PRIVATE-NOTE-MARKER" not in emptied.read_bytes()
+
+
+def test_snapshot_scrubs_arkiv_note_side_channels(tmp_path):
+    """llm-B-M1: older arkiv imports left note text in message and
+    conversation metadata (_arkiv_notes, _arkiv_conversation_notes); a
+    --no-notes bundle then published it. Every snapshot removes both keys
+    and keeps the rest of the metadata."""
+    source = tmp_path / "source"
+    now = datetime(2026, 10, 29)
+    conv = Conversation("c", now, now, metadata={
+        "_arkiv_conversation_notes": [{"id": "n1", "text": "SIDE-CONV-NOTE"}],
+        "kept": "conv-meta",
+    })
+    conv.add_message(Message(
+        id="m", role="user", content=[{"type": "text", "text": "hi"}],
+        metadata={"_arkiv_notes": [{"id": "n2", "text": "SIDE-MSG-NOTE"}], "kept": 1},
+    ))
+    conv.add_message(Message(id="plain", role="user", parent_id="m",
+                             content=[{"type": "text", "text": "x"}]))
+    with Database(str(source)) as db:
+        db.save_conversation(conv)
+        db.conn.execute("UPDATE messages SET metadata = 'not json' WHERE id = 'plain'")
+        db.conn.commit()
+    for include_notes in (True, False):
+        dest = tmp_path / f"snap-{include_notes}.db"
+        take_snapshot(source / "conversations.db", dest, include_notes=include_notes,
+                      include_archived=False)
+        blob = dest.read_bytes()
+        assert b"SIDE-CONV-NOTE" not in blob and b"SIDE-MSG-NOTE" not in blob
+        with sqlite3.connect(dest) as conn:
+            assert conn.execute(
+                "SELECT metadata FROM conversations").fetchone() == ('{"kept":"conv-meta"}',)
+            assert dict(conn.execute("SELECT id, metadata FROM messages")) == {
+                "m": '{"kept":1}', "plain": "not json"}
 
 
 def test_check_destination_refuses_source_dir_ancestor_and_assets(tmp_path):

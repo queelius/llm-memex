@@ -18,6 +18,13 @@ from typing import Any, Iterable, Iterator
 from urllib.parse import unquote, urlsplit
 
 _FTS5_TABLES = ("messages_fts", "notes_fts")
+# Metadata keys the arkiv importer stashed note text in before it
+# materialized the notes. Older imports left them in stored metadata, so
+# every published copy scrubs them.
+_SIDE_CHANNEL_KEYS = (
+    ("messages", "_arkiv_notes"),
+    ("conversations", "_arkiv_conversation_notes"),
+)
 # gzip level 6 is the sweet spot: near-maximum ratio with modest CPU cost.
 # On text-heavy llm-memex DBs, this yields ~65% transfer reduction.
 _DB_GZIP_LEVEL = 6
@@ -60,7 +67,7 @@ def strip_fts5_and_vacuum(
     include_sensitive: bool = False,
 ) -> SnapshotReport:
     """Sanitize the exported DB copy: drop FTS5 tables, remove redaction-undo
-    plaintext, drop soft-deleted and sensitive conversations, optionally drop
+    plaintext, drop soft-deleted and sensitive conversations, optionally empty
     marginalia, and VACUUM. Returns what was left out for privacy, as counts.
 
     sql.js (used by the HTML SPA) cannot query FTS5 — it's not compiled in.
@@ -72,11 +79,11 @@ def strip_fts5_and_vacuum(
     secrets the user asked to remove, so it must never travel into a published
     bundle (treat any exported HTML as potentially public). It is deleted here.
 
-    When ``drop_notes`` is true (the ``--no-notes`` export path), the
-    ``notes`` marginalia table is dropped entirely so private annotations
-    never travel in a published bundle. ``notes_fts`` is already dropped via
-    ``_FTS5_TABLES``; this removes the base table the SPA would otherwise
-    read directly.
+    When ``drop_notes`` is true (the ``--no-notes`` export path), every row
+    of the ``notes`` marginalia table is deleted so private annotations never
+    travel in a published bundle. The empty table stays: the viewer saves
+    new notes into it and its arkiv download reads it. ``notes_fts`` is
+    already dropped via ``_FTS5_TABLES``.
 
     Unless ``include_archived`` is true, soft-deleted conversations
     (``archived_at IS NOT NULL``), the conversations descended from them
@@ -91,6 +98,11 @@ def strip_fts5_and_vacuum(
     and their descendants are removed the same way, and messages marked
     ``sensitive`` inside kept conversations keep their place in the tree but
     lose their content and metadata (so no media they refer to is copied).
+
+    The arkiv importer's note side-channel keys (``_arkiv_notes``,
+    ``_arkiv_conversation_notes``), which older imports left in message and
+    conversation metadata, are always removed: they hold note text, which
+    must not travel past ``--no-notes``.
 
     Orphaned notes (``conversation_id`` NULL, their conversation deleted) are
     always removed: nothing in the bundle shows what they were written about.
@@ -140,10 +152,20 @@ def strip_fts5_and_vacuum(
             sensitive_messages = conn.execute(
                 "UPDATE messages SET content = '[]', metadata = '{}' WHERE sensitive != 0"
             ).rowcount
+        for table, key in _SIDE_CHANNEL_KEYS:
+            with contextlib.suppress(sqlite3.OperationalError):
+                # instr() first: a cheap substring test, so only rows that
+                # mention the key are parsed as JSON.
+                conn.execute(
+                    f"UPDATE {table} SET metadata = json_remove(metadata, '$.{key}') "
+                    f"WHERE instr(metadata, '\"{key}\"') > 0 AND json_valid(metadata) "
+                    f"AND json_type(metadata, '$.{key}') IS NOT NULL"
+                )
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("DELETE FROM notes WHERE conversation_id IS NULL")
         if drop_notes:
-            conn.execute("DROP TABLE IF EXISTS notes")
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute("DELETE FROM notes")
         conn.commit()
     with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("VACUUM")

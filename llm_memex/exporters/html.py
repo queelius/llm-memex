@@ -70,8 +70,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     compress_db = kwargs.get("compress_db", True)
     # The CLI passes include_notes=False for `--no-notes`. The DB copy is
-    # what carries all SPA data, so honoring the flag means dropping the
-    # notes table from that copy (the json/markdown exporters honor it by
+    # what carries all SPA data, so honoring the flag means emptying the
+    # notes table in that copy (the json/markdown exporters honor it by
     # filtering their record stream; this exporter must do it at the DB).
     include_notes = kwargs.get("include_notes", True)
     # Privacy default: soft-deleted conversations never travel in a published

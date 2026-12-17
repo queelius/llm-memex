@@ -1426,6 +1426,7 @@ function onDbLoaded() {
     hashWired = true;
   }
 
+  ensureNotesTable();
   wireNoteDelegation();
 
   /* Initial route: if URL has a hash, honor it; otherwise show home. */
@@ -2462,6 +2463,28 @@ function goHome() {
 /* Notes cache: { conversation_id: [note, ...] } */
 var notesCache = {};
 
+/** Make sure the loaded database has a notes table, so saving a note
+  * and downloading arkiv work on every archive: a --no-notes bundle
+  * from before notes were kept as an empty table, or a pre-notes DB
+  * opened from disk. Only the in-memory copy changes. */
+function ensureNotesTable() {
+  try {
+    db.run(
+      "CREATE TABLE IF NOT EXISTS notes ("
+      + " id TEXT PRIMARY KEY,"
+      + " target_kind TEXT NOT NULL CHECK (target_kind IN ('message', 'conversation')),"
+      + " conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,"
+      + " message_id TEXT, text TEXT NOT NULL,"
+      + " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,"
+      + " kind TEXT NOT NULL DEFAULT 'freeform',"
+      + " anchor_start INTEGER, anchor_end INTEGER, anchor_hash TEXT,"
+      + " parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE)"
+    );
+  } catch (e) {
+    console.warn("could not create the notes table:", e.message);
+  }
+}
+
 function loadNotesForConversation(convId) {
   try {
     var rows = query("SELECT id, target_kind, conversation_id, message_id, text, created_at, updated_at FROM notes WHERE conversation_id = ?", [convId]);
@@ -3265,6 +3288,12 @@ function _extractMsgText(contentJson) {
   }
 }
 
+/** Rows of a notes query, or none when the database has no notes table:
+  * a missing table must not cost the reader the whole download. */
+function _queryNotes(sql) {
+  try { return query(sql); } catch (e) { return []; }
+}
+
 /** Build one arkiv record per text-bearing message. Record shape matches
   * llm_memex/exporters/arkiv_export.py exactly so the Python importer
   * accepts the output without any special-case code. */
@@ -3285,7 +3314,7 @@ function _buildArkivRecords() {
     };
   }
   /* Message-level notes grouped by message_id for inline attachment. */
-  var noteRows = query(
+  var noteRows = _queryNotes(
     "SELECT id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
   );
   var notesByMsg = {};
@@ -3329,7 +3358,7 @@ function _buildArkivRecords() {
      is off (the message input box saves a conversation note). Emit
      one carrier record per conversation so they round-trip; mirrors
      arkiv_export._build_records on the Python side. */
-  var convNoteRows = query(
+  var convNoteRows = _queryNotes(
     "SELECT id, conversation_id, text FROM notes WHERE target_kind = 'conversation'"
   );
   var convNotesById = {};
