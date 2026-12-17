@@ -194,7 +194,7 @@ When running as an MCP server, llm-memex exposes 7 tools:
 - `get_record_kinds`: The record kinds this archive resolves (`llm-memex://conversation/<id>`), for the memex federation.
 - `execute_sql`: Primary read interface. All queries via SQL (read-only by default). At most 10,000 rows; BLOB values come back as `{"$blob": <length>}`.
 - `get_conversation`: Tree-aware retrieval + export (metadata, messages along a path with `offset`/`limit`, `format` = `markdown` or `json`).
-- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids, starred, pinned) and optional full messages. Returns a page, `{conversations, has_more, next_offset}`: `limit` defaults to the number of `ids` (else 20) and is clamped to 1..200 (1..20 with `include_messages`); pass `offset=next_offset` for the next page.
+- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids, starred, pinned) and optional full messages. Returns a page, `{conversations, has_more, next_offset}`: `limit` defaults to the number of `ids` (else 20) and is clamped to 1..200 (1..20 with `include_messages`); pass `offset=next_offset` for the next page. With `include_messages`, each conversation carries at most 200 messages and 256 KiB of message content; `messages_truncated` marks a cut, and `get_conversation` reads the rest.
 - `update_conversations`: Modify properties, tags, and enrichments (bulk).
 - `append_message`: Add messages to conversation trees (role `user`, `assistant`, `system` or `tool`; content a list of typed blocks).
 - `add_note`: Annotate a message or conversation with a free-form text note.

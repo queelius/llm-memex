@@ -5,7 +5,7 @@ directly, plus smoke-test that the server object can be created.
 Full MCP protocol testing is deferred to integration tests.
 """
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 import sqlite3
 
 import pytest
@@ -851,6 +851,73 @@ class TestGetConversationsBounds:
         from fastmcp.exceptions import ToolError
         with pytest.raises(ToolError, match="offset"):
             self._fn(many_db)(tag="bulk", offset=-5)
+
+    @staticmethod
+    def _long_db(tmp_db_path, sizes):
+        """One conversation with a chain of messages whose text has the
+        given lengths, oldest first."""
+        d = Database(tmp_db_path)
+        conv = Conversation("long", datetime(2026, 1, 1), datetime(2026, 1, 2))
+        parent = None
+        for i, size in enumerate(sizes):
+            mid = f"m{i:04d}"
+            conv.add_message(Message(
+                id=mid, role="user", parent_id=parent,
+                content=[text_block(f"{i:04d}" + "x" * size)],
+                created_at=datetime(2026, 1, 1) + timedelta(seconds=i)))
+            parent = mid
+        d.save_conversation(conv)
+        return d
+
+    def test_include_messages_caps_a_long_conversation(self, tmp_db_path):
+        """llm-B-R3: a session of thousands of messages came back whole."""
+        from llm_memex.mcp import _MAX_MESSAGES_PER_CONVERSATION
+        d = self._long_db(tmp_db_path, [10] * 1200)
+        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
+        assert entry["message_count"] == 1200
+        assert len(entry["messages"]) == _MAX_MESSAGES_PER_CONVERSATION
+        assert entry["messages_truncated"] is True
+        # The oldest messages, in order.
+        assert [m["id"] for m in entry["messages"][:3]] == ["m0000", "m0001", "m0002"]
+        d.close()
+
+    def test_include_messages_caps_bytes(self, tmp_db_path):
+        from llm_memex.mcp import _MAX_MESSAGE_BYTES_PER_CONVERSATION
+        third = _MAX_MESSAGE_BYTES_PER_CONVERSATION // 3
+        d = self._long_db(tmp_db_path, [third, third, third, 10])
+        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
+        # Three thirds plus JSON framing overrun the budget: the third stops it.
+        assert [m["id"] for m in entry["messages"]] == ["m0000", "m0001"]
+        assert entry["messages_truncated"] is True
+        d.close()
+
+    def test_one_huge_message_is_not_returned(self, tmp_db_path):
+        from llm_memex.mcp import _MAX_MESSAGE_BYTES_PER_CONVERSATION
+        d = self._long_db(tmp_db_path, [_MAX_MESSAGE_BYTES_PER_CONVERSATION * 2])
+        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
+        assert entry["messages"] == [] and entry["messages_truncated"] is True
+        d.close()
+
+    def test_short_conversation_is_whole(self, multi_db):
+        page = self._fn(multi_db)(ids=["c1"], include_messages=True)
+        entry = page["conversations"][0]
+        assert entry["messages_truncated"] is False
+        assert len(entry["messages"]) == entry["message_count"]
+
+    def test_preview_reads_only_first_and_last(self, tmp_db_path):
+        d = self._long_db(tmp_db_path, [10] * 5)
+        entry = self._fn(d)(ids=["long"])["conversations"][0]
+        assert entry["first_message"]["preview"].startswith("0000")
+        assert entry["last_message"]["preview"].startswith("0004")
+        assert "messages" not in entry
+        d.close()
+
+    def test_preview_of_a_single_message(self, tmp_db_path):
+        d = self._long_db(tmp_db_path, [10])
+        entry = self._fn(d)(ids=["long"])["conversations"][0]
+        assert entry["first_message"]["preview"].startswith("0000")
+        assert "last_message" not in entry
+        d.close()
 
     def test_empty_search_returns_an_empty_page(self, multi_db):
         page = self._fn(multi_db)(search="!!!")

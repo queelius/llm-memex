@@ -113,6 +113,11 @@ _MAX_SQL_ROWS = 10000
 _MAX_CONVERSATIONS = 200
 _MAX_CONVERSATIONS_WITH_MESSAGES = 20
 _DEFAULT_CONVERSATIONS = 20
+# With include_messages, the most messages, and the most bytes of stored
+# message content, one conversation carries; a longer one is cut and marked
+# ``messages_truncated``. An agent session can hold thousands of messages.
+_MAX_MESSAGES_PER_CONVERSATION = 200
+_MAX_MESSAGE_BYTES_PER_CONVERSATION = 256 * 1024  # get_conversations' docstring says both
 
 _EXPORT_FORMATS = ("markdown", "json")
 _MESSAGE_ROLES = ("user", "assistant", "system", "tool")
@@ -150,6 +155,30 @@ def _parse_content(content):
         except ValueError:
             return content
     return content
+
+
+def _bounded_messages(database, conv_id: str) -> tuple[list[dict], bool]:
+    """A conversation's messages in created_at order, at most
+    ``_MAX_MESSAGES_PER_CONVERSATION`` of them and
+    ``_MAX_MESSAGE_BYTES_PER_CONVERSATION`` bytes of stored content, and
+    whether any were cut. A message that would cross the byte budget ends
+    the list, so one huge message cannot blow the response."""
+    rows = database.execute_sql(
+        "SELECT id, role, content, parent_id, model, created_at FROM messages "
+        "WHERE conversation_id = ? ORDER BY created_at, rowid LIMIT ?",
+        (conv_id, _MAX_MESSAGES_PER_CONVERSATION + 1),
+    )
+    kept: list[dict] = []
+    used = 0
+    for row in rows[:_MAX_MESSAGES_PER_CONVERSATION]:
+        content = row["content"]
+        size = len(content.encode("utf-8")) if isinstance(content, str) else 0
+        if used + size > _MAX_MESSAGE_BYTES_PER_CONVERSATION:
+            break
+        used += size
+        row["content"] = _parse_content(content)
+        kept.append(row)
+    return kept, len(kept) < len(rows)
 
 
 def _require_non_negative(name: str, value: int | None) -> None:
@@ -394,8 +423,11 @@ BLOB values come back as {"$blob": <length in bytes>}.
 
 Use this instead of execute_sql + get_conversation × N for bulk retrieval.
 Without include_messages, returns metadata + first/last message preview (fast orientation).
-With include_messages=True, returns every message of each conversation (content as a list
-of blocks, ordered by created_at), so pages are smaller.
+With include_messages=True, each conversation carries its messages (content as a list of
+blocks, ordered by created_at across branches), so pages are smaller. Each carries at most
+200 messages and 256 KiB of message content; past that it is cut and marked
+"messages_truncated": true. Read a long one along a path with
+get_conversation(id, path_index=..., offset=..., limit=...).
 
 Filters are combined with AND. At least one filter or ids must be provided.
 Results are ordered by updated_at (newest first) and paged:
@@ -512,33 +544,30 @@ Examples:
             }
 
             if include_messages:
-                # Full message content, as blocks (like get_conversation)
-                messages = database.execute_sql(
-                    "SELECT id, role, content, parent_id, model, created_at "
-                    "FROM messages WHERE conversation_id = ? ORDER BY created_at",
-                    (conv_id,),
-                )
-                for message in messages:
-                    message["content"] = _parse_content(message["content"])
+                # Message content, as blocks (like get_conversation), bounded
+                # per conversation by count and by bytes.
+                messages, truncated = _bounded_messages(database, conv_id)
                 entry["messages"] = messages
+                entry["messages_truncated"] = truncated
             else:
                 # Preview: first and last message text
-                messages = database.execute_sql(
-                    "SELECT id, role, content, created_at "
-                    "FROM messages WHERE conversation_id = ? ORDER BY created_at",
-                    (conv_id,),
+                first, last = (
+                    database.execute_sql(
+                        "SELECT id, role, content FROM messages WHERE conversation_id = ? "
+                        f"ORDER BY created_at {order}, rowid {order} LIMIT 1",
+                        (conv_id,),
+                    )
+                    for order in ("ASC", "DESC")
                 )
-                if messages:
-                    first = messages[0]
-                    last = messages[-1] if len(messages) > 1 else None
+                if first:
                     entry["first_message"] = {
-                        "role": first["role"],
-                        "preview": _extract_text(first["content"])[:500],
+                        "role": first[0]["role"],
+                        "preview": _extract_text(first[0]["content"])[:500],
                     }
-                    if last:
+                    if last[0]["id"] != first[0]["id"]:
                         entry["last_message"] = {
-                            "role": last["role"],
-                            "preview": _extract_text(last["content"])[:500],
+                            "role": last[0]["role"],
+                            "preview": _extract_text(last[0]["content"])[:500],
                         }
 
             result.append(entry)
