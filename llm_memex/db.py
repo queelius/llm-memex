@@ -380,17 +380,27 @@ def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
 
 
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
+    """Parse a stored timestamp.
+
+    ``fromisoformat`` first: it reads every value ``_fmt_dt`` writes (and
+    ISO values with fractions or offsets) about 40x faster than
+    ``strptime``, which matters when an import reloads millions of rows.
+    The ``strptime`` formats remain as a fallback for the unpadded values
+    (``2024-1-5 3:04:05``) only they accept; for any value both accept they
+    give the same result, so the order does not change what is read.
+    """
     if not value:
         return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
         try:
             return datetime.strptime(value, fmt)
         except ValueError:
             continue
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
+    return None
 
 
 def _escape_like(value: str) -> str:

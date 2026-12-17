@@ -89,6 +89,12 @@ _ROLLOUT_RE = re.compile(
 )
 
 
+# One decoder for every line: json.loads(..., strict=False) builds a new
+# JSONDecoder per call, which costs about a quarter of the per-record time.
+# strict=False because Codex writes some strings with raw control characters.
+_DECODER = json.JSONDecoder(strict=False)
+
+
 class _ZstdError(OSError):
     """Raised when streaming decompression of a ``.jsonl.zst`` file fails."""
 
@@ -178,7 +184,7 @@ def _iter_records_zst(path: str, skipped: Counter, hasher: Any = None) -> Iterat
             if not line:
                 continue
             try:
-                rec = json.loads(line, strict=False)
+                rec = _DECODER.decode(line)
             except ValueError:
                 skipped["<unparseable line>"] += 1
                 continue
@@ -216,7 +222,7 @@ def _iter_records(
             if not line:
                 continue
             try:
-                rec = json.loads(line, strict=False)
+                rec = _DECODER.decode(line)
             except ValueError:
                 skipped["<unparseable line>"] += 1
                 continue
@@ -248,7 +254,7 @@ def _first_record_zst(path: str) -> Optional[Dict[str, Any]]:
             if not line:
                 continue
             try:
-                parsed = json.loads(line, strict=False)
+                parsed = _DECODER.decode(line)
             except ValueError:
                 return None
             if isinstance(parsed, dict):
@@ -276,7 +282,7 @@ def _first_record(path: str) -> Optional[Dict[str, Any]]:
                 if not line:
                     continue
                 try:
-                    rec = json.loads(line, strict=False)
+                    rec = _DECODER.decode(line)
                 except ValueError:
                     return None
                 return rec if isinstance(rec, dict) else None
@@ -321,7 +327,10 @@ def detect(path: str) -> bool:
 
 
 def _thread_id(path: str) -> Optional[str]:
-    first = _first_record(path)
+    return _thread_id_from(_first_record(path))
+
+
+def _thread_id_from(first: Optional[Dict[str, Any]]) -> Optional[str]:
     if first is None or _layout(first) is None:
         return None
     tid = _header_meta(first).get("id")
@@ -382,17 +391,30 @@ def _candidate_matches_threads(path: Path, target_tids: Set[str]) -> bool:
 
 
 def _probe_thread_id(
-    path: Path, known_tids: Dict[Path, Optional[str]]
+    path: Path,
+    known_tids: Dict[Path, Optional[str]],
+    headers: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
 ) -> Optional[str]:
+    """Thread id from *path*'s header record, read once per file.
+
+    When *headers* is given, the header of a ``.jsonl.zst`` file is kept
+    there (keyed by ``str(path)``) for :func:`_load_segments`, so each
+    compressed file spawns ``zstd`` for its header once, not twice. Plain
+    files are cheap to re-read and are not kept.
+    """
     key = path.resolve()
     if key not in known_tids:
-        known_tids[key] = _thread_id(str(path))
+        first = _first_record(str(path))
+        if headers is not None and _is_zst(str(path)):
+            headers[str(path)] = first
+        known_tids[key] = _thread_id_from(first)
     return known_tids[key]
 
 
 def _group_rollouts(
     files: List[Path],
     known_tids: Optional[Dict[Path, Optional[str]]] = None,
+    headers: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
 ) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
     """Group rollout files by thread id in chronological order.
 
@@ -418,7 +440,7 @@ def _group_rollouts(
         plain = slot.get("plain")
         if plain is None:
             continue
-        tid = _probe_thread_id(plain, cache)
+        tid = _probe_thread_id(plain, cache, headers)
         if tid is not None:
             threads.setdefault(tid, []).append(str(plain))
             if _ROLLOUT_RE.match(stem):
@@ -426,7 +448,7 @@ def _group_rollouts(
             continue
         zst = slot.get("zst")
         if zst is not None:
-            tid = _probe_thread_id(zst, cache)
+            tid = _probe_thread_id(zst, cache, headers)
             if tid is not None:
                 threads.setdefault(tid, []).append(str(zst))
                 if _ROLLOUT_RE.match(stem):
@@ -442,7 +464,7 @@ def _group_rollouts(
         zst = slot["zst"]
         if _ROLLOUT_RE.match(stem) and stem in resolved_rollout_stems:
             continue
-        tid = _probe_thread_id(zst, cache)
+        tid = _probe_thread_id(zst, cache, headers)
         if tid is not None:
             threads.setdefault(tid, []).append(str(zst))
             if _ROLLOUT_RE.match(stem):
@@ -602,11 +624,18 @@ class _Segment:
     messages: List[Tuple[Optional[int], str]] = field(default_factory=list)
 
 
-def _load_segments(paths: List[str], skipped: Counter) -> List[_Segment]:
+def _load_segments(
+    paths: List[str],
+    skipped: Counter,
+    headers: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
+) -> List[_Segment]:
     segments: List[_Segment] = []
     keys: Counter = Counter()
     for path in paths:
-        first = _first_record(path)
+        if headers is not None and path in headers:
+            first = headers.pop(path)  # read while grouping (zstd spawned once)
+        else:
+            first = _first_record(path)
         layout = _layout(first) if first is not None else None
         if first is None or layout is None:
             if _is_zst(path):
@@ -913,9 +942,12 @@ def _title_text(blocks: List[Dict[str, Any]]) -> Optional[str]:
 
 
 def _import_thread(
-    paths: List[str], skipped: Counter, full: bool = False
+    paths: List[str],
+    skipped: Counter,
+    full: bool = False,
+    headers: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
 ) -> Optional[Conversation]:
-    segments = _load_segments(paths, skipped)
+    segments = _load_segments(paths, skipped, headers)
     if not segments:
         return None
     meta = segments[0].meta
@@ -1084,7 +1116,8 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
     skipped: Counter = Counter()
     files = list(_iter_rollout_files(p)) if p.is_dir() else [p]
     known_tids: Dict[Path, Optional[str]] = {}
-    threads, corrupt_threads = _group_rollouts(files, known_tids)
+    headers: Dict[str, Optional[Dict[str, Any]]] = {}
+    threads, corrupt_threads = _group_rollouts(files, known_tids, headers)
     home = _codex_home(p)
     if home is not None and threads:
         target_tids = set(threads)
@@ -1105,7 +1138,7 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
                 + [Path(c) for tid, c in corrupt_threads.items() if tid in target_tids]
                 + extra_files
             )
-            all_threads, all_corrupt = _group_rollouts(combined, known_tids)
+            all_threads, all_corrupt = _group_rollouts(combined, known_tids, headers)
             threads = {tid: all_threads.get(tid, segs) for tid, segs in threads.items()}
             corrupt_threads = {
                 tid: c for tid, c in all_corrupt.items() if tid in target_tids
@@ -1120,7 +1153,7 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
             )
             continue
         try:
-            conv = _import_thread(paths, skipped, full)
+            conv = _import_thread(paths, skipped, full, headers)
         except Exception as e:  # one malformed thread must not sink the batch
             skipped["<thread failed>"] += 1
             logger.warning("Skipping Codex thread %s (%s): %s", tid, paths[0], e)

@@ -1350,3 +1350,37 @@ class TestAddNoteMessageValidation:
             db.add_note(
                 conversation_id="c1", text="a note", message_id="does-not-exist"
             )
+
+
+class TestParseDt:
+    """llm-A-P6: fromisoformat first must read exactly what the strptime-first
+    version read."""
+
+    @staticmethod
+    def _old_parse_dt(value):
+        if not value:
+            return None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(value, fmt)
+            except ValueError:
+                continue
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            return None
+
+    @pytest.mark.parametrize("value", [
+        None, "", "2024-01-05 03:04:05", "2024-01-05T03:04:05",
+        "2024-1-5 3:04:05", "2024-01-05T03:04:5", "2024-01-05 03:04:05.123456",
+        "2024-01-05T03:04:05+05:00", "2024-01-05T03:04:05Z", "2024-01-05",
+        "20240105T030405", "garbage", "2024-13-40 25:61:61", " 2024-01-05 03:04:05",
+    ])
+    def test_same_result_as_strptime_first(self, value):
+        from llm_memex.db import _parse_dt
+        assert _parse_dt(value) == self._old_parse_dt(value)
+
+    def test_round_trips_fmt_dt(self):
+        from llm_memex.db import _fmt_dt, _parse_dt
+        dt = datetime(2026, 12, 17, 14, 0, 59)
+        assert _parse_dt(_fmt_dt(dt)) == dt
