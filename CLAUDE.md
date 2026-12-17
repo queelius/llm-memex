@@ -56,8 +56,15 @@ llm-memex run note search "query"
 llm-memex mcp
 
 # Daily agent backup (PROPOSED, not installed; the cron job still runs
-# ~/.memex/backup-claude-code.sh). Runnable against a scratch HOME:
-LLM_MEMEX=~/.venvs/memex/bin/llm-memex scripts/backup-agents.sh
+# ~/.memex/backup-claude-code.sh). With no overrides it reads the real
+# ~/.claude, ~/.codex and ~/.gemini and WRITES THE LIVE ~/.memex databases.
+# To try it, point HOME at a scratch directory first: give it a
+# .memex/config.yaml whose database paths lie inside it and small copied
+# sources, as tests/llm_memex/test_backup_script.py does (and unset any
+# CODEX_HOME/CLAUDE_HOME/AGY_HOME/COPILOT_SRC your shell exports):
+scratch=$(mktemp -d)   # then fill $scratch/.memex/config.yaml and sources
+HOME=$scratch MEMEX_CONFIG=$scratch/.memex/config.yaml TMPDIR=$scratch \
+  LLM_MEMEX=/path/to/llm-memex-of-this-checkout scripts/backup-agents.sh
 ```
 
 ## Architecture
