@@ -11,26 +11,64 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 
-def _load_cli_config():
-    """Load config for CLI commands. Cached per resolved config path so a
-    MEMEX_CONFIG change within the process is not served a stale config."""
-    config_path = os.environ.get(
+def _cli_config_path() -> str:
+    return os.environ.get(
         "MEMEX_CONFIG", os.path.expanduser("~/.memex/config.yaml")
     )
+
+
+def _load_cli_config():
+    """Load config for CLI commands. Cached per config path and modification
+    time, so neither a MEMEX_CONFIG change nor an edit of the file within the
+    process is served a stale config."""
+    config_path = _cli_config_path()
+    try:
+        mtime = os.stat(config_path).st_mtime_ns
+    except OSError:
+        mtime = None
+    key = (config_path, mtime)
     cache = getattr(_load_cli_config, "_cache", None)
-    if cache is None or cache[0] != config_path:
+    if cache is None or cache[0] != key:
         from llm_memex.config import load_config
-        _load_cli_config._cache = (config_path, load_config(config_path))
+        _load_cli_config._cache = (key, load_config(config_path))
     return _load_cli_config._cache[1]
 
 
+def _looks_like_path(value: str) -> bool:
+    """True when a --db value spells a location rather than a config name."""
+    return (
+        os.path.isabs(value)
+        or value.startswith(("~", "."))
+        or os.sep in value
+        or (os.altsep is not None and os.altsep in value)
+    )
+
+
 def _resolve_db_path(name_or_path: str) -> str:
-    """Resolve a --db value: config database name or literal path."""
+    """Resolve a --db value: a database name from the config, or a path.
+
+    A bare name (no path separator, not starting with ``~`` or ``.``) that
+    the config does not define and that is not an existing directory is an
+    error, not a new database under the current directory. Under cron a
+    missing or broken config would otherwise send ``--db claude_code`` to
+    ``$HOME/claude_code/`` without a word. ``./name`` creates one on purpose.
+    """
     config = _load_cli_config()
-    databases = config.get("databases", {})
+    databases = config.get("databases") or {}
     if name_or_path in databases:
         return os.path.expanduser(databases[name_or_path]["path"])
-    return os.path.expanduser(name_or_path)
+    expanded = os.path.expanduser(name_or_path)
+    if _looks_like_path(name_or_path) or os.path.isdir(expanded):
+        return expanded
+    known = ", ".join(sorted(databases)) or "none"
+    print(
+        f"Error: unknown database '{name_or_path}': it is not defined in "
+        f"{_cli_config_path()} (known: {known}) and is not an existing "
+        f"directory. Pass a path such as ./{name_or_path} to create a "
+        f"database there.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 
 def _default_db() -> str:
@@ -43,12 +81,25 @@ def _default_db() -> str:
     return os.environ.get("MEMEX_DATABASE_PATH", "~/.memex/default")
 
 
+def _db_path(args) -> str:
+    """The database directory a command targets: ``--db`` (a config name or a
+    path) or the default (the config's primary, else ``MEMEX_DATABASE_PATH``,
+    else ``~/.memex/default``; the latter two are always paths)."""
+    if args.db:
+        return _resolve_db_path(args.db)
+    default = _default_db()
+    databases = _load_cli_config().get("databases") or {}
+    if default in databases:
+        return os.path.expanduser(databases[default]["path"])
+    return os.path.expanduser(default)
+
+
 def _open_db(args, readonly=True):
     """Open a database, exiting with an error if not found."""
     from llm_memex.db import Database
 
     db_name = args.db or _default_db()
-    db_path = _resolve_db_path(db_name)
+    db_path = _db_path(args)
     try:
         return Database(db_path, readonly=readonly)
     except FileNotFoundError:
@@ -135,7 +186,16 @@ def main():
         default=None,
     )
 
+    # parse_known_args, not parse_args: `run` forwards the leftovers to the
+    # script's own parser, and flags such as --apply/--db may come after the
+    # script name (`run redact --words x --apply`). Every other command
+    # rejects leftovers, so a typo such as --no_notes is an error rather than
+    # a silently ignored flag (it once published notes the user had excluded).
     args, remaining = parser.parse_known_args()
+    if remaining and not (args.command == "run" and args.name):
+        (sub.choices.get(args.command) or parser).error(
+            f"unrecognized arguments: {' '.join(remaining)}"
+        )
     if args.command == "import":
         _cmd_import(args)
     elif args.command == "show":
@@ -201,7 +261,7 @@ def _cmd_import(args):
 
     from llm_memex.db import Database
 
-    db_path = _resolve_db_path(args.db or _default_db())
+    db_path = _db_path(args)
     file_path = Path(args.file).resolve()
 
     if _is_platform_export_zip(file_path):
@@ -435,7 +495,7 @@ def _save_convs(convs, source_path, args, db):
     """
     from llm_memex.assets import resolve_source_assets, copy_assets
 
-    db_path = _resolve_db_path(args.db or _default_db())
+    db_path = _db_path(args)
     source_dir = source_path if source_path.is_dir() else source_path.parent
     asset_dir = Path(db_path) / "assets"
     imported = 0

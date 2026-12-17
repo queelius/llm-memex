@@ -1758,3 +1758,129 @@ class TestImportExportZip:
         result = _run_import(bundle, "--db", tmp_path / "db")
         assert result.returncode == 1
         assert "no importer found" in result.stderr
+
+
+def _write_openai_export(path, conv_id="c1", text="hello"):
+    path.write_text(json.dumps([{
+        "id": conv_id, "title": "T",
+        "create_time": 1700000000, "update_time": 1700000001,
+        "mapping": {"m1": {
+            "id": "m1", "parent": None, "children": [],
+            "message": {"id": "m1", "author": {"role": "user"},
+                        "content": {"parts": [text]}, "create_time": 1700000000},
+        }},
+    }]))
+    return path
+
+
+class TestCLIDbResolution:
+    """llm-A-B14: an unknown bare --db name is an error, never a new database
+    under the current directory (under cron, cwd is $HOME)."""
+
+    def test_unknown_bare_name_is_an_error(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        export_file = _write_openai_export(tmp_path / "export.json")
+        result = _run_cli([*_CLI_PREFIX, "import", str(export_file),
+                           "--db", "claude_code"])
+        assert result.returncode == 1
+        assert "unknown database 'claude_code'" in result.stderr
+        assert "./claude_code" in result.stderr
+        assert not (tmp_path / "claude_code").exists()
+
+    def test_unknown_bare_name_errors_for_show_and_export(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        for argv in (["show", "--db", "nosuch"],
+                     ["export", str(tmp_path / "out.md"), "--db", "nosuch"]):
+            result = _run_cli([*_CLI_PREFIX, *argv])
+            assert result.returncode == 1
+            assert "unknown database 'nosuch'" in result.stderr
+        assert not (tmp_path / "nosuch").exists()
+
+    def test_configured_name_resolves(self, tmp_path, _isolated_home):
+        db_dir = tmp_path / "named-db"
+        cfg = _isolated_home / ".memex" / "config.yaml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(f"databases:\n  work:\n    path: {db_dir}\n")
+        export_file = _write_openai_export(tmp_path / "export.json")
+        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "work"])
+        assert result.returncode == 0, result.stderr
+        assert (db_dir / "conversations.db").exists()
+
+    def test_explicit_relative_path_creates_a_database(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        export_file = _write_openai_export(tmp_path / "export.json")
+        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "./newdb"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "newdb" / "conversations.db").exists()
+
+    def test_existing_directory_by_bare_name(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "mydb").mkdir()
+        export_file = _write_openai_export(tmp_path / "export.json")
+        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "mydb"])
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "mydb" / "conversations.db").exists()
+
+    def test_config_edit_is_seen_within_one_process(self, tmp_path, _isolated_home):
+        from llm_memex import cli
+        cfg = _isolated_home / ".memex" / "config.yaml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("databases:\n  a:\n    path: /tmp/a\n")
+        assert "a" in cli._load_cli_config()["databases"]
+        cfg.write_text("databases:\n  b:\n    path: /tmp/b\n")
+        os.utime(cfg, ns=(1, 1))  # a different mtime even on coarse clocks
+        assert "b" in cli._load_cli_config()["databases"]
+
+
+class TestCLIUnknownArguments:
+    """llm-B10: misspelled flags are errors; `run` still forwards its flags."""
+
+    def _db_with_conv(self, tmp_path):
+        db_dir = tmp_path / "db"
+        export_file = _write_openai_export(tmp_path / "export.json")
+        _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", str(db_dir)],
+                 check=True)
+        return db_dir
+
+    def test_export_typo_is_an_error_and_writes_nothing(self, tmp_path):
+        db_dir = self._db_with_conv(tmp_path)
+        out = tmp_path / "site"
+        result = _run_cli([*_CLI_PREFIX, "export", str(out), "--format", "html",
+                           "--no_notes", "--db", str(db_dir)])
+        assert result.returncode == 2
+        assert "unrecognized arguments: --no_notes" in result.stderr
+        assert not out.exists()
+
+    def test_import_extra_positional_is_an_error(self, tmp_path):
+        export_file = _write_openai_export(tmp_path / "export.json")
+        db_dir = tmp_path / "db"
+        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "extra",
+                           "--db", str(db_dir)])
+        assert result.returncode == 2
+        assert "unrecognized arguments: extra" in result.stderr
+        assert not db_dir.exists()
+
+    def test_top_level_db_before_command_is_an_error(self, tmp_path):
+        result = _run_cli([*_CLI_PREFIX, "show", "--db", str(tmp_path), "--bogus"])
+        assert result.returncode == 2
+        assert "--bogus" in result.stderr
+
+    def test_run_without_script_rejects_leftovers(self):
+        result = _run_cli([*_CLI_PREFIX, "run", "--bogus"])
+        assert result.returncode == 2
+
+    def test_run_forwards_flags_after_the_script_name(self, tmp_path):
+        from llm_memex.db import Database
+        db_dir = self._db_with_conv(tmp_path)
+        result = _run_cli([*_CLI_PREFIX, "run", "note", "add", "--conv", "c1",
+                           "margin", "words", "--apply", "--db", str(db_dir)])
+        assert result.returncode == 0, result.stderr
+        with Database(str(db_dir), readonly=True) as db:
+            notes = db.get_notes(conversation_id="c1")
+        assert [n["text"] for n in notes] == ["margin words"]
+
+    def test_run_script_parser_still_rejects_its_own_typos(self, tmp_path):
+        db_dir = self._db_with_conv(tmp_path)
+        result = _run_cli([*_CLI_PREFIX, "run", "note", "list", "--conv", "c1",
+                           "--bogus", "--db", str(db_dir)])
+        assert result.returncode == 2
