@@ -18,7 +18,7 @@ pip install -e ".[dev]"
 
 # Run tests (pytest.ini already adds -v and --cov=llm_memex --cov-report=term-missing).
 # `python -m pytest` from the repo root puts this checkout first on sys.path.
-# 1793 passed on 2026-12-18 (memex-dev venv).
+# 1794 passed on 2026-12-18 (memex-dev venv).
 python -m pytest -q -p no:cacheprovider
 
 # Run a single test file or test (add --no-cov to skip the coverage report)

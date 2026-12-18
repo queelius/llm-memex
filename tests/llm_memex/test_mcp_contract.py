@@ -1396,6 +1396,28 @@ class TestStoreNeverCreated:
         assert "missing required 'path'" in startup_refusal({"databases": {"a": {}}})
         assert not (tmp_path / "a").exists()
 
+    def test_the_suggested_import_creates_the_store(self, tmp_path, monkeypatch, capsys):
+        """D12: import still creates a store; after the import the refusal
+        names, `llm-memex mcp` starts."""
+        from llm_memex import cli
+        from llm_memex.mcp import _load_server_config, startup_refusal
+
+        cfg = tmp_path / "config.yaml"
+        _write_config(cfg, "main", {"main": tmp_path / "main"})
+        monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
+        assert startup_refusal(_load_server_config()) is not None
+        source = tmp_path / "export.json"
+        source.write_text(json.dumps([{
+            "id": "c1", "title": "T", "create_time": 1700000000, "update_time": 1700000001,
+            "mapping": {"m1": {"id": "m1", "parent": None, "children": [], "message": {
+                "id": "m1", "author": {"role": "user"}, "content": {"parts": ["hi"]},
+                "create_time": 1700000000}}},
+        }]))
+        monkeypatch.setattr("sys.argv", ["llm-memex", "import", str(source), "--db", "main"])
+        cli.main()
+        assert (tmp_path / "main" / "conversations.db").is_file()
+        assert startup_refusal(_load_server_config()) is None
+
     def test_hostile_path_is_shell_quoted(self, tmp_path):
         """D13: a path in the suggested command is quoted, so pasting it runs
         no part of the path."""
