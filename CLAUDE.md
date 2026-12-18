@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Ecosystem Context
 
-This repo (`llm-memex/`) is one archive in the `*-memex` ecosystem at `~/github/memex/` (see `../CLAUDE.md`). It covers **AI chat conversations** (ChatGPT, Claude, Gemini, Claude Code, Codex). Trails and cross-archive features have moved to `memex/`. This archive is domain-focused: store, index, and expose conversations.
+This repo (`llm-memex/`) is one archive in the `*-memex` ecosystem at `~/github/memex/` (see `../CLAUDE.md`). It covers **AI chat conversations** (ChatGPT, Claude, Gemini, Claude Code, Codex, Antigravity CLI, GitHub Copilot Chat). The README opens with why the archive exists; keep that section in step with what the code does. Trails and cross-archive features have moved to `memex/`. This archive is domain-focused: store, index, and expose conversations.
 
 ## Commands
 
@@ -18,6 +18,7 @@ pip install -e ".[dev]"
 
 # Run tests (pytest.ini already adds -v and --cov=llm_memex --cov-report=term-missing).
 # `python -m pytest` from the repo root puts this checkout first on sys.path.
+# 1766 passed on 2026-12-18 (memex-dev venv).
 python -m pytest -q -p no:cacheprovider
 
 # Run a single test file or test (add --no-cov to skip the coverage report)
@@ -158,7 +159,7 @@ Schema migrations: v1→v2 (enrichments, provenance) → v3 (parent_conversation
 
 **Resources:** `llm-memex://schema` (DDL text from `Database.get_schema`, relationships, FTS5 and time docs), `llm-memex://databases` (per database `Database.get_statistics()` plus `primary`)
 
-All tools accept an optional `db` parameter for multi-database targeting.
+Every tool except `get_record_kinds` accepts an optional `db` parameter for multi-database targeting.
 
 ### Reading notes via execute_sql
 

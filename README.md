@@ -1,6 +1,14 @@
 # llm-memex
 
-Personal conversation knowledge base. Import, search, and analyze conversations from ChatGPT, Claude, Gemini, Claude Code, Codex, Antigravity CLI, and GitHub Copilot Chat. MCP-first for LLM agent access.
+llm-memex keeps your conversations with AI assistants in one SQLite database on your own disk. It imports ChatGPT, Claude, Gemini, Claude Code, Codex, Antigravity CLI and GitHub Copilot Chat, and serves the archive to LLM agents over MCP.
+
+## Why this exists
+
+A lot of real thinking now happens in these conversations: problems worked through late at night, designs argued over in Claude Code, research threads in ChatGPT. The transcripts sit with several vendors, each with its own export format and retention rule. Claude Code deletes local session files after 30 days unless you change its settings. Vendor "memory" is built from your chats, but it does not show which chat a memory came from, and deleting the chat does not delete the memory.
+
+llm-memex copies those transcripts into a file you own. Each source can be imported again and again: a re-import adds what is new, keeps branches (and, with the full-fidelity importers, tool calls and thinking), and keeps what you changed: titles, tags, edits and redactions. A source that prunes its own files does not take conversations out of the archive. You, or an agent, can then search the archive, read a conversation, and write notes in its margin. The exports (arkiv JSONL, an offline HTML viewer, a longecho folder) are there so the record outlives this tool.
+
+It is one archive in the memex family. It stores and serves conversations only. Links between archives, trails and embeddings belong to the memex federation layer, which reads this archive through the same MCP tools an agent uses. Saving chat logs is not new: SpecStory writes coding-agent sessions to Markdown, and Simon Willison's `llm` CLI logs prompts to SQLite. What this archive adds is a place for those conversations next to your mail, books and notes, under one shared contract.
 
 ## Install
 
@@ -212,7 +220,16 @@ databases:
     path: ~/.memex/sandbox
 ```
 
-All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) to target a specific database. The `primary` database is used when no name is specified. On the CLI, `--db` also takes a directory path; a bare name that is neither in the config nor an existing directory is an error (write `./name` to create a database in the current directory).
+Every CLI command except `mcp`, and every MCP tool except `get_record_kinds`, accepts `--db <name>` (CLI) or `db=<name>` (MCP) to target a specific database. The `primary` database is used when no name is specified. On the CLI, `--db` also takes a directory path; a bare name that is neither in the config nor an existing directory is an error (write `./name` to create a database in the current directory).
+
+Other keys the MCP server reads:
+
+- `readonly: true` on a database refuses every write to it, the structured write tools included.
+- `sql_write: true` (or `MEMEX_SQL_WRITE=true`) registers the `execute_sql_write` tool.
+- `sql_limits` (`default_limit`, `max_limit`, `max_bytes`, `deadline_s`) changes the bounds of `execute_sql`.
+- `resolve_order` sets where `get_record` looks first; `write_order` sets where a new note goes.
+
+The config file is `$MEMEX_CONFIG` if set, else `~/.memex/config.yaml`. Without a config file, the CLI and the server use `$MEMEX_DATABASE_PATH`, else `~/.memex/default`. `LLM_MEMEX_MCP_HARD_DELETE=1` lets `archive_record(uri, hard=true)` delete a note for good over MCP.
 
 ## MCP Tools
 
@@ -251,7 +268,7 @@ Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://d
 ## Development
 
 ```bash
-pytest tests/llm_memex/ -v             # run tests
+pytest tests/llm_memex/ -v             # run tests (1766 passed on 2026-12-18)
 pytest tests/llm_memex/ --cov=llm_memex    # with coverage
 ```
 
