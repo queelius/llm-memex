@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from llm_memex._display import display
+from llm_memex._display import display, guard_terminal
 
 
 def _cli_config_path() -> str:
@@ -116,8 +116,23 @@ _DB_HELP = ("Database: a name from the config, or a directory path "
             "(an unknown bare name is an error; use ./NAME to create one)")
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """argparse with a terminal-safe error line (D15).
+
+    "unrecognized arguments" echoes argv as given, which a script may have
+    built from archive values. Sub-parsers (commands, and a script's own
+    actions) are this class too: ``add_subparsers`` uses the parent's class.
+    """
+
+    def error(self, message):
+        super().error(display(message))
+
+
 def main():
-    parser = argparse.ArgumentParser(
+    # Uncaught tracebacks and unconfigured log records go to the terminal
+    # too, and can quote a source (D15).
+    guard_terminal()
+    parser = _ArgumentParser(
         prog="llm-memex", description="Personal conversation knowledge base"
     )
     parser.add_argument(
@@ -237,7 +252,7 @@ def main():
     args, remaining = parser.parse_known_args()
     if remaining and not (args.command == "run" and args.name):
         (sub.choices.get(args.command) or parser).error(
-            display(f"unrecognized arguments: {' '.join(remaining)}")
+            f"unrecognized arguments: {' '.join(remaining)}"
         )
     if args.command == "import":
         _cmd_import(args)
@@ -952,7 +967,7 @@ def _cmd_run(args, remaining):
         sys.exit(1)
 
     # Build a sub-parser for the script's own arguments
-    script_parser = argparse.ArgumentParser(prog=f"llm-memex run {args.name}")
+    script_parser = _ArgumentParser(prog=display(f"llm-memex run {args.name}"))
     mod.register_args(script_parser)
     script_args = script_parser.parse_args(remaining)
 

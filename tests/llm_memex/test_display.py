@@ -9,7 +9,14 @@ import re
 import sys
 from pathlib import Path
 
-from llm_memex._display import REPLACEMENT, DisplayFormatter, display
+from llm_memex._display import (
+    REPLACEMENT,
+    DisplayFormatter,
+    display,
+    display_lines,
+    excepthook,
+    guard_terminal,
+)
 
 CLEAR = "\x1b[2J"                      # erase the screen
 CLIPBOARD = "\x1b]52;c;cHduZWQ=\x07"   # OSC 52 clipboard write
@@ -63,6 +70,14 @@ class TestDisplay:
         assert shown.endswith(f"body{REPLACEMENT}\nsecond line {RLO}rtl")
         assert display("a\rb", multiline=True) == f"a{REPLACEMENT}b"
 
+    def test_lines_keep_newlines_and_lose_bidi(self):
+        shown = display_lines(BODY)
+        _assert_safe(shown)
+        assert not _BIDI.search(shown)
+        assert shown.endswith(f"body{REPLACEMENT}\nsecond line {REPLACEMENT}rtl")
+        for line in display_lines(HOSTILE).split("\n"):
+            _assert_safe_line(line)
+
     def test_non_strings(self):
         assert display(None) == "None"
         assert display({"k": "\x1b"}) == "{'k': '\\x1b'}"
@@ -86,7 +101,8 @@ class TestDisplayFormatter:
         except ValueError:
             record = self._record("failed", exc_info=sys.exc_info())
         out = DisplayFormatter("%(message)s").format(record)
-        _assert_safe(out)
+        for line in out.split("\n"):
+            _assert_safe_line(line)
         assert out.startswith("failed\nTraceback (most recent call last):\n")
 
     def test_a_raw_traceback_cached_by_another_formatter_is_cleaned(self):
@@ -97,3 +113,36 @@ class TestDisplayFormatter:
         logging.Formatter().format(record)  # caches the raw exc_text
         assert CLEAR in record.exc_text
         _assert_safe(DisplayFormatter("%(message)s").format(record))
+
+
+class TestLastResort:
+    def _raise(self):
+        try:
+            raise ValueError(HOSTILE)
+        except ValueError:
+            return sys.exc_info()
+
+    def test_excepthook_prints_a_safe_traceback(self, capsys):
+        excepthook(*self._raise())
+        err = capsys.readouterr().err
+        assert err.startswith("Traceback (most recent call last):\n")
+        for line in err.split("\n"):
+            _assert_safe_line(line)
+        assert display_lines(f"ValueError: {HOSTILE}\n") in err
+
+    def test_guard_installs_the_hook_and_a_safe_last_resort(self, capsys):
+        """The conftest fixture puts both back after the test."""
+        guard_terminal()
+        assert sys.excepthook is excepthook
+        logger = logging.getLogger("d15.unconfigured")
+        logger.propagate = False  # no handler anywhere: the last resort
+        try:
+            logger.info("quiet %s", HOSTILE)  # below WARNING, as before
+            logger.warning("Skipping %s", HOSTILE, exc_info=self._raise())
+        finally:
+            logger.propagate = True
+        err = capsys.readouterr().err
+        assert err.startswith(display(f"Skipping {HOSTILE}") + "\nTraceback")
+        assert "quiet" not in err
+        for line in err.split("\n"):
+            _assert_safe_line(line)

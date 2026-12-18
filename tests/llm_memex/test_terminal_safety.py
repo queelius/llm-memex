@@ -29,11 +29,13 @@ from test_display import (
     _assert_safe_line,
 )
 
-from llm_memex._display import REPLACEMENT, display
+from llm_memex._display import REPLACEMENT, display, display_lines
 from llm_memex.db import Database
 from llm_memex.models import Conversation, Message, text_block
 
 ROOT = Path(__file__).resolve().parents[2]
+# A name a file or directory can have (no slash, no NUL).
+HOSTILE_NAME = f"f{CLEAR}{CSI_C1}{RLO}\nname"
 
 
 @pytest.fixture
@@ -51,6 +53,24 @@ def hostile_db(tmp_path):
         db.save_conversation(conv, source_type="test")
         db.add_note(conversation_id=HOSTILE_ID, text=HOSTILE)
     return db_dir
+
+
+def _cli(*argv):
+    return _run_cli([*_CLI_PREFIX, *map(str, argv)])
+
+
+def _assert_lines_safe(result):
+    """Every line of stdout and stderr is a safe single line."""
+    for out in (result.stdout, result.stderr):
+        _assert_safe(out)
+        assert not _BIDI.search(out), repr(out)
+
+
+def _plugin(home, kind, name, source):
+    """Write a user plugin (importer, exporter or script) into *home*."""
+    folder = home / ".memex" / kind
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{name}.py").write_text(source, encoding="utf-8")
 
 
 class TestShow:
@@ -110,10 +130,9 @@ class TestErrorEchoes:
         ["export", "{tmp}/out", "--format", HOSTILE, "--db", "{db}"],
         ["migrate", "--db", "{tmp}/" + HOSTILE],
         ["show", "--db", HOSTILE],
-        ["show", "--db", "{db}", f"--bogus{CLEAR}{RLO}\nforged line"],
         ["run", HOSTILE, "--db", "{db}"],
     ], ids=["show-id", "import-dir", "import-format", "export-format",
-            "migrate-path", "unknown-db", "unrecognized-args", "run-script"])
+            "migrate-path", "unknown-db", "run-script"])
     def test_errors_never_echo_raw_controls(self, hostile_db, tmp_path, argv):
         hdir = tmp_path / HOSTILE
         hdir.mkdir()
@@ -230,3 +249,88 @@ def test_import_log_and_error_lines_in_a_real_process(tmp_path, _isolated_home):
     ], proc.stderr
     for line in lines:
         _assert_safe_line(line)
+
+
+# ---- argv echoed by argparse (review F3) ----
+
+BOGUS_FLAG = f"--bogus{CLEAR}{RLO}{CSI_C1}\nforged"  # no space: an option
+
+
+@pytest.mark.parametrize("argv", [
+    ["show", "--db", "{db}", BOGUS_FLAG],
+    ["run", "note", "list", "--conv", "x", BOGUS_FLAG, "--db", "{db}"],
+], ids=["command", "script"])
+def test_unrecognized_arguments_are_echoed_safely(hostile_db, argv):
+    """argparse echoes an unknown flag as given: the CLI's own check (a
+    command's leftovers) and a script's parser both say so in one safe line."""
+    argv = [a.format(db=hostile_db) if a == "{db}" else a for a in argv]
+    result = _cli(*argv)
+    assert result.returncode == 2
+    assert "unrecognized arguments" in result.stderr
+    assert display(BOGUS_FLAG) in result.stderr
+    _assert_lines_safe(result)
+
+
+# ---- the last resort: uncaught tracebacks and unconfigured logging (F1) ----
+
+_LOAD_FAILS = '''"""Streaming importer whose load() raises with its source text."""
+from llm_memex.importers import Item
+
+
+def detect(path):
+    return path.endswith(".loadfail")
+
+
+def import_path(path):
+    raise ValueError({hostile!r})
+
+
+def iter_items(path):
+    def load():
+        raise ValueError({hostile!r})
+    yield Item(id="x", load=load)
+'''
+
+
+def _real_cli(*argv):
+    return subprocess.run(
+        [sys.executable, "-m", "llm_memex", *map(str, argv)],
+        cwd=ROOT, capture_output=True, text=True, timeout=120, check=False)
+
+
+def test_an_uncaught_traceback_is_terminal_safe(tmp_path, _isolated_home):
+    """An exception nothing catches (here a user importer's load() error,
+    which import_items does not wrap) prints Python's traceback, through
+    display_lines: the lines stay, the control bytes do not."""
+    _plugin(_isolated_home, "importers", "loadfail",
+            _LOAD_FAILS.format(hostile=HOSTILE))
+    source = tmp_path / f"{HOSTILE_NAME}.loadfail"
+    source.write_text("x", encoding="utf-8")
+    proc = _real_cli("import", source, "--db", tmp_path / "db")
+    assert proc.returncode == 1
+    assert proc.stderr.startswith("Traceback (most recent call last):\n")
+    _assert_lines_safe(proc)
+    assert display_lines(f"ValueError: {HOSTILE}\n") in proc.stderr
+
+
+_UNPARSEABLE_SCRIPT = '''"""A script that does not parse."""
+def register_args(parser):
+    pass
+
+def run(db, args, apply=False):
+    return {hostile!r} +
+'''
+
+
+def test_an_unconfigured_log_record_is_terminal_safe(_isolated_home):
+    """`run --list` logs a script it cannot parse (its file name and the
+    SyntaxError, which quotes the line) with no handler configured, so
+    logging's last-resort handler prints it: terminal-safe as well."""
+    _plugin(_isolated_home, "scripts", f"bad{HOSTILE_NAME}",
+            _UNPARSEABLE_SCRIPT.format(hostile=HOSTILE.replace("\n", " ")))
+    proc = _real_cli("run", "--list")
+    assert proc.returncode == 0, proc.stderr
+    assert "Skipping unparseable script" in proc.stderr
+    assert "SyntaxError" in proc.stderr
+    _assert_lines_safe(proc)
+    assert display(f"bad{HOSTILE_NAME}.py") in proc.stderr
