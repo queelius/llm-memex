@@ -1,15 +1,46 @@
 """Export conversations as Markdown."""
-from typing import Dict, List
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from llm_memex.exporters._snapshot import report_sensitive_kept
-from llm_memex.models import Conversation
+from llm_memex.models import Conversation, Message
+
+_FORK_TEXT_MAX = 60
+
+
+def fresh_branches(conv: Conversation) -> Iterator[Tuple[int, Optional[Message], List[Message]]]:
+    """Each path of *conv* as ``(path index, fork parent, fresh messages)``.
+
+    The first path comes whole (fork parent None). A later path keeps only
+    the messages no earlier path showed, with the message it forks from, so
+    a conversation with many branches does not repeat its shared start once
+    per branch. Paths with nothing new are skipped.
+    """
+    emitted: set = set()
+    for index, path in enumerate(conv.get_all_paths()):
+        fresh = [m for m in path if m.id not in emitted]
+        if not fresh:
+            continue
+        emitted.update(m.id for m in fresh)
+        parent = conv.messages.get(fresh[0].parent_id) if index and fresh[0].parent_id else None
+        yield index, parent, fresh
+
+
+def fork_line(parent: Optional[Message]) -> str:
+    """One line naming the message a branch continues from."""
+    if parent is None:
+        return "*Starts separately from the first path*"
+    text = " ".join(parent.get_text().split())
+    shown = text[:_FORK_TEXT_MAX] + ("..." if len(text) > _FORK_TEXT_MAX else "")
+    return f"*Continues after {parent.role} message {parent.id}: {shown}*"
 
 
 def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     """Export conversations to a Markdown file.
 
     Each conversation becomes a top-level heading with messages listed below.
-    For branching conversations, each path is separated by a horizontal rule.
+    A branching conversation shows its first path whole; each later branch
+    follows a horizontal rule, under "## Branch N" with the message it forks
+    from, and shows only the messages no earlier branch showed.
 
     Parameters
     ----------
@@ -43,8 +74,11 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         for note in conv_notes:
             lines.append(f"> **Note:** {note['text']}\n")
 
-        for path_msgs in conv.get_all_paths():
-            for msg in path_msgs:
+        for branch, (_index, parent, fresh) in enumerate(fresh_branches(conv), start=1):
+            if branch > 1:
+                lines.append(f"## Branch {branch}\n")
+                lines.append(fork_line(parent) + "\n")
+            for msg in fresh:
                 text = msg.get_content_md()
                 lines.append(f"**{msg.role}**: {text}\n")
                 for note in msg_notes.get(msg.id, []):

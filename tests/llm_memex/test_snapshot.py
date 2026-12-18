@@ -1,5 +1,6 @@
 """The shared publication snapshot used by the HTML and longecho exporters."""
 import gzip
+import json
 import sqlite3
 from datetime import datetime
 
@@ -64,17 +65,18 @@ def test_take_snapshot_no_notes_keeps_an_empty_table(tmp_path):
 def test_snapshot_scrubs_arkiv_note_side_channels(tmp_path):
     """llm-B-M1: older arkiv imports left note text in message and
     conversation metadata (_arkiv_notes, _arkiv_conversation_notes); a
-    --no-notes bundle then published it. Every snapshot removes both keys
-    and keeps the rest of the metadata."""
+    --no-notes bundle then published it. Every snapshot removes both keys,
+    with or without host paths, and keeps the metadata it may publish."""
     source = tmp_path / "source"
     now = datetime(2026, 10, 29)
     conv = Conversation("c", now, now, metadata={
         "_arkiv_conversation_notes": [{"id": "n1", "text": "SIDE-CONV-NOTE"}],
-        "kept": "conv-meta",
+        "importer_mode": "full", "cwd": "/home/someone/project",
     })
     conv.add_message(Message(
         id="m", role="user", content=[{"type": "text", "text": "hi"}],
-        metadata={"_arkiv_notes": [{"id": "n2", "text": "SIDE-MSG-NOTE"}], "kept": 1},
+        metadata={"_arkiv_notes": [{"id": "n2", "text": "SIDE-MSG-NOTE"}],
+                  "is_meta": True, "tool_use_result": {"filePath": "/home/someone/x"}},
     ))
     conv.add_message(Message(id="plain", role="user", parent_id="m",
                              content=[{"type": "text", "text": "x"}]))
@@ -88,11 +90,24 @@ def test_snapshot_scrubs_arkiv_note_side_channels(tmp_path):
                       include_archived=False)
         blob = dest.read_bytes()
         assert b"SIDE-CONV-NOTE" not in blob and b"SIDE-MSG-NOTE" not in blob
+        assert b"/home/someone" not in blob
         with sqlite3.connect(dest) as conn:
             assert conn.execute(
-                "SELECT metadata FROM conversations").fetchone() == ('{"kept":"conv-meta"}',)
+                "SELECT metadata FROM conversations").fetchone() == ('{"importer_mode":"full"}',)
             assert dict(conn.execute("SELECT id, metadata FROM messages")) == {
-                "m": '{"kept":1}', "plain": "not json"}
+                "m": '{"is_meta":true}', "plain": "{}"}
+    dest = tmp_path / "snap-host.db"
+    take_snapshot(source / "conversations.db", dest, include_notes=True,
+                  include_archived=False, include_host_paths=True)
+    blob = dest.read_bytes()
+    assert b"SIDE-CONV-NOTE" not in blob and b"SIDE-MSG-NOTE" not in blob
+    with sqlite3.connect(dest) as conn:
+        assert json.loads(conn.execute("SELECT metadata FROM conversations").fetchone()[0]) == {
+            "importer_mode": "full", "cwd": "/home/someone/project"}
+        meta = dict(conn.execute("SELECT id, metadata FROM messages"))
+        assert json.loads(meta["m"]) == {
+            "is_meta": True, "tool_use_result": {"filePath": "/home/someone/x"}}
+        assert meta["plain"] == "not json"
 
 
 def test_check_destination_refuses_source_dir_ancestor_and_assets(tmp_path):

@@ -428,7 +428,7 @@ class TestMCPAddNoteTool:
 
     def test_add_note_rejects_readonly(self, tmp_db_path):
         from llm_memex.mcp import create_server
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         db = self._setup_db(tmp_db_path)
         db.close()
         db = Database(tmp_db_path, readonly=True)
@@ -440,7 +440,7 @@ class TestMCPAddNoteTool:
 
     def test_enrichment_note_type_rejected(self, tmp_db_path):
         from llm_memex.mcp import create_server
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         db = self._setup_db(tmp_db_path)
         server = create_server(db=db, sql_write=True)
         update = _get_tool_fn(server, "update_conversations")
@@ -684,6 +684,47 @@ class TestNoteScript:
         out = self._run(db, ["delete", printed], apply=True, capsys=capsys)
         assert "Deleted" in out
         assert db.get_notes(conversation_id="c1") == []
+
+    def test_delete_writes_a_tombstone(self, db_with_conversation, capsys):
+        """A hard delete leaves (uri, kind, deleted_at) for change feeds (C16)."""
+        db = db_with_conversation
+        note_id = db.add_note(conversation_id="c1", text="gone")
+        self._run(db, ["delete", note_id], apply=True, capsys=capsys)
+        rows = db.execute_sql("SELECT uri, kind, deleted_at FROM tombstones")
+        assert rows[0]["uri"] == f"llm-memex://marginalia/{note_id}"
+        assert rows[0]["kind"] == "marginalia" and rows[0]["deleted_at"].endswith("Z")
+
+    def test_delete_with_replies_needs_force(self, db_with_conversation, capsys):
+        db = db_with_conversation
+        parent = db.add_note(conversation_id="c1", text="parent")
+        child = db.add_note(conversation_id="c1", text="child", parent_note_id=parent)
+        grandchild = db.add_note(conversation_id="c1", text="grandchild", parent_note_id=child)
+        err = self._fail(db, ["delete", parent], 2, capsys)
+        assert "2 replies" in err and "--force" in err
+        assert len(db.get_notes(conversation_id="c1")) == 3
+        out = self._run(db, ["delete", parent, "--force"], apply=True, capsys=capsys)
+        assert "2 replies" in out
+        assert db.get_notes(conversation_id="c1") == []
+        assert db.execute_sql("SELECT COUNT(*) AS n FROM notes_fts") == [{"n": 0}]
+        uris = {r["uri"] for r in db.execute_sql("SELECT uri FROM tombstones")}
+        assert uris == {f"llm-memex://marginalia/{i}" for i in (parent, child, grandchild)}
+
+    def test_archive_and_restore(self, db_with_conversation, capsys):
+        db = db_with_conversation
+        note_id = db.add_note(conversation_id="c1", text="keep")
+        out = self._run(db, ["archive", note_id], apply=False, capsys=capsys)
+        assert "DRY" in out
+        out = self._run(db, ["archive", note_id], apply=True, capsys=capsys)
+        assert "Archived" in out
+        assert db.execute_sql("SELECT archived_at FROM notes")[0]["archived_at"].endswith("Z")
+        out = self._run(db, ["list", "--conv", "c1"], capsys=capsys)
+        assert f"[{note_id}] (conv) (archived)" in out
+        out = self._run(db, ["restore", note_id], apply=True, capsys=capsys)
+        assert "Restored" in out
+        assert db.execute_sql("SELECT archived_at FROM notes")[0]["archived_at"] is None
+        assert "(archived)" not in self._run(db, ["list", "--conv", "c1"], capsys=capsys)
+        self._fail(db, ["archive", "bogus"], 1, capsys)
+        self._fail(db, ["restore"], 2, capsys)
 
     @pytest.mark.parametrize("apply", [False, True])
     def test_add_to_missing_conversation_fails_cleanly(

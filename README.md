@@ -75,10 +75,10 @@ llm-memex run enrich_trivial --apply
 | Antigravity CLI (agy) | Yes    | -      | Prefers the full transcript per conversation. Keeps step order, repeated indices, tool arguments and parent references. |
 | Claude Code history   | Yes    | -      | `~/.claude/history.jsonl`: the user's prompts only, grouped by session (or project and day before session ids existed) |
 | GitHub Copilot Chat   | Yes    | -      | VS Code chat sessions (JSON snapshots and JSONL operation logs), conversation-only |
-| Markdown              | -      | Yes    | |
+| Markdown              | -      | Yes    | Branches: the first path whole, then each later branch's new messages after the message it continues from |
 | JSON                  | -      | Yes    | |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
-| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange; re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
+| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange, written one conversation at a time (a `.zip`/`.tar.gz` is packed from a temporary folder in `$TMPDIR`); re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
 
 ### Repeating an agent import
@@ -143,7 +143,7 @@ The HTML exporter builds a self-contained single-page app that loads the SQLite 
 - **Per-conversation resume chat**: continue an existing conversation (same Settings gate)
 - **Marginalia**: annotate messages and conversations with free-form notes, inline in the browser
 
-Treat an exported bundle as public. By default it leaves out archived conversations (`--include-archived` keeps them), conversations marked sensitive and their subagent threads, the content of messages marked sensitive and the notes on them, redaction-undo copies and the search index; `--no-notes` empties the notes table. The export prints how many sensitive rows it left out; `--include-sensitive` keeps them.
+Treat an exported bundle as public. Its database is built fresh from an allowlist of tables, columns and metadata keys, so nothing the exporter does not name travels (no search index, tombstones, private tables or added columns). By default it leaves out archived conversations and archived notes (`--include-archived` keeps them); conversations marked sensitive and their subagent threads; the subagent threads of a conversation that holds a message marked sensitive; the content of messages marked sensitive and the notes on them; redaction-undo copies; and host details: `provenance.source_file` and every metadata key outside the published list (cwd, git branch, workspace URIs, source file lists, raw tool results). `--no-notes` empties the notes table. The export prints how many sensitive rows it left out; `--include-sensitive` keeps them, and `--include-host-paths` keeps the stored metadata and source paths.
 
 The destination must be missing, empty, or a previous HTML export (its viewer page beside `conversations.db.gz`). Anything else is refused before a file is written, so an export cannot overwrite a site's `index.html` or replace its `assets/`. Files you add beside an export, such as a `CNAME`, are kept.
 
@@ -167,7 +167,7 @@ The folder holds:
 
 The viewer loads the whole database into the browser, so it is limited to archives whose database is at most 1 GiB. A larger archive still gets `data/` and `text/`, just no viewer database.
 
-Archived conversations (unless `--include-archived`), conversations marked sensitive (with their subagent threads), the content of messages marked sensitive and the notes on them, and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out.
+The folder is a publication, like the HTML bundle: archived conversations and notes (unless `--include-archived`), conversations marked sensitive (with their subagent threads, and the subagent threads of a conversation that holds a sensitive message), the content of messages marked sensitive and the notes on them, host paths and unlisted metadata (unless `--include-host-paths`), and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out. For a private copy, copy the database (everything) or use `--format arkiv` (message text and notes, sensitive rows kept).
 
 Exporting again into the same folder is safe. Only the files the previous export listed in `SHA256SUMS` are replaced or removed; files you added by hand are kept, except under `data/arkiv/` and `data/assets/`, which the export rewrites whole: there it stops before changing anything and asks you to move them out. A folder that this command did not write (no `generator: llm-memex longecho` stamp in its `README.md`) is refused and left untouched. Every refusal happens before anything is deleted, so the previous export stays as it was. If an export fails partway (a full disk, Ctrl-C), run it again: it replaces what the failed run left.
 
@@ -182,10 +182,11 @@ llm-memex run note add --conv <id> "this was a turning point" --apply
 llm-memex run note add --conv <id> --msg <id> "key insight here" --apply
 llm-memex run note list --conv <id>
 llm-memex run note search "turning point"
-llm-memex run note delete <note_id> --apply
+llm-memex run note archive <note_id> --apply   # reversible; `note restore` undoes it
+llm-memex run note delete <note_id> --apply    # for good, with a tombstone
 ```
 
-`note list` and `note search` print full note ids, which `note delete` takes. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
+`note list` and `note search` print full note ids, which `note archive`, `note restore` and `note delete` take; `note list` marks archived notes. `note delete` refuses a note with replies unless you pass `--force`, which deletes the replies too. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
 
 Notes are included in exports by default. Use `--no-notes` to strip them:
 
@@ -194,7 +195,7 @@ llm-memex export ./public --format html              # includes notes
 llm-memex export ./public --format html --no-notes   # strips notes
 ```
 
-A `--no-notes` bundle keeps an empty notes table, so its readers can still add notes. In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB or the arkiv archive.
+A `--no-notes` bundle keeps an empty notes table, so its readers can still add notes. In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB or the arkiv archive. Deleting a note in the viewer archives it rather than dropping the row, and the arkiv download carries every note field, including `updated_at` and, for a deleted note, `archived_at`, so edits and deletions made in a copy can be told apart from the original.
 
 ## Multi-Database Config
 
@@ -215,19 +216,37 @@ All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) t
 
 ## MCP Tools
 
-When running as an MCP server, llm-memex exposes 7 tools:
+`llm-memex mcp` serves the memex contract v2 surface over stdio (official MCP Python SDK). Records are `llm-memex://conversation/<id>` and `llm-memex://marginalia/<note id>`. A message is a position in its conversation, not a record: `#msg=<message id>` names one message, and `#msg-<a>-<b>` names messages a..b (1-based) of the default branch, the path every exporter shows.
 
-- `get_record_kinds`: The record kinds this archive resolves (`llm-memex://conversation/<id>`), for the memex federation.
-- `execute_sql`: Primary read interface. All queries via SQL (read-only by default). At most 10,000 rows and about 4 MB per result, and a query is stopped after 30 s; BLOB values come back as `{"$blob": <length>}`.
-- `get_conversation`: Tree-aware retrieval + export (metadata, messages along a path with `offset`/`limit`, `format` = `markdown` or `json`).
-- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids, starred, pinned) and optional full messages. Returns a page, `{conversations, has_more, next_offset}`: `limit` defaults to the number of `ids` (else 20) and is clamped to 1..200 (1..20 with `include_messages`); pass `offset=next_offset` for the next page. With `include_messages`, each conversation carries at most 200 messages and 256 KiB of message content; `messages_truncated` marks a cut, and `get_conversation` reads the rest.
-- `update_conversations`: Modify properties, tags, and enrichments (bulk).
-- `append_message`: Add messages to conversation trees (role `user`, `assistant`, `system` or `tool`; content a list of typed blocks).
-- `add_note`: Annotate a message or conversation with a free-form text note.
+Read tools:
 
-Every tool carries `readOnlyHint`, `destructiveHint` and `openWorldHint` annotations, and errors never include host paths.
+- `get_schema`: tables (FTS shadow and legacy tables left out) with DDL and columns, each with its time zone (`utc-naive`, `local-naive` or `utc`), soft-delete and change-cursor marks, and what it means. Times llm-memex sets itself (flags, notes, enrichments, import times) are `utc-naive` once `schema_version.utc_since` records when a version that writes UTC first opened the database, and the note quotes that time; note times are always read as UTC. Read it before writing SQL.
+- `get_record(uri)`: one record by URI, archived ones included. It looks in every configured database in order, full-fidelity copies (`<name>_full`) before their indexes, unless the config sets `resolve_order` or the call passes `db`; `db` and `also_in` say where it was found. A `#msg=` or `#msg-a-b` fragment is echoed and adds a `segment` (at most 50 messages). Missing: `{"status": "not_found", "uri"}`.
+- `get_record_kinds`: `conversation` and `marginalia`, for the federation, each with its change cursor as `updated_column` when the database has one: `updated_at` for notes, `modified_at` for conversations once a writable open has added that column.
+- `execute_sql(sql, params, limit)`: one read-only statement on a separate read-only connection. Returns `{columns, rows, row_count, truncated, reason}`: 500 rows by default, at most 5000, 256 KiB, 5 s (a `sql_limits` mapping in the config changes these). BLOBs come back as `{"$blob": <length>}`. Writes, `ATTACH`, setting PRAGMAs and `PRAGMA database_list` are refused.
+- `search(query, ...)`: ranked message search (bm25) with snippets. Every word must match, each taken literally; if nothing does, the words are retried with OR and the result says `"fallback": "or"`. `raw_fts=true` passes FTS5 syntax through. Filters: conversation, role, source, date range, archived. Pages of at most 100 hits with `next_cursor`.
+- `get_context(uri)`: the messages before and after one message, as text with tool calls summarized.
+- `list_conversations(...)`: newest first, filtered by source, model, tag, title, words, flags, and created or updated date ranges; pages of at most 200 with `next_cursor`.
+- `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown (each later path shows only its new messages; `path_index` gives one path whole) or json.
+- `list_marginalia(target_uri, since, limit, offset)`: notes, oldest first, archived ones only with `include_archived`.
+- `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read.
+- `list_changes(since, limit, cursor)`: what changed since a time (contract C16), for incremental sync: `{upserts, tombstones, next_cursor, has_more}`, ordered by time and URI, pages of 500 by default and at most 5000. It wraps `Database.list_changes`; a database without a change cursor yet (`conversations.modified_at`, added by the first writable open) is an error, and the caller falls back to full discovery.
 
-Resources: `llm-memex://schema` (DDL + query patterns), `llm-memex://databases` (multi-db discovery + stats).
+Write tools (refused on a database configured `readonly: true`):
+
+- `update_conversations`: titles, summaries, flags, tags, metadata and enrichments, in bulk.
+- `append_message`: add a message to a conversation tree.
+- `add_marginalia(target_uris, body)` and `update_marginalia(id_or_uri, body)`: notes on a conversation or one message (`#msg=`), replies through `parent_uri`. A new note goes to one database that holds its conversation: the primary if it does, else the first other one in configured order, and a `<name>_full` copy only when nothing else holds the conversation, because those copies are rebuilt from raw sources and left out of backups. A `write_order` list in the config changes the order, and `db` pins one database. The result's `db` says where the note went; `get_record` and `list_marginalia` find notes in every database.
+- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise the error names the CLI command, `llm-memex run note delete <id> --db <name> --apply`, with the database that holds the note. Conversations are never hard-deleted over MCP.
+- `execute_sql_write`: raw SQL that may write. It exists only when the config sets `sql_write: true` (or `MEMEX_SQL_WRITE=true`); `execute_sql` stays read-only either way.
+
+Deprecated aliases, kept for one release: `get_conversations` (use `list_conversations` or `search`; its `search` words are now ANDed literals, as in `search`) and `add_note` (use `add_marginalia`).
+
+Every tool states `readOnlyHint` and `destructiveHint`, `serverInfo.version` is the package version, and errors never include host paths. Conversation text and notes are untrusted content: the server's instructions tell agents so.
+
+The wire format is the one the earlier fastmcp 2 server had: a result is one compact JSON text block (a string as itself) plus `structuredContent`, as each tool's `outputSchema` declares. `get_conversation` returns an object or text, so its structured result is boxed as `{"result": ...}`. Schemas carry no pydantic `title` fields. A tool's own error, or a bad argument, comes back as its message; any other failure reads `Error calling tool '<name>': <message>`. The server logs warnings only on stderr; `FASTMCP_LOG_LEVEL=INFO` (or `DEBUG`) shows more.
+
+Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://databases` (per database, `Database.get_statistics()` plus `primary`; the `get_stats` tool is the bounded, cached form).
 
 ## Development
 

@@ -103,7 +103,10 @@ def test_no_notes_bundle_can_save_and_download(tmp_path):
     assert NOTE_TEXT.encode() not in gzip.decompress(db_gz.read_bytes())
     result = _run(tmp_path, db_gz, SAVE_AND_PACK)
     assert result["notes"] == [{"id": "fresh-note-id", "text": "a note written in the viewer"}]
-    assert result["carriers"] == [[{"id": "fresh-note-id", "text": "a note written in the viewer"}]]
+    [[carried]] = result["carriers"]
+    assert {k: carried[k] for k in ("id", "text", "kind")} == {
+        "id": "fresh-note-id", "text": "a note written in the viewer", "kind": "freeform"}
+    assert carried["created_at"] == carried["updated_at"]
 
 
 def test_viewer_recreates_a_missing_notes_table(tmp_path):
@@ -221,3 +224,118 @@ def test_init_app_fetches_only_the_checked_url():
     body = page.split("async function initApp() {", 1)[1].split("\n}\n", 1)[0]
     assert "var dbUrl = sameOriginDbUrl(dbParam);" in body
     assert "fetchDb(dbUrl)" in body and "fetchDb(dbParam)" not in body
+
+
+# -- note round trip (llm-B2/B4) ------------------------------------------------
+
+
+def _annotated_bundle(tmp_path: Path):
+    """A source DB with notes using every field, and its HTML bundle."""
+    from llm_memex import marginalia
+
+    src = tmp_path / "src"
+    with Database(str(src)) as db:
+        db.save_conversation(_conv("c1",
+            Message(id="m1", role="user", content=[text_block("hello")]),
+            Message(id="m2", role="assistant", parent_id="m1",
+                    content=[text_block("hi there")])))
+        top = db.add_note(conversation_id="c1", message_id="m2", text="a highlight",
+                          kind="highlight", anchor_start=0, anchor_end=2, anchor_hash="h")
+        db.add_note(conversation_id="c1", message_id="m2", text="a reply",
+                    parent_note_id=top)
+        db.add_note(conversation_id="c1", text="on the conversation")
+        gone = db.add_note(conversation_id="c1", text="archived already")
+        marginalia.ensure_archived_column(db)
+        marginalia.set_archived(db, gone, True)
+    out = tmp_path / "bundle"
+    html_export([], str(out), db_path=str(src / "conversations.db"), include_archived=True,
+                compress_db=False)
+    gz = tmp_path / "published.db.gz"
+    gz.write_bytes(gzip.compress((out / "conversations.db").read_bytes()))
+    return src, out / "conversations.db", gz
+
+
+def _notes_of(records):
+    found = {}
+    for rec in records:
+        meta = rec["metadata"]
+        for note in meta.get("notes", []) + meta.get("conversation_notes", []):
+            found[note["id"]] = dict(note, conversation_id=meta["conversation_id"],
+                                     **({"message_id": meta["message_id"]}
+                                        if "message_id" in meta and "notes" in meta
+                                        and note in meta["notes"] else {}))
+    return found
+
+
+def test_viewer_and_python_emit_the_same_notes(tmp_path):
+    """The viewer's arkiv download and the Python exporter write each note
+    with the same keys, in the same order, from the same database."""
+    from llm_memex.exporters import arkiv_export
+
+    _src, published, gz = _annotated_bundle(tmp_path)
+    js = _run(tmp_path / "run", gz, "return ctx._buildArkivRecords();")
+    with Database(str(published.parent), readonly=True) as db:
+        arkiv_export.export([db.load_conversation("c1")], str(tmp_path / "py"), db=db,
+                            include_archived=True)
+    py = [json.loads(line) for line in
+          (tmp_path / "py" / "conversations.jsonl").read_text().splitlines()]
+    js_notes = [n for r in js for n in r["metadata"].get("notes", []) +
+                r["metadata"].get("conversation_notes", [])]
+    py_notes = [n for r in py for n in r["metadata"].get("notes", []) +
+                r["metadata"].get("conversation_notes", [])]
+    assert len(js_notes) == 4
+    assert [list(n.items()) for n in js_notes] == [list(n.items()) for n in py_notes]
+
+
+def test_viewer_edits_and_deletes_merge_back(tmp_path):
+    """Edit one note and delete another in the viewer, download arkiv, and
+    merge it into the owner's database: the edit and the delete arrive."""
+    from llm_memex import marginalia
+
+    src, _published, gz = _annotated_bundle(tmp_path)
+    with Database(str(src)) as db:
+        ids = {r["text"]: r["id"] for r in db.execute_sql("SELECT id, text FROM notes")}
+        # Older than any edit the viewer makes.
+        db.execute_sql("UPDATE notes SET updated_at = '2020-01-01 00:00:00'")
+    edited, deleted = ids["on the conversation"], ids["a reply"]
+    result = _run(tmp_path / "run", gz, f"""
+        ctx.saveNote("conversation", "c1", null, "edited in the viewer", {json.dumps(edited)});
+        ctx.archiveNote({json.dumps(deleted)});
+        return {{
+          shown: ctx.loadNotesForConversation("c1").map(n => n.id),
+          records: ctx._buildArkivRecords(),
+        }};
+    """)
+    assert deleted not in result["shown"] and edited in result["shown"]
+    notes = _notes_of(result["records"])
+    assert notes[deleted]["archived_at"].endswith("Z")
+    with Database(str(src)) as db:
+        counts = marginalia.merge_notes(db, list(notes.values()))
+        assert counts["updated"] == 1 and counts["archived"] == 1
+        assert marginalia.get_row(db, edited)["text"] == "edited in the viewer"
+        assert marginalia.get_row(db, deleted)["archived_at"] is not None
+        # Merging the same download again changes nothing.
+        again = marginalia.merge_notes(db, list(notes.values()))
+        assert again["updated"] == again["archived"] == again["added"] == 0
+
+
+def test_viewer_adds_archived_at_to_an_older_notes_table(tmp_path):
+    db_gz = _no_notes_bundle(tmp_path)
+    raw = tmp_path / "old.db"
+    raw.write_bytes(gzip.decompress(db_gz.read_bytes()))
+    with sqlite3.connect(raw) as conn:
+        conn.execute("DROP TABLE notes")
+        conn.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, "
+                     "conversation_id TEXT, message_id TEXT, text TEXT NOT NULL, "
+                     "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, "
+                     "kind TEXT NOT NULL DEFAULT 'freeform', anchor_start INTEGER, "
+                     "anchor_end INTEGER, anchor_hash TEXT, parent_note_id TEXT)")
+    old_gz = tmp_path / "old.db.gz"
+    old_gz.write_bytes(gzip.compress(raw.read_bytes()))
+    result = _run(tmp_path / "run", old_gz, """
+        ctx.ensureNotesTable();
+        ctx.saveNote("conversation", "c1", null, "x");
+        ctx.archiveNote("fresh-note-id");
+        return ctx.query("SELECT archived_at IS NOT NULL AS gone FROM notes");
+    """)
+    assert result == [{"gone": 1}]

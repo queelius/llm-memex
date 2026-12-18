@@ -75,6 +75,7 @@ class ArchiveSummary:
     site_has_data: bool  # False when the database was too large for the viewer
     exported_at: str  # ISO 8601
     include_sensitive: bool = False
+    include_host_paths: bool = False
 
 
 def _version() -> str:
@@ -283,9 +284,19 @@ def _root_body(summary: ArchiveSummary) -> str:
             "the export was asked to keep them.")
     else:
         add("- Conversations the owner marked sensitive are left out, like "
-            "archived ones. Messages marked sensitive keep their place in a "
-            "conversation, but their content and any notes on them are left "
-            "out.")
+            "archived ones, and so are the subagent conversations started from "
+            "a conversation that holds a message marked sensitive. Messages "
+            "marked sensitive keep their place in a conversation, but their "
+            "content and any notes on them are left out.")
+    if summary.include_host_paths:
+        add("- Folder paths and workspace details from the owner's computer "
+            "(working directories, source file paths) are included, because "
+            "the export was asked to keep them.")
+    else:
+        add("- Folder paths and workspace details from the owner's computer "
+            "(working directories, workspace links, source file paths) are left "
+            "out of the database's metadata. Paths that appear in the text of a "
+            "conversation stay, as part of what was said.")
     if summary.include_notes:
         add("- Notes the owner attached to conversations are included. You will "
             "find them as quoted notes in the `text/` files and in the "

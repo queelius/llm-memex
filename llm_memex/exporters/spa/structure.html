@@ -1,0 +1,95 @@
+<div id="app">
+  <header id="top-bar">
+    <div class="top-bar-inner">
+      <div id="top-brand" onclick="goHome()" title="back to memex home">
+        <span id="back-chevron" class="hidden">&#8592;</span>
+        <span id="top-brand-name">memex</span>
+        <span id="mode-label" class="hidden"></span>
+      </div>
+      <div id="top-search-wrap">
+        <input type="text" id="search-box" placeholder="search your archive…" autocomplete="off" spellcheck="false">
+      </div>
+      <div id="top-actions">
+        <button class="btn icon-btn" id="chat-toggle" onclick="openChat()" title="chat with the librarian about your archive">&#128172;</button>
+        <button class="btn icon-btn" id="marginalia-toggle" onclick="openMarginalia()" title="browse all notes">&#9998;</button>
+        <button class="btn icon-btn" id="theme-toggle" onclick="toggleTheme()" title="toggle light/dark mode">&#9790;</button>
+        <button class="btn icon-btn" onclick="toggleSettings()" title="settings">&#9881;</button>
+      </div>
+    </div>
+    <div id="filters" class="filters-row"></div>
+  </header>
+
+  <main id="main">
+    <div id="messages">
+      <div id="loading">loading…</div>
+      <div id="welcome" class="welcome hidden">
+        <h2>Your memex</h2>
+        <p>A personal archive of conversations, thoughts, and the marginalia you added while revisiting them.</p>
+        <div class="welcome-stats" id="welcome-stats"></div>
+        <div class="welcome-source-breakdown" id="welcome-sources"></div>
+      </div>
+      <div id="home-recent" class="home-recent hidden">
+        <div class="section-header">
+          <h3 id="home-recent-heading">recent</h3>
+          <span id="home-recent-count" class="section-header-count"></span>
+        </div>
+        <div id="conv-list"></div>
+      </div>
+    </div>
+    <div id="input-area" class="hidden">
+      <textarea id="message-input" rows="1" placeholder="add a note…"></textarea>
+      <button class="btn btn-primary" id="send-btn" onclick="sendMessage()">send</button>
+    </div>
+  </main>
+</div>
+
+<!-- Settings overlay -->
+<div id="settings-overlay">
+  <div id="settings-panel">
+    <h3>settings</h3>
+    <div class="settings-field">
+      <label for="setting-provider">Provider</label>
+      <select id="setting-provider">
+        <option value="anthropic">Anthropic (messages API)</option>
+        <option value="openai">OpenAI-compatible (chat/completions API)</option>
+      </select>
+    </div>
+    <div class="settings-field">
+      <label for="setting-endpoint">API endpoint</label>
+      <input type="text" id="setting-endpoint" placeholder="https://api.anthropic.com/v1/messages" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="settings-field">
+      <label for="setting-api-key">API key (optional if using proxy)</label>
+      <input type="password" id="setting-api-key" placeholder="sk-ant-..." autocomplete="off" spellcheck="false">
+    </div>
+    <div class="settings-field">
+      <label for="setting-model">Model</label>
+      <input type="text" id="setting-model" placeholder="claude-sonnet-4-6" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="settings-field">
+      <label for="setting-system-prompt">System prompt (optional)</label>
+      <textarea id="setting-system-prompt" rows="4" placeholder="You are a helpful assistant..."></textarea>
+    </div>
+    <div class="settings-divider"></div>
+    <div class="settings-field">
+      <label>Round-trip</label>
+      <p class="settings-help">Download your archive as arkiv JSONL (gzipped). Merge it back into your primary DB with <code>llm-memex import &lt;file&gt; --merge</code> to keep your annotations and chat continuations.</p>
+      <button class="btn" id="download-arkiv-btn" onclick="downloadArkiv()">download archive (.jsonl.gz)</button>
+      <button class="btn" onclick="downloadDb()" style="margin-left: 8px;">download raw .db</button>
+    </div>
+    <div class="settings-actions">
+      <button class="btn btn-primary" onclick="saveSettings()">save</button>
+      <button class="btn" onclick="toggleSettings()">close</button>
+    </div>
+  </div>
+</div>
+
+<!-- File picker / drop zone -->
+<div id="drop-zone">
+  <div id="drop-zone-inner">
+    <p>drop a .db file here</p>
+    <p style="font-size: var(--font-size-sm); color: var(--text-muted);">or</p>
+    <button class="btn btn-primary" onclick="document.getElementById(&quot;file-input&quot;).click()">choose file</button>
+  </div>
+  <input type="file" id="file-input" accept=".db,.sqlite,.sqlite3,.gz">
+</div>

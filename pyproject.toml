@@ -23,13 +23,16 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    # Bundle I/O (write_bundle / iter_jsonl) for the arkiv exporter and importer.
-    "arkiv>=0.4",
-    "fastmcp<3",
+    # Bundle I/O (write_bundle / iter_jsonl) for the arkiv exporter and
+    # importer; arkiv.kit (bounded read-only SQL, FTS literals, URIs) for the
+    # MCP server. 0.4.2 is the first release with arkiv.kit.
+    "arkiv>=0.4.2",
+    # The official MCP Python SDK (mcp.server.fastmcp). mcp.py subclasses its
+    # FastMCP and uses its tool manager, so stay below the next major.
+    "mcp>=1.10,<2",
     "pyyaml",
-    # mcp.py imports pydantic.Field directly. It arrives transitively via
-    # fastmcp today, but we depend on it explicitly so the import contract
-    # does not rely on a transitive dependency.
+    # mcp.py imports pydantic.Field directly; the SDK brings pydantic too,
+    # but the import contract should not rely on a transitive dependency.
     "pydantic",
 ]
 
@@ -56,4 +59,4 @@ include = ["llm_memex*"]
 
 [tool.setuptools.package-data]
 "llm_memex.scripts" = ["patterns/*.txt"]
-"llm_memex.exporters" = ["vendored/*"]
+"llm_memex.exporters" = ["vendored/*", "spa/*"]
