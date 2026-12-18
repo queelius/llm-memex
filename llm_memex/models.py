@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 ContentBlock = Dict[str, Any]  # Always has "type" key
 
@@ -152,15 +152,36 @@ class Conversation:
     messages: Dict[str, Message] = field(default_factory=dict)
     root_ids: List[str] = field(default_factory=list)
     _children: Dict[Optional[str], List[str]] = field(default_factory=dict, repr=False)
+    # Membership sets beside the ordered lists above, so add_message is O(1)
+    # (a list scan made a conversation with many roots or a wide fan-out
+    # quadratic). A list replaced or edited from outside is noticed by its
+    # length and its set rebuilt.
+    _root_set: Set[str] = field(default_factory=set, repr=False, compare=False)
+    _child_sets: Dict[Optional[str], Set[str]] = field(
+        default_factory=dict, repr=False, compare=False)
 
     def add_message(self, message: Message) -> None:
         self.messages[message.id] = message
         self.message_count = len(self.messages)
-        if message.parent_id is None and message.id not in self.root_ids:
-            self.root_ids.append(message.id)
-        self._children.setdefault(message.parent_id, [])
-        if message.id not in self._children[message.parent_id]:
-            self._children[message.parent_id].append(message.id)
+        if message.parent_id is None:
+            if len(self._root_set) != len(self.root_ids):
+                self._root_set = set(self.root_ids)
+            if message.id not in self._root_set:
+                self._root_set.add(message.id)
+                self.root_ids.append(message.id)
+        kids = self._children.setdefault(message.parent_id, [])
+        seen = self._child_sets.get(message.parent_id)
+        if seen is None or len(seen) != len(kids):
+            seen = self._child_sets[message.parent_id] = set(kids)
+        if message.id not in seen:
+            seen.add(message.id)
+            kids.append(message.id)
+
+    def clear_messages(self) -> None:
+        """Remove every message (and the tree built from them)."""
+        self.messages, self.root_ids, self._children = {}, [], {}
+        self._root_set, self._child_sets = set(), {}
+        self.message_count = 0
 
     def get_children(self, message_id: Optional[str]) -> List[Message]:
         return [self.messages[cid] for cid in self._children.get(message_id, []) if cid in self.messages]

@@ -274,7 +274,7 @@ def keep_missing_messages(conv, db) -> bool:
     if existing is None:
         return False
     incoming = conv.messages
-    conv.messages, conv.root_ids, conv._children = {}, [], {}
+    conv.clear_messages()
     missing_from_incoming = 0
     kept_richer_existing = 0
     added_or_changed = 0
