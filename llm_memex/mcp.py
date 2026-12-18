@@ -30,7 +30,7 @@ from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from llm_memex import marginalia, read, records, schema_info
 from llm_memex.config import DatabaseRegistry, load_config
@@ -55,8 +55,13 @@ INSTRUCTIONS = (
 )
 
 # Absolute filesystem paths, scrubbed from error strings before they cross the
-# MCP boundary so the agent cannot use them to map the host.
-_PATH_RE = re.compile(r"(?:/[\w.\-]+){2,}")
+# MCP boundary so the agent cannot use them to map the host. A URL (any scheme
+# but file:) is matched first and kept whole, so "https://errors.pydantic.dev/..."
+# and "llm-memex://conversation/a/b" survive while "/home/u/.memex/db" does not.
+_PATH_RE = re.compile(
+    r"(?P<url>(?<![\w+.\-])(?![Ff][Ii][Ll][Ee]:)[A-Za-z][\w+.\-]*://\S+)"
+    r"|(?:/[\w.\-]+){2,}"
+)
 _DATABASE_LIST = re.compile(r"database_list", re.IGNORECASE)
 
 # execute_sql bounds (contract C12; the arkiv.kit defaults). Server
@@ -107,13 +112,30 @@ _WRITE_SQL = ToolAnnotations(readOnlyHint=False, destructiveHint=True,
 RECORD_KINDS: dict = {k: (v.table, v.id_column) for k, v in records.RECORD_KINDS.items()}
 
 class _ArchiveServer(FastMCP):
-    """FastMCP with the wire format the fastmcp 2 server had.
+    """FastMCP with the wire format the fastmcp 2 server had (D7).
 
-    A dict result goes out as compact JSON text plus ``structuredContent``
-    (the SDK alone would send indented text and no structured content), a
-    string as plain text. A tool error carries the tool's own message, not
-    the SDK's "Error executing tool <name>: " prefix.
+    - A result goes out as one compact JSON text block (a string as itself)
+      next to ``structuredContent``, which the tool's ``outputSchema``
+      declares: the dict itself, or ``{"result": value}`` when the return
+      type is not an object (get_conversation's ``dict | str``). The SDK
+      alone would send indented text and no structured content.
+    - Schemas carry no pydantic ``title`` annotations; fastmcp 2 pruned them
+      and they only cost the agent tokens.
+    - A ToolError or an argument validation error carries its own message;
+      any other exception reads "Error calling tool '<name>': <message>",
+      as fastmcp 2 had it, never the SDK's "Error executing tool" prefix.
+      Host paths are scrubbed from both.
     """
+
+    async def list_tools(self):
+        tools = await super().list_tools()
+        return [
+            tool.model_copy(update={
+                "inputSchema": _prune_titles(tool.inputSchema),
+                "outputSchema": _prune_titles(tool.outputSchema),
+            })
+            for tool in tools
+        ]
 
     async def call_tool(self, name: str, arguments: dict[str, Any]):
         try:
@@ -121,20 +143,52 @@ class _ArchiveServer(FastMCP):
                 name, arguments, context=self.get_context(), convert_result=False
             )
         except ToolError as e:
-            if e.__cause__ is not None:
-                raise ToolError(_scrub(str(e.__cause__))) from None
-            raise
-        return _wire(result)
+            cause = e.__cause__
+            if cause is None:  # the SDK's own error, e.g. an unknown tool
+                raise
+            if isinstance(cause, (ToolError, ValidationError)):
+                raise ToolError(_scrub(str(cause))) from None
+            raise ToolError(f"Error calling tool {name!r}: {_scrub(str(cause))}") from None
+        return _wire(result, self._tool_manager.get_tool(name).fn_metadata)
 
 
-def _wire(result: Any):
+def _wire(result: Any, fn_metadata=None):
+    """``(content, structuredContent)`` for a tool result, as fastmcp 2 sent it."""
     if isinstance(result, str):
-        return [TextContent(type="text", text=result)]
-    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
-    content = [TextContent(type="text", text=text)]
+        content = [TextContent(type="text", text=result)]
+    else:
+        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
+        content = [TextContent(type="text", text=text)]
+    if fn_metadata is not None and fn_metadata.output_schema is not None:
+        return content, ({"result": result} if fn_metadata.wrap_output else result)
     if isinstance(result, dict):
         return content, result
     return content
+
+
+# JSON-schema keywords whose value maps names to subschemas (a property
+# *named* "title" lives here and is kept), and keywords whose value is data.
+_SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SCHEMA_DATA = ("default", "const", "enum", "examples")
+
+
+def _prune_titles(schema: Any) -> Any:
+    """*schema* without pydantic's ``title`` annotations (fastmcp 2's pruning)."""
+    if isinstance(schema, list):
+        return [_prune_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    pruned = {}
+    for key, value in schema.items():
+        if key == "title" and isinstance(value, str):
+            continue
+        if key in _SCHEMA_MAPS and isinstance(value, dict):
+            pruned[key] = {name: _prune_titles(sub) for name, sub in value.items()}
+        elif key in _SCHEMA_DATA:
+            pruned[key] = value
+        else:
+            pruned[key] = _prune_titles(value)
+    return pruned
 
 
 def _package_version() -> str:
@@ -151,7 +205,18 @@ def _package_version() -> str:
 
 def _scrub(message: str) -> str:
     """Replace absolute host paths in an error message with ``<path>``."""
-    return _PATH_RE.sub("<path>", message)
+    return _PATH_RE.sub(lambda m: m.group("url") or "<path>", message)
+
+
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def _log_level() -> str:
+    """WARNING unless FASTMCP_LOG_LEVEL names another level. The SDK's INFO
+    default writes a stderr line for every request, which fastmcp 2 did not
+    and which crowds real warnings out of a client's stderr tail."""
+    level = os.environ.get("FASTMCP_LOG_LEVEL", "").strip().upper()
+    return level if level in _LOG_LEVELS else "WARNING"
 
 
 def _hard_delete_enabled() -> bool:
@@ -230,7 +295,8 @@ def create_server(db=None, sql_write=False, registry=None):
         server_lifespan = _make_lifespan(config)
     else:
         server_lifespan = None
-    mcp = _ArchiveServer(SERVER_NAME, instructions=INSTRUCTIONS, lifespan=server_lifespan)
+    mcp = _ArchiveServer(SERVER_NAME, instructions=INSTRUCTIONS,
+                         lifespan=server_lifespan, log_level=_log_level())
     # serverInfo.version is the package's, not the SDK's (contract C19).
     mcp._mcp_server.version = _package_version()
     mcp._test_db = db
@@ -454,11 +520,11 @@ def _markdown(conv, path_index=None) -> str:
 
 def _register_read_tools(mcp: FastMCP):
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_schema(
         db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """The database schema as JSON: tables with DDL, columns (type, time zone,
         soft delete, change cursor, meaning), record kinds and query tips. FTS
         shadow and legacy tables are left out. Read this before execute_sql."""
@@ -467,26 +533,26 @@ def _register_read_tools(mcp: FastMCP):
         result["db"] = _db_name(mcp, ctx, db)
         return result
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_record(
         uri: Annotated[str, Field(description="llm-memex://conversation/<id>[#msg=<message id> | #msg-<a>-<b>] or llm-memex://marginalia/<id>")],
         db: Annotated[str | None, Field(description="Look only in this database (default: all, in resolution order)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Resolve a URI to its record, archived records included. A conversation
         comes back as metadata plus previews; #msg=<id> adds that message and
         #msg-<a>-<b> messages a..b (at most 50) of the default branch as
         "segment". Missing: {"status": "not_found", "uri"}."""
         return _read_call(records.get_record, _databases(mcp, ctx, db), uri)
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def execute_sql(
         sql: Annotated[str, Field(description="One read-only statement: SELECT, WITH, VALUES or a read PRAGMA")],
         params: Annotated[list | dict | None, Field(description="Values for ? (a list) or :name (an object) placeholders")] = None,
         limit: Annotated[int | None, Field(description="Most rows to return: default 500, clamped to 1..5000")] = None,
         db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Bounded read-only SQL (see get_schema). Returns {columns, rows, row_count,
         truncated, reason}: at most `limit` rows and 256 KiB, stopped after 5 s;
         reason says which bound cut a truncated result. BLOBs come back as
@@ -504,7 +570,7 @@ def _register_read_tools(mcp: FastMCP):
         except ReadOnlyQueryError as e:
             raise ToolError(_scrub(str(e)))
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def search(
         query: Annotated[str, Field(description="Words to find; each is matched literally")],
         conversation_id: Annotated[str | None, Field(description="Only this conversation")] = None,
@@ -518,7 +584,7 @@ def _register_read_tools(mcp: FastMCP):
         cursor: Annotated[str | None, Field(description="next_cursor from the previous page")] = None,
         db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Ranked message search (bm25) with snippets («hit» marks matches). Every word
         must match; if none does, the words are retried with OR and the result says
         "fallback": "or". Each hit's uri (…#msg=<id>) works with get_record and
@@ -532,7 +598,7 @@ def _register_read_tools(mcp: FastMCP):
         result["db"] = _db_name(mcp, ctx, db)
         return result
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_context(
         uri: Annotated[str | None, Field(description="A message URI: llm-memex://conversation/<id>#msg=<message id>")] = None,
         conversation_id: Annotated[str | None, Field(description="Conversation id (instead of uri)")] = None,
@@ -542,7 +608,7 @@ def _register_read_tools(mcp: FastMCP):
         max_chars: Annotated[int, Field(description="Text per message: default 2000, at most 20000")] = read.TEXT_DEFAULT_CHARS,
         db: Annotated[str | None, Field(description="Database name (default: the first that holds the conversation)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """The messages around one message: its ancestors (before) and the
         continuation after it, as plain text with tool calls summarized."""
         if uri is not None:
@@ -565,7 +631,7 @@ def _register_read_tools(mcp: FastMCP):
         window["db"] = name
         return window
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def list_conversations(
         source: Annotated[str | None, Field(description="Filter by source")] = None,
         model: Annotated[str | None, Field(description="Filter by model")] = None,
@@ -588,7 +654,7 @@ def _register_read_tools(mcp: FastMCP):
         cursor: Annotated[str | None, Field(description="next_cursor from the previous page")] = None,
         db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """List conversations, newest first, with filters combined by AND. Dates
         are UTC unless an offset is given. Pages: {conversations, has_more,
         next_cursor}; read one with get_record(uri)."""
@@ -603,7 +669,7 @@ def _register_read_tools(mcp: FastMCP):
         result["db"] = _db_name(mcp, ctx, db)
         return result
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_conversation(
         id: Annotated[str, Field(description="Conversation ID")],
         path_index: Annotated[int | None, Field(description="Path index to read messages from")] = None,
@@ -613,7 +679,7 @@ def _register_read_tools(mcp: FastMCP):
         format: Annotated[str | None, Field(description="Export format: 'markdown' or 'json'. When set, returns formatted string.")] = None,
         db: Annotated[str | None, Field(description="Target database")] = None,
         ctx: Context = None,
-    ) -> dict | str:
+    ) -> dict[str, Any] | str:
         """Read one conversation from one database (get_record(uri) finds it in any).
         - id only: metadata and every path (branch) summary
         - id + path_index or leaf_message_id: that path's messages, paged
@@ -664,7 +730,7 @@ def _register_read_tools(mcp: FastMCP):
         meta["paths"] = read.path_summaries(conv)
         return meta
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_conversations(
         tag: Annotated[str | None, Field(description="Filter by tag")] = None,
         source: Annotated[str | None, Field(description="Filter by source (openai, anthropic, etc.)")] = None,
@@ -681,7 +747,7 @@ def _register_read_tools(mcp: FastMCP):
         offset: Annotated[int, Field(description="Skip this many matches (pass next_offset to page on)")] = 0,
         db: Annotated[str | None, Field(description="Target database")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Deprecated alias, kept for one release: use list_conversations to list and
         search for message hits. Conversations matching every filter (at least one
         is required), newest updated first, with previews or (include_messages, at
@@ -796,7 +862,7 @@ def _register_read_tools(mcp: FastMCP):
             "next_offset": offset + len(result) if has_more else None,
         }
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def list_marginalia(
         target_uri: Annotated[str | None, Field(description="A conversation URI (its notes and its messages' notes) or …#msg=<id> (one message)")] = None,
         since: Annotated[str | None, Field(description="Notes created or updated at or after this ISO 8601 time")] = None,
@@ -805,7 +871,7 @@ def _register_read_tools(mcp: FastMCP):
         offset: Annotated[int, Field(description="Skip this many notes (pass next_offset)")] = 0,
         db: Annotated[str | None, Field(description="Database name (default: all, in resolution order)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Notes (marginalia), oldest first: {marginalia, has_more, next_offset}.
         Each note has id, uri, target_uris, body, note_kind, created_at,
         updated_at and archived_at."""
@@ -838,11 +904,11 @@ def _register_read_tools(mcp: FastMCP):
             result["next_offset"] = offset + page
         return result
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_stats(
         db: Annotated[str | None, Field(description="Database name (default: every database)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Counts per database: conversations, messages, archived, sensitive,
         starred, notes, date range, top sources, models and tags (cached 30 s)."""
         registry = _registry_for(mcp, ctx)
@@ -855,11 +921,11 @@ def _register_read_tools(mcp: FastMCP):
             out[name] = entry
         return {"databases": out}
 
-    @mcp.tool(structured_output=False, annotations=_READ)
+    @mcp.tool(annotations=_READ)
     def get_import_status(
         db: Annotated[str | None, Field(description="Database name (default: every database)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """What each database imported, per importer: conversations, first and last
         import time, importer revisions and source layouts, and how many are stale
         (imported by an older importer revision, so the next import re-reads them)."""
@@ -868,8 +934,8 @@ def _register_read_tools(mcp: FastMCP):
             for name, database in _databases(mcp, ctx, db)
         }}
 
-    @mcp.tool(structured_output=False, annotations=_READ)
-    def get_record_kinds(ctx: Context = None) -> dict:
+    @mcp.tool(annotations=_READ)
+    def get_record_kinds(ctx: Context = None) -> dict[str, Any]:
         """Declare this archive's record kinds (llm-memex://<kind>/<id>), the table
         and id column behind each, and its change-cursor column (updated_column)
         when it has one. Messages are positions (#msg=<id>), not records."""
@@ -886,7 +952,7 @@ VALID_ENRICHMENT_SOURCES = {"user", "claude", "heuristic"}
 
 def _register_write_tools(mcp: FastMCP, sql_write: bool):
 
-    @mcp.tool(structured_output=False, annotations=_EDIT)
+    @mcp.tool(annotations=_EDIT)
     def update_conversations(
         ids: Annotated[list[str], Field(description="Conversation IDs to update (1..N)")],
         title: Annotated[str | None, Field(description="New title")] = None,
@@ -902,7 +968,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         remove_enrichments: Annotated[list[dict] | None, Field(description="Enrichments to remove: [{type, value}]")] = None,
         db: Annotated[str | None, Field(description="Target database")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Update conversation properties in one database. Only provided fields change."""
         if add_enrichments:
             for e in add_enrichments:
@@ -951,7 +1017,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
                 errors.append({"id": cid, "error": _scrub(str(e))})
         return {"updated": updated, "errors": errors}
 
-    @mcp.tool(structured_output=False, annotations=_ADD)
+    @mcp.tool(annotations=_ADD)
     def append_message(
         conversation_id: Annotated[str, Field(description="Conversation ID")],
         role: Annotated[str, Field(description="Message role: user, assistant, system, tool")],
@@ -960,7 +1026,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         message_model: Annotated[str | None, Field(description="Model that generated this message")] = None,
         db: Annotated[str | None, Field(description="Target database")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Add a message to a conversation tree. Content is a non-empty list of
         blocks, each an object with a string "type", e.g. [{"type": "text",
         "text": "..."}]. Returns the new message id and the conversation's metadata."""
@@ -993,7 +1059,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         except ValueError as e:
             raise ToolError(_scrub(str(e)))
 
-    @mcp.tool(structured_output=False, annotations=_ADD)
+    @mcp.tool(annotations=_ADD)
     def add_marginalia(
         target_uris: Annotated[list[str], Field(description="Exactly one target: llm-memex://conversation/<id>, or …#msg=<message id> for one message")],
         body: Annotated[str, Field(description="The note text")],
@@ -1003,7 +1069,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         parent_uri: Annotated[str | None, Field(description="Reply to this note (llm-memex://marginalia/<id>)")] = None,
         db: Annotated[str | None, Field(description="Database (default: the first that holds the conversation)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Write a note (marginalia) on a conversation or one of its messages.
         Returns {id, uri}; read it back with get_record(uri)."""
         if not isinstance(target_uris, list) or len(target_uris) != 1:
@@ -1022,14 +1088,14 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         )
         return {"id": note_id, "uri": marginalia.note_uri(note_id), "db": name}
 
-    @mcp.tool(structured_output=False, annotations=_ADD)
+    @mcp.tool(annotations=_ADD)
     def add_note(
         conversation_id: Annotated[str, Field(description="Conversation ID the note attaches to")],
         text: Annotated[str, Field(description="Free-form text content of the note")],
         message_id: Annotated[str | None, Field(description="Message ID for message-level note (omit for conversation-level)")] = None,
         db: Annotated[str | None, Field(description="Target database")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Deprecated alias, kept for one release: use add_marginalia. Adds a note to
         a conversation, or to one message with message_id. Returns {note_id,
         target_kind, uri}."""
@@ -1045,14 +1111,14 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
             "uri": marginalia.note_uri(note_id),
         }
 
-    @mcp.tool(structured_output=False, annotations=_EDIT)
+    @mcp.tool(annotations=_EDIT)
     def update_marginalia(
         id_or_uri: Annotated[str, Field(description="Note id or llm-memex://marginalia/<id>")],
         body: Annotated[str | None, Field(description="New note text")] = None,
         note_kind: Annotated[str | None, Field(description="New note classifier")] = None,
         db: Annotated[str | None, Field(description="Database (default: the one that holds the note)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Change a note's body or kind. Returns the note as get_record does."""
         note_id = _note_id(id_or_uri)
         if body is None and note_kind is None:
@@ -1065,13 +1131,13 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         _read_call(marginalia.update, database, note_id, body=body, note_kind=note_kind)
         return records.get_record([(name, database)], marginalia.note_uri(note_id))
 
-    @mcp.tool(structured_output=False, annotations=_EDIT)
+    @mcp.tool(annotations=_EDIT)
     def archive_record(
         uri: Annotated[str, Field(description="llm-memex://conversation/<id> or llm-memex://marginalia/<id>")],
         hard: Annotated[bool, Field(description="Delete for good (notes only, and only where the server allows it)")] = False,
         db: Annotated[str | None, Field(description="Only this database (default: every database that holds it)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Archive (soft-delete) a conversation or note: reversible with
         restore_record. Returns {uri, archived_at}. hard=true deletes a note for
         good ({uri, deleted: true}); it is off over MCP unless the server enables it."""
@@ -1115,12 +1181,12 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
             stamp = stamp or row["archived_at"]
         return {"uri": canonical, "archived_at": stamp, "dbs": [n for n, _ in writable]}
 
-    @mcp.tool(structured_output=False, annotations=_RESTORE)
+    @mcp.tool(annotations=_RESTORE)
     def restore_record(
         uri: Annotated[str, Field(description="llm-memex://conversation/<id> or llm-memex://marginalia/<id>")],
         db: Annotated[str | None, Field(description="Only this database (default: every database that holds it)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Undo archive_record: the record is active again. Returns {uri, archived_at: null}."""
         try:
             kind, raw_id, _ = records.parse(uri)
@@ -1147,13 +1213,13 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
     if not sql_write:
         return
 
-    @mcp.tool(structured_output=False, annotations=_WRITE_SQL)
+    @mcp.tool(annotations=_WRITE_SQL)
     def execute_sql_write(
         sql: Annotated[str, Field(description="One SQL statement; it may write")],
         params: Annotated[list | None, Field(description="Values for ? placeholders")] = None,
         db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
         ctx: Context = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         """Raw SQL that may write (present only because this server enables sql_write).
         Stopped after 30 s; returns {columns, rows, row_count, changes}. Prefer the
         structured tools; ATTACH is always denied."""

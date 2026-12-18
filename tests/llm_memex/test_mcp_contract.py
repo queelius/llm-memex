@@ -54,17 +54,28 @@ def run(server, fn):
     return asyncio.run(main())
 
 
+# Tools whose return type is not an object (get_conversation: dict | str):
+# their structuredContent is boxed as {"result": value}, as outputSchema says.
+WRAPPED = {"get_conversation"}
+
+
 async def call(session, name, args=None):
-    """A tool call's structured result; an error result raises AssertionError
-    carrying the error text."""
+    """A tool call's structured result (unboxed); an error result raises
+    AssertionError carrying the error text."""
     result = await session.call_tool(name, args or {})
     if result.isError:
         raise AssertionError("tool error: " + result.content[0].text)
-    if result.structuredContent is not None:
-        # The text block carries the same object.
-        assert json.loads(result.content[0].text) == result.structuredContent
-        return result.structuredContent
-    return result.content[0].text
+    structured = result.structuredContent
+    assert structured is not None, name
+    if name in WRAPPED:
+        assert set(structured) == {"result"}, name
+        structured = structured["result"]
+        if isinstance(structured, str):  # a string goes out as itself
+            assert result.content[0].text == structured
+            return structured
+    # The text block carries the same object.
+    assert json.loads(result.content[0].text) == structured
+    return structured
 
 
 async def error(session, name, args=None) -> str:
@@ -144,17 +155,24 @@ class TestHygiene:
         env = dict(os.environ, MEMEX_CONFIG=str(cfg), HOME=str(tmp_path))
         params = StdioServerParameters(command=sys.executable, args=["-m", "llm_memex", "mcp"], env=env)
 
+        env.pop("FASTMCP_LOG_LEVEL", None)
+        errlog = tmp_path / "stderr.log"
+
         async def main():
-            async with stdio_client(params) as (r, w):
-                async with ClientSession(r, w) as session:
-                    init = await session.initialize()
-                    hit = await call(session, "search", {"query": "stdio"})
-                    return init, hit
+            with errlog.open("w") as err:
+                async with stdio_client(params, errlog=err) as (r, w):
+                    async with ClientSession(r, w) as session:
+                        init = await session.initialize()
+                        hit = await call(session, "search", {"query": "stdio"})
+                        return init, hit
 
         init, hit = asyncio.run(main())
         assert init.serverInfo.version == version("llm-memex")
         assert hit["hits"][0]["uri"] == "llm-memex://conversation/s1#msg=s1-m1"
         assert hit["db"] == "a"
+        # The SDK's INFO default logs every request on stderr; fastmcp 2 did
+        # not, and neither does this server (D7).
+        assert "Processing request" not in errlog.read_text()
 
     def test_resources_still_served(self, db):
         server = create_server(db=db)
@@ -167,6 +185,134 @@ class TestHygiene:
         schema, dbs = run(server, read)
         assert "CREATE TABLE conversations" in schema
         assert dbs["default"]["conversations"] == 2
+
+
+# --------------------------------------------------------------------------
+# D7: the fastmcp 2 wire format, kept on the official SDK
+# --------------------------------------------------------------------------
+
+
+def _titles(schema, path="$"):
+    """Paths of pydantic ``title`` annotations in a JSON schema (a property
+    named title is a name, not an annotation)."""
+    found = []
+    if isinstance(schema, dict):
+        for key, value in schema.items():
+            if key == "title" and isinstance(value, str):
+                found.append(path)
+            elif key == "properties" and isinstance(value, dict):
+                for name, sub in value.items():
+                    found += _titles(sub, f"{path}.properties.{name}")
+            else:
+                found += _titles(value, f"{path}.{key}")
+    elif isinstance(schema, list):
+        for i, item in enumerate(schema):
+            found += _titles(item, f"{path}[{i}]")
+    return found
+
+
+class TestWireFormat:
+    """What the fastmcp 2 server sent, the SDK server sends too (D7)."""
+
+    def test_every_tool_declares_fastmcp_2s_output_schema(self, db):
+        tools = run(create_server(db=db, sql_write=True), lambda s: s.list_tools()).tools
+        wrapped = {t.name for t in tools if set(t.outputSchema.get("properties", {})) == {"result"}}
+        assert wrapped == WRAPPED
+        for tool in tools:
+            if tool.name not in WRAPPED:
+                assert tool.outputSchema == {"additionalProperties": True, "type": "object"}, tool.name
+        conv = next(t for t in tools if t.name == "get_conversation").outputSchema
+        assert conv == {
+            "type": "object", "required": ["result"],
+            "properties": {"result": {"anyOf": [
+                {"additionalProperties": True, "type": "object"}, {"type": "string"}]}},
+        }
+
+    def test_schemas_carry_no_titles_but_keep_title_arguments(self, db):
+        tools = run(create_server(db=db, sql_write=True), lambda s: s.list_tools()).tools
+        for tool in tools:
+            assert _titles(tool.inputSchema) == [], tool.name
+            assert _titles(tool.outputSchema) == [], tool.name
+        by_name = {t.name: t for t in tools}
+        for name in ("list_conversations", "update_conversations"):
+            prop = by_name[name].inputSchema["properties"]["title"]
+            assert prop["description"] and prop["anyOf"], name
+
+    def test_titles_do_not_change_argument_validation(self, db):
+        """Pruned schemas still validate on the server: a wrong type fails."""
+        text = fails(create_server(db=db), "list_conversations", {"title": 5})
+        assert "validation error" in text and "title" in text
+
+    def test_a_dict_is_one_compact_block_plus_structured_content(self, tmp_path):
+        d = Database(str(tmp_path / "u"))
+        try:
+            d.save_conversation(_conv("u1", title="Café ☕ notes"))
+            server = create_server(db=d)
+
+            async def raw(session):
+                return await session.call_tool("get_record", {"uri": "llm-memex://conversation/u1"})
+
+            result = run(server, raw)
+            assert not result.isError and len(result.content) == 1
+            text = result.content[0].text
+            assert text == json.dumps(result.structuredContent, ensure_ascii=False,
+                                      separators=(",", ":"))
+            assert "Café ☕ notes" in text
+        finally:
+            d.close()
+
+    def test_get_conversation_dict_mode_is_boxed(self, db):
+        async def raw(session):
+            return await session.call_tool("get_conversation", {"id": "c1"})
+
+        result = run(create_server(db=db), raw)
+        assert set(result.structuredContent) == {"result"}
+        assert json.loads(result.content[0].text) == result.structuredContent["result"]
+        assert result.structuredContent["result"]["id"] == "c1"
+
+    def test_tool_errors_carry_their_own_message(self, db):
+        server = create_server(db=db)
+        assert fails(server, "get_conversation", {"id": "zz"}) == "Conversation not found: zz"
+        assert fails(server, "no_such_tool") == "Unknown tool: no_such_tool"
+
+    def test_argument_errors_have_no_prefix_and_keep_urls(self, db):
+        text = fails(create_server(db=db), "append_message",
+                     {"conversation_id": "c1", "role": "user", "content": "not a list"})
+        assert text.startswith("1 validation error for ")
+        assert "Error executing tool" not in text and "Error calling tool" not in text
+        assert "https://errors.pydantic.dev/" in text and "<path>" not in text
+
+    def test_an_unexpected_exception_names_the_tool(self, db, monkeypatch):
+        from llm_memex import read
+
+        def boom(database):
+            raise RuntimeError("stats broke at /home/someone/.memex/db/conversations.db")
+
+        monkeypatch.setattr(read, "stats", boom)
+        text = fails(create_server(db=db), "get_stats")
+        assert text == "Error calling tool 'get_stats': stats broke at <path>"
+
+    @pytest.mark.parametrize("message, scrubbed", [
+        ("open /home/u/.memex/db failed", "open <path> failed"),
+        ('path "/srv/a/b"', 'path "<path>"'),
+        ("file:///home/u/db?mode=ro", "file://<path>?mode=ro"),
+        ("see https://errors.pydantic.dev/2.13/v/list_type", None),
+        ("llm-memex://conversation/a/b is archived", None),
+    ])
+    def test_scrub_keeps_urls_and_hides_host_paths(self, message, scrubbed):
+        from llm_memex.mcp import _scrub
+        assert _scrub(message) == (message if scrubbed is None else scrubbed)
+
+    @pytest.mark.parametrize("env, level", [
+        (None, "WARNING"), ("debug", "DEBUG"), ("INFO", "INFO"), ("loud", "WARNING"),
+    ])
+    def test_log_level(self, monkeypatch, env, level):
+        from llm_memex.mcp import _log_level
+        if env is None:
+            monkeypatch.delenv("FASTMCP_LOG_LEVEL", raising=False)
+        else:
+            monkeypatch.setenv("FASTMCP_LOG_LEVEL", env)
+        assert _log_level() == level
 
 
 # --------------------------------------------------------------------------
@@ -590,7 +736,8 @@ class TestGetConversationPaging:
 
 
     def test_formats_are_plain_text(self, db):
-        """A string result goes out as one text block, no structured content."""
+        """A string result goes out as one text block, the string itself, and
+        as {"result": text} in structuredContent (fastmcp 2's wrapper)."""
         server = create_server(db=db)
 
         async def both(session):
@@ -603,7 +750,8 @@ class TestGetConversationPaging:
             return md, js, one_path, bad
 
         md, js, one_path, bad = run(server, both)
-        assert md.structuredContent is None and md.content[0].text.startswith("# Alpha talk")
+        assert len(md.content) == 1 and md.content[0].text.startswith("# Alpha talk")
+        assert md.structuredContent == {"result": md.content[0].text}
         assert "**assistant**: beta gamma" in md.content[0].text
         assert [m["id"] for m in json.loads(js.content[0].text)["messages"]] == ["c1-m1", "c1-m2", "c1-m3"]
         assert one_path.content[0].text == md.content[0].text

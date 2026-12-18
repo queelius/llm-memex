@@ -219,6 +219,8 @@ Deprecated aliases, kept for one release: `get_conversations` (use `list_convers
 
 Every tool states `readOnlyHint` and `destructiveHint`, `serverInfo.version` is the package version, and errors never include host paths. Conversation text and notes are untrusted content: the server's instructions tell agents so.
 
+The wire format is the one the earlier fastmcp 2 server had: a result is one compact JSON text block (a string as itself) plus `structuredContent`, as each tool's `outputSchema` declares. `get_conversation` returns an object or text, so its structured result is boxed as `{"result": ...}`. Schemas carry no pydantic `title` fields. A tool's own error, or a bad argument, comes back as its message; any other failure reads `Error calling tool '<name>': <message>`. The server logs warnings only on stderr; `FASTMCP_LOG_LEVEL=INFO` (or `DEBUG`) shows more.
+
 Resources: `llm-memex://schema` (DDL text) and `llm-memex://databases` (statistics per database).
 
 ## Development
