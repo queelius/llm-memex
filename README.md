@@ -206,6 +206,7 @@ Read tools:
 - `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown (each later path shows only its new messages; `path_index` gives one path whole) or json.
 - `list_marginalia(target_uri, since, limit, offset)`: notes, oldest first, archived ones only with `include_archived`.
 - `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read.
+- `list_changes(since, limit, cursor)`: what changed since a time (contract C16), for incremental sync: `{upserts, tombstones, next_cursor, has_more}`, ordered by time and URI, pages of 500 by default and at most 5000. It wraps `Database.list_changes`; a database without a change cursor yet (`conversations.modified_at`, added by the first writable open) is an error, and the caller falls back to full discovery.
 
 Write tools (refused on a database configured `readonly: true`):
 

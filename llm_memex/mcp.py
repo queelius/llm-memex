@@ -3,7 +3,7 @@
 Contract v2 surface (``memex/docs/contract.md``): ``get_schema``,
 ``get_record(uri)``, bounded ``execute_sql``, ``search``, ``get_context``,
 ``list_conversations``, marginalia CRUD with ``archive_record`` and
-``restore_record``, ``get_stats`` and ``get_import_status``. Older tools stay
+``restore_record``, ``list_changes``, ``get_stats`` and ``get_import_status``. Older tools stay
 for one release as deprecated aliases: ``get_conversations`` (use
 ``list_conversations`` or ``search``) and ``add_note`` (use
 ``add_marginalia``). ``get_conversation`` stays as the paged reader.
@@ -33,6 +33,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 
+from llm_memex import db as db_module
 from llm_memex import marginalia, read, records, schema_info
 from llm_memex.config import DatabaseRegistry, load_config
 from llm_memex.db import QueryLimitError
@@ -100,6 +101,13 @@ _PATH_PAGE_DEFAULT = 200
 _PATH_PAGE_MAX = 1000
 # list_marginalia page bounds.
 _NOTES_DEFAULT, _NOTES_MAX = 50, 200
+# list_changes page bounds (contract C16/C23).
+_CHANGES_DEFAULT, _CHANGES_MAX = 500, 5000
+# What Database.list_changes (track llm-A) raises for a caller's mistake or a
+# database without a change cursor yet; both are tool errors.
+_CHANGES_ERRORS = tuple(
+    e for e in (getattr(db_module, "ChangesUnavailable", None),) if e
+) + (ValueError, sqlite3.Error)
 
 _EXPORT_FORMATS = ("markdown", "json")
 _MESSAGE_ROLES = ("user", "assistant", "system", "tool")
@@ -962,6 +970,30 @@ def _register_read_tools(mcp: FastMCP):
             name: _read_call(read.import_status, database)
             for name, database in _databases(mcp, ctx, db)
         }}
+
+    @mcp.tool(annotations=_READ)
+    def list_changes(
+        since: Annotated[str | None, Field(description="Changes at or after this ISO 8601 time (Z or an offset); omit for all")] = None,
+        limit: Annotated[int, Field(description=f"Page size: default {_CHANGES_DEFAULT}, clamped to 1..{_CHANGES_MAX}")] = _CHANGES_DEFAULT,
+        cursor: Annotated[str | None, Field(description="next_cursor from the previous page")] = None,
+        db: Annotated[str | None, Field(description="Database name (default: primary)")] = None,
+        ctx: Context = None,
+    ) -> dict[str, Any]:
+        """What changed since a time, for incremental sync (contract C16):
+        {upserts: [{uri, kind, updated_at, archived_at}], tombstones: [{uri, kind,
+        deleted_at}], next_cursor, has_more}, ordered by (time, uri). A database
+        without a change cursor yet is an error: use full discovery."""
+        database = _get_db_from_ctx(mcp, ctx, db)
+        lister = getattr(database, "list_changes", None)
+        if lister is None:
+            raise ToolError("this llm-memex version has no change feed; use full discovery")
+        try:
+            result = lister(since=since, limit=max(1, min(int(limit), _CHANGES_MAX)),
+                            cursor=cursor)
+        except _CHANGES_ERRORS as e:
+            raise ToolError(_scrub(str(e)))
+        result["db"] = _db_name(mcp, ctx, db)
+        return result
 
     @mcp.tool(annotations=_READ)
     def get_record_kinds(ctx: Context = None) -> dict[str, Any]:

@@ -115,7 +115,7 @@ class TestHygiene:
     def test_every_tool_has_hints_and_a_description(self, db):
         server = create_server(db=db, sql_write=True)
         tools = run(server, lambda s: s.list_tools()).tools
-        assert len(tools) == 20
+        assert len(tools) == 21
         for tool in tools:
             assert tool.description and tool.description.strip(), tool.name
             assert tool.annotations.readOnlyHint is not None, tool.name
@@ -383,8 +383,11 @@ class TestGetRecord:
         assert [k["kind"] for k in kinds] == ["conversation", "marginalia"]
         marg = kinds[1]
         assert (marg["table"], marg["id_column"], marg["updated_column"]) == ("notes", "id", "updated_at")
-        # conversations has no change-cursor column yet (C16 is optional).
-        assert "updated_column" not in kinds[0]
+        # conversations has a change cursor once modified_at exists (track
+        # llm-A adds it on a writable open); never updated_at, the source's time.
+        has_cursor = any(r["name"] == "modified_at" for r in db.execute_sql(
+            "SELECT name FROM pragma_table_info('conversations')"))
+        assert kinds[0].get("updated_column") == ("modified_at" if has_cursor else None)
 
     def test_conversation(self, db):
         rec = one(create_server(db=db), "get_record", {"uri": "llm-memex://conversation/c1"})
@@ -1067,6 +1070,73 @@ class TestArchiveRecord:
                                         {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
         finally:
             ro.close()
+
+
+# --------------------------------------------------------------------------
+# C16 list_changes
+# --------------------------------------------------------------------------
+
+
+class TestListChanges:
+    """The tool wraps Database.list_changes (track llm-A's db.py)."""
+
+    def test_passes_through_and_clamps(self, db, monkeypatch):
+        calls = []
+
+        def fake(since=None, limit=500, cursor=None):
+            calls.append((since, limit, cursor))
+            return {"upserts": [], "tombstones": [], "next_cursor": None, "has_more": False}
+
+        monkeypatch.setattr(db, "list_changes", fake, raising=False)
+        server = create_server(db=db)
+        out = one(server, "list_changes", {"since": "2026-12-01T00:00:00Z", "limit": 99999})
+        assert out == {"upserts": [], "tombstones": [], "next_cursor": None,
+                       "has_more": False, "db": "default"}
+        one(server, "list_changes", {"limit": 0, "cursor": "abc"})
+        assert calls == [("2026-12-01T00:00:00Z", 5000, None), (None, 1, "abc")]
+
+    def test_errors_are_tool_errors(self, db, monkeypatch):
+        def bad(**kwargs):
+            raise ValueError("invalid cursor")
+
+        monkeypatch.setattr(db, "list_changes", bad, raising=False)
+        assert "invalid cursor" in fails(create_server(db=db), "list_changes", {"cursor": "x"})
+        import llm_memex.db
+        unavailable = getattr(llm_memex.db, "ChangesUnavailable", None)
+        if unavailable is not None:
+            def none_yet(**kwargs):
+                raise unavailable("this database has no change cursor yet")
+
+            monkeypatch.setattr(db, "list_changes", none_yet, raising=False)
+            assert "no change cursor" in fails(create_server(db=db), "list_changes")
+
+    def test_without_a_change_feed(self, db, monkeypatch):
+        monkeypatch.delattr(Database, "list_changes", raising=False)
+        assert "full discovery" in fails(create_server(db=db), "list_changes")
+
+    @pytest.mark.xfail(condition=not hasattr(Database, "list_changes"), strict=True,
+                       reason="Database.list_changes arrives with llm-A (merge gate)")
+    def test_merge_gate_changes_end_to_end(self, db, monkeypatch):
+        """Merge gate: with track llm-A's Database.list_changes the tool
+        lists archived conversations and hard-deleted notes over the wire.
+        A strict xfail until then; once present it runs and must pass."""
+        from datetime import timezone
+        monkeypatch.setenv(HARD_DELETE_ENV, "1")
+        server = create_server(db=db)
+        first = one(server, "list_changes", {"limit": 1})
+        assert first["has_more"] is True and first["next_cursor"]
+        rest = one(server, "list_changes", {"cursor": first["next_cursor"]})
+        uris = {u["uri"] for u in first["upserts"] + rest["upserts"]}
+        assert {"llm-memex://conversation/c1", "llm-memex://conversation/c2"} <= uris
+        since = (datetime.now(timezone.utc) - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        note = one(server, "add_marginalia",
+                   {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
+        one(server, "archive_record", {"uri": note["uri"], "hard": True})
+        one(server, "archive_record", {"uri": "llm-memex://conversation/c1"})
+        changes = one(server, "list_changes", {"since": since})
+        assert note["uri"] in {t["uri"] for t in changes["tombstones"]}
+        c1 = [u for u in changes["upserts"] if u["uri"] == "llm-memex://conversation/c1"]
+        assert c1 and c1[0]["archived_at"]
 
 
 # --------------------------------------------------------------------------
