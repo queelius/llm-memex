@@ -18,6 +18,9 @@ pip install -e ".[dev]"
 
 # Run tests (pytest.ini already adds -v and --cov=llm_memex --cov-report=term-missing).
 # `python -m pytest` from the repo root puts this checkout first on sys.path.
+# tests/llm_memex/ is not a package (no __init__.py), so a copy of the tree
+# (git archive, a mutation test) runs its own code; test_shadow_guard.py
+# fails when the code under test is another checkout's.
 # 1794 passed on 2026-12-18 (memex-dev venv).
 python -m pytest -q -p no:cacheprovider
 
@@ -181,6 +184,7 @@ WHERE notes_fts MATCH 'query'
 - `test_cli.py` runs the CLI in-process through `_run_cli` (a `subprocess.run` look-alike that captures stdout, stderr and importer log lines), so coverage sees `_cmd_import`
 - `pytest.ini` takes precedence over `[tool.pytest.ini_options]` in `pyproject.toml`, so pytest ignores the pyproject section (including its `asyncio_mode`). Change test config in `pytest.ini`
 - `conftest.py` also provides the `tmp_db_path` fixture
+- `tests/llm_memex/` must not become a package: an `__init__.py` there names it `llm_memex`, shadows the real package, and lets the editable install's finder serve another checkout's modules. `test_shadow_guard.py` checks both
 - Server tests build `create_server(db=..., sql_write=..., registry=...)`: `db` for one database, `registry` for several; `sql_write` only adds `execute_sql_write`. Structured write tools work on any writable `Database`; test their refusal path with `Database(path, readonly=True)`
 - `test_mcp.py`'s `_get_tool_fn(server, name)` takes a tool's function from the SDK's tool manager (`server._tool_manager._tools[name].fn`) for direct calls; `test_mcp_contract.py`'s `one(server, name, args)` and `fails(...)` go through the wire format instead
 - Coverage is enabled by default in `pytest.ini`
