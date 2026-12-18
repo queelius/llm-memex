@@ -104,10 +104,16 @@ def _plant(tmp_path):
                            source_id=s.control("source id"))
         # Columns and a table the exporter has never heard of (a later schema
         # adds such things; an allowlist must not need to know them).
-        db.conn.execute("ALTER TABLE conversations ADD COLUMN title_user TEXT")
+        # title_user is real in track llm-A's schema (the user's own title,
+        # which it also writes into title); a value only it holds stays private.
+        columns = {r["name"] for r in db.execute_sql(
+            "SELECT name FROM pragma_table_info('conversations')")}
+        for column in ("title_user", "zz_unplanned"):
+            if column not in columns:
+                db.conn.execute(f"ALTER TABLE conversations ADD COLUMN {column} TEXT")
+            db.conn.execute(f"UPDATE conversations SET {column} = ? WHERE id = 'kept'",
+                            (s.private(f"unknown column {column}"),))
         db.conn.execute("ALTER TABLE messages ADD COLUMN scratch TEXT")
-        db.conn.execute("UPDATE conversations SET title_user = ? WHERE id = 'kept'",
-                        (s.private("unknown column"),))
         db.conn.execute("UPDATE messages SET scratch = ?", (s.private("unknown message column"),))
         db.conn.execute("CREATE TABLE private_stuff (secret TEXT)")
         db.conn.execute("INSERT INTO private_stuff VALUES (?)", (s.private("unknown table"),))
@@ -159,7 +165,8 @@ def test_published_database_has_only_allowlisted_tables_and_columns(tmp_path):
                     == [r[1] for r in expected.execute(f"PRAGMA table_info({table})")])
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
     page = (out / "index.html").read_text()
-    assert "private_stuff" not in page and "title_user" not in page
+    for name in ("private_stuff", "title_user", "zz_unplanned"):
+        assert name not in page
 
 
 def test_include_flags_restore_what_they_name(tmp_path):
@@ -178,7 +185,7 @@ def test_include_flags_restore_what_they_name(tmp_path):
         assert conn.execute(
             "SELECT COUNT(*) FROM enrichments WHERE type = 'original_content'").fetchone()[0] == 0
     blob = (out / "conversations.db").read_bytes()
-    for label_free in ("private_stuff", "title_user", "tombstones"):
+    for label_free in ("private_stuff", "title_user", "zz_unplanned", "tombstones"):
         assert label_free.encode() not in blob
 
 
