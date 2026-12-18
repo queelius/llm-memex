@@ -221,7 +221,7 @@ Every tool states `readOnlyHint` and `destructiveHint`, `serverInfo.version` is 
 
 The wire format is the one the earlier fastmcp 2 server had: a result is one compact JSON text block (a string as itself) plus `structuredContent`, as each tool's `outputSchema` declares. `get_conversation` returns an object or text, so its structured result is boxed as `{"result": ...}`. Schemas carry no pydantic `title` fields. A tool's own error, or a bad argument, comes back as its message; any other failure reads `Error calling tool '<name>': <message>`. The server logs warnings only on stderr; `FASTMCP_LOG_LEVEL=INFO` (or `DEBUG`) shows more.
 
-Resources: `llm-memex://schema` (DDL text) and `llm-memex://databases` (statistics per database).
+Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://databases` (per database, `Database.get_statistics()` plus `primary`; the `get_stats` tool is the bounded, cached form).
 
 ## Development
 

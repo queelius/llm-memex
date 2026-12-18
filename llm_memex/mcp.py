@@ -1300,13 +1300,18 @@ def _register_resources(mcp: FastMCP):
 
     @mcp.resource("llm-memex://databases")
     def databases_resource() -> str:
-        """Registered databases with statistics (the get_stats tool)."""
+        """Registered databases with statistics, in the shape this resource has
+        always had (Database.get_statistics plus "primary"); the get_stats tool
+        is the bounded, cached form."""
         ctx = mcp.get_context()
         registry = _registry_for(mcp, ctx)
-        primary = registry.primary if registry is not None else "default"
+        if registry is None:
+            dbs, primary = {"default": mcp._test_db}, "default"
+        else:
+            dbs, primary = registry.all_dbs(), registry.primary
         result = {}
-        for name, database in _databases(mcp, ctx):
-            entry = read.stats(database)
+        for name, database in dbs.items():
+            entry = database.get_statistics()
             entry["primary"] = name == primary
             result[name] = entry
         return json.dumps(result, indent=2)

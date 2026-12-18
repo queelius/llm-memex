@@ -184,7 +184,29 @@ class TestHygiene:
 
         schema, dbs = run(server, read)
         assert "CREATE TABLE conversations" in schema
-        assert dbs["default"]["conversations"] == 2
+        # llmB-7: the resource keeps the shape it had before contract v2.
+        assert dbs == {"default": {**db.get_statistics(), "primary": True}}
+        assert set(dbs["default"]) == {
+            "total_conversations", "total_messages", "sources", "models", "tags",
+            "enrichment_types", "provenance_tracked", "primary"}
+        assert dbs["default"]["total_conversations"] == 2
+
+    def test_databases_resource_lists_every_database(self, tmp_path):
+        for name in ("a", "b"):
+            Database(str(tmp_path / name)).close()
+        registry = DatabaseRegistry({"primary": "b", "databases": {
+            n: {"path": str(tmp_path / n)} for n in ("a", "b")}})
+        try:
+            async def read(session):
+                dbs = await session.read_resource("llm-memex://databases")
+                return json.loads(dbs.contents[0].text)
+
+            dbs = run(create_server(registry=registry), read)
+            assert list(dbs) == ["a", "b"]
+            assert (dbs["a"]["primary"], dbs["b"]["primary"]) == (False, True)
+            assert dbs["a"]["total_conversations"] == 0
+        finally:
+            registry.close()
 
 
 # --------------------------------------------------------------------------
