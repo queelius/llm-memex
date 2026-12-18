@@ -197,24 +197,11 @@ def _archive(db, args, apply, *, archived):
     return {"action": action, "applied": True, "archived_at": stamp}
 
 
-def _descendants(db, note_id):
-    """Reply ids under *note_id*, deepest first."""
-    rows = db.execute_sql(
-        "WITH RECURSIVE r(id, depth) AS ("
-        " SELECT id, 1 FROM notes WHERE parent_note_id = ?"
-        " UNION SELECT n.id, r.depth + 1 FROM notes n JOIN r ON n.parent_note_id = r.id"
-        " WHERE r.depth < 1000)"
-        " SELECT id, MAX(depth) AS depth FROM r GROUP BY id ORDER BY depth DESC, id",
-        (note_id,),
-    )
-    return [r["id"] for r in rows]
-
-
 def _delete(db, args, apply):
     from llm_memex import marginalia
 
     note_id = _note_arg(db, args, "delete")
-    replies = _descendants(db, note_id)
+    replies = marginalia.descendants(db, note_id)
     if replies and not getattr(args, "force", False):
         _fail(f"note {note_id} has {len(replies)} repl"
               f"{'y' if len(replies) == 1 else 'ies'}; deleting it deletes them "
@@ -227,13 +214,10 @@ def _delete(db, args, apply):
         print("\nRe-run with --apply to write.")
         return {"action": "delete", "applied": False}
 
-    # Replies first, one by one, so each leaves its full-text entry and a
-    # tombstone (the database's own cascade would do neither).
-    for reply in replies:
-        db.delete_note(reply)
-        marginalia.write_tombstone(db, marginalia.note_uri(reply), marginalia.KIND)
-    db.delete_note(note_id)
-    marginalia.write_tombstone(db, marginalia.note_uri(note_id), marginalia.KIND)
+    # Replies first, deepest first, so each leaves its full-text entry and a
+    # tombstone (the database's own cascade would do neither); one
+    # transaction, so nothing is deleted without its tombstone.
+    marginalia.hard_delete(db, note_id, with_replies=True)
     print(f"Deleted note {note_id}" + (f" and {len(replies)} replies." if replies else "."))
     return {"action": "delete", "applied": True, "deleted": True,
             "replies_deleted": len(replies)}

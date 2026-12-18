@@ -17,7 +17,8 @@ contract asks of a record kind on top of it, without changing ``db.py``:
   are read as UTC (off by at most the UTC offset) until an explicit
   ``llm-memex migrate`` converts them.
 - **Tombstones.** A hard delete writes ``(uri, kind, deleted_at)`` into a
-  ``tombstones`` table, created on first use.
+  ``tombstones`` table, created on first use, in the same transaction as
+  the delete: a note is never gone without its tombstone.
 - **Round trip.** Exports carry every note field (:func:`export_payload`;
   the HTML viewer's download emits the same keys), and :func:`merge_notes`
   merges them back by id, last writer wins on ``updated_at``. A deletion
@@ -233,20 +234,38 @@ def update(
     database: Database, note_id: str, *, body: Optional[str] = None,
     note_kind: Optional[str] = None,
 ) -> bool:
-    """Change a note's body and/or kind. False when the note does not exist."""
-    if not exists(database, note_id):
+    """Change a note's body and/or kind. False when the note does not exist.
+
+    One transaction: the fields, ``updated_at`` (UTC) and the full-text
+    entry change together.
+    """
+    if body is not None and (not isinstance(body, str) or not body.strip()):
+        raise MarginaliaError("body must be non-empty text")
+    if note_kind is not None and not note_kind.strip():
+        raise MarginaliaError("note_kind must be non-empty")
+    row = get_row(database, note_id)
+    if row is None:
         return False
+    changes: Dict[str, Any] = {}
     if body is not None:
-        if not body.strip():
-            raise MarginaliaError("body must be non-empty text")
-        database.update_note(note_id, body)
+        changes["text"] = body
     if note_kind is not None:
-        if not note_kind.strip():
-            raise MarginaliaError("note_kind must be non-empty")
-        database.execute_sql(
-            "UPDATE notes SET kind = ?, updated_at = ? WHERE id = ?",
-            (note_kind, _legacy_now(), note_id),
+        changes["kind"] = note_kind
+    if not changes:
+        return True
+    changes["updated_at"] = _legacy_now()
+    conn = database.conn
+    try:
+        conn.execute(
+            f"UPDATE notes SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+            (*changes.values(), note_id),
         )
+        if body is not None:
+            _reindex(conn, note_id, row["conversation_id"], row["message_id"], body)
+        _commit(database)
+    except Exception:
+        _rollback(database)
+        raise
     return True
 
 
@@ -281,14 +300,26 @@ def set_archived(database: Database, note_id: str, archived: bool) -> Optional[s
     return current
 
 
-def reply_count(database: Database, note_id: str) -> int:
-    return database.execute_sql(
-        "SELECT COUNT(*) AS n FROM notes WHERE parent_note_id = ?", (note_id,)
-    )[0]["n"]
+def descendants(database: Database, note_id: str) -> List[str]:
+    """Ids of every reply under *note_id* (replies to replies too), deepest first."""
+    rows = database.execute_sql(
+        "WITH RECURSIVE r(id, depth) AS ("
+        " SELECT id, 1 FROM notes WHERE parent_note_id = ?"
+        " UNION SELECT n.id, r.depth + 1 FROM notes n JOIN r ON n.parent_note_id = r.id"
+        " WHERE r.depth < 1000)"
+        " SELECT id, MAX(depth) AS depth FROM r GROUP BY id ORDER BY depth DESC, id",
+        (note_id,),
+    )
+    return [r["id"] for r in rows]
 
 
 def write_tombstone(database: Database, uri: str, kind: str) -> str:
-    """Record a hard delete (contract C16); returns the deleted_at time."""
+    """Record a hard delete (contract C16); returns the deleted_at time.
+
+    Commits unless inside a caller's transaction. Deleting a note goes
+    through :func:`hard_delete`, which writes the tombstone in the delete's
+    own transaction.
+    """
     deleted_at = utc_now()
     database.conn.execute(_TOMBSTONES_DDL)
     database.conn.execute(
@@ -299,23 +330,44 @@ def write_tombstone(database: Database, uri: str, kind: str) -> str:
     return deleted_at
 
 
-def hard_delete(database: Database, note_id: str) -> str:
+def hard_delete(database: Database, note_id: str, *, with_replies: bool = False) -> str:
     """Delete a note for good and leave a tombstone; returns deleted_at.
 
-    Refuses a note that has replies: deleting it would cascade to them
-    (``parent_note_id ... ON DELETE CASCADE``), and replies are authored data.
+    Refuses a note that has replies unless *with_replies*: deleting it would
+    cascade to them (``parent_note_id ... ON DELETE CASCADE``), and replies
+    are authored data. With *with_replies* every reply goes too, deepest
+    first, each with its own full-text entry and tombstone.
+
+    One transaction: each note's full-text entry, its row and its tombstone
+    go together or not at all, so a failed tombstone write (a locked
+    database, say) leaves the note in place.
     """
     if not exists(database, note_id):
         raise MarginaliaError(f"Note not found: {note_id}")
-    replies = reply_count(database, note_id)
-    if replies:
+    replies = descendants(database, note_id)
+    if replies and not with_replies:
         raise MarginaliaError(
-            f"note {note_id} has {replies} repl{'y' if replies == 1 else 'ies'}; "
+            f"note {note_id} has {len(replies)} repl{'y' if len(replies) == 1 else 'ies'}; "
             "deleting it would delete them too. Archive it instead, or delete "
             "the replies first."
         )
-    database.delete_note(note_id)
-    return write_tombstone(database, note_uri(note_id), KIND)
+    conn = database.conn
+    # Outside a transaction this commits on its own; an empty table is harmless.
+    conn.execute(_TOMBSTONES_DDL)
+    deleted_at = utc_now()
+    try:
+        for nid in [*replies, note_id]:
+            conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (nid,))
+            conn.execute("DELETE FROM notes WHERE id = ?", (nid,))
+            conn.execute(
+                "INSERT OR REPLACE INTO tombstones (uri, kind, deleted_at) VALUES (?, ?, ?)",
+                (note_uri(nid), KIND, deleted_at),
+            )
+        _commit(database)
+    except Exception:
+        _rollback(database)
+        raise
+    return deleted_at
 
 
 def list_rows(

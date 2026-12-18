@@ -243,10 +243,39 @@ def test_a_hard_deleted_note_stays_deleted(db):
 
 
 def test_merge_works_without_a_tombstones_table(db):
-    assert not db.execute_sql(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tombstones'")
+    # Created on the first hard delete here; track llm-A's Database creates
+    # it on open. A database from before either has none.
+    db.execute_sql("DROP TABLE IF EXISTS tombstones")
     counts = marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x"}])
     assert counts["added"] == 1 and counts["tombstoned"] == 0
+
+
+def test_a_failed_tombstone_write_keeps_the_note(db):
+    """llmB-9: the delete and its tombstone are one transaction."""
+    nid = db.add_note(conversation_id="c1", text="still here")
+    reply = db.add_note(conversation_id="c1", text="a reply", parent_note_id=nid)
+    db.execute_sql(
+        "CREATE TABLE IF NOT EXISTS tombstones (uri TEXT PRIMARY KEY, "
+        "kind TEXT NOT NULL, deleted_at TEXT NOT NULL)")
+    db.execute_sql(
+        "CREATE TRIGGER no_tombstones BEFORE INSERT ON tombstones "
+        "BEGIN SELECT RAISE(ABORT, 'locked'); END")
+    with pytest.raises(Exception, match="locked"):
+        marginalia.hard_delete(db, nid, with_replies=True)
+    assert _row(db, nid)["text"] == "still here" and _row(db, reply) is not None
+    assert len(db.search_notes("still")) == 1  # the full-text entry too
+    assert db.execute_sql("SELECT COUNT(*) AS n FROM tombstones") == [{"n": 0}]
+
+
+def test_hard_delete_refuses_replies_unless_asked(db):
+    parent = db.add_note(conversation_id="c1", text="parent")
+    child = db.add_note(conversation_id="c1", text="child", parent_note_id=parent)
+    with pytest.raises(marginalia.MarginaliaError, match="1 reply"):
+        marginalia.hard_delete(db, parent)
+    marginalia.hard_delete(db, parent, with_replies=True)
+    assert _row(db, parent) is None and _row(db, child) is None
+    uris = {r["uri"] for r in db.execute_sql("SELECT uri FROM tombstones")}
+    assert uris == {marginalia.note_uri(parent), marginalia.note_uri(child)}
 
 
 # ------------------------------------------------- the caller's transaction
@@ -266,3 +295,71 @@ def test_merge_inside_a_transaction_leaves_the_commit_to_it(db):
         db._tx_depth = 0
     assert _row(db, "n") is None
     assert db.execute_sql("SELECT title FROM conversations")[0]["title"] == "title c1"
+
+
+def test_hard_delete_inside_a_transaction_leaves_the_commit_to_it(db):
+    nid = db.add_note(conversation_id="c1", text="x")
+    db._tx_depth = 1
+    try:
+        marginalia.hard_delete(db, nid)
+        assert db.conn.in_transaction
+        db.conn.rollback()
+    finally:
+        db._tx_depth = 0
+    assert _row(db, nid) is not None
+
+
+# --------------------------------------------------------------- edit times
+
+@pytest.fixture
+def chicago(monkeypatch):
+    """A UTC-6 local zone, so local and UTC clocks differ."""
+    import time
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def _near_utc_now(value):
+    stored = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return abs((datetime.now(timezone.utc) - stored).total_seconds()) < 120
+
+
+def test_an_edit_stamps_utc_once(db, chicago):
+    """llmB-2: an edit, an archive and a restore all move updated_at in UTC,
+    so the change cursor never runs backwards between them."""
+    nid = db.add_note(conversation_id="c1", text="original")
+    assert marginalia.update(db, nid, body="edited")
+    assert _near_utc_now(_row(db, nid)["updated_at"])
+    assert db.search_notes("edited")[0]["id"] == nid
+    assert db.search_notes("original") == []
+    assert marginalia.update(db, nid, note_kind="question")
+    row = _row(db, nid)
+    assert (row["text"], row["kind"]) == ("edited", "question")
+    assert _near_utc_now(row["updated_at"])
+    marginalia.set_archived(db, nid, True)
+    assert _near_utc_now(_row(db, nid)["updated_at"])
+    assert marginalia.update(db, "missing", body="x") is False
+    with pytest.raises(marginalia.MarginaliaError):
+        marginalia.update(db, nid, body="  ")
+
+
+def _database_stamps_utc() -> bool:
+    """True once ``Database`` writes UTC (track llm-A's ``utc_stamp``)."""
+    import llm_memex.db
+    return hasattr(llm_memex.db, "utc_stamp")
+
+
+@pytest.mark.xfail(condition=not _database_stamps_utc(), strict=True,
+                   reason="Database.add_note stamps local time until merged with llm-A")
+def test_merge_gate_database_add_note_stamps_utc(db, chicago):
+    """Merge gate (llmB-2): notes.updated_at is the declared change cursor
+    and this branch writes it in UTC; Database.add_note (track llm-A's
+    db.py) still stamps local time here. This branch reaches the live tree
+    only together with, or after, llm-A's UTC writes; until then this is a
+    strict xfail, and once they are present it runs and must pass."""
+    nid = db.add_note(conversation_id="c1", text="x")
+    row = _row(db, nid)
+    assert _near_utc_now(row["created_at"]) and _near_utc_now(row["updated_at"])
