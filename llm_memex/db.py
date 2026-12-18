@@ -742,6 +742,67 @@ def _fetch_within(cursor: sqlite3.Cursor, max_rows: Optional[int],
     return rows
 
 
+def _readonly_connection(db_file: str) -> sqlite3.Connection:
+    """A connection that cannot change *db_file* (``mode=ro``)."""
+    return sqlite3.connect(Path(db_file).resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def peek_schema_version(db_file: str) -> Optional[int]:
+    """The schema version of *db_file*, read without changing it.
+
+    None when the file holds no llm-memex database yet; 1 for one from
+    before versioning. Opening a :class:`Database` writable may already
+    upgrade the file (the steps to ``OPEN_SCHEMA_VERSION`` and the additive
+    columns), so ``migrate`` asks here first and snapshots before that open.
+    """
+    conn = _readonly_connection(db_file)
+    try:
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "conversations" not in tables:
+            return None
+        if "schema_version" not in tables:
+            return 1
+        row = conn.execute("SELECT version FROM schema_version").fetchone()
+        return row[0] if row else 1
+    finally:
+        conn.close()
+
+
+def snapshot_file(db_file: str, dest: str) -> None:
+    """Copy *db_file* to *dest* through a read-only connection, before any
+    writable open could change it (see :func:`_backup_into`)."""
+    conn = _readonly_connection(db_file)
+    try:
+        _backup_into(conn, dest)
+    finally:
+        conn.close()
+
+
+def _backup_into(source: sqlite3.Connection, dest: str) -> None:
+    """Copy *source*'s database to *dest* with SQLite's online backup API.
+
+    The copy is consistent even while other connections read (committed WAL
+    frames included), and it is written to a temporary name first, so *dest*
+    is either complete or absent. It is left in rollback-journal mode (no
+    -wal sidecar) and passes ``quick_check``.
+    """
+    tmp = dest + ".partial"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    target = sqlite3.connect(tmp)
+    try:
+        source.backup(target)
+        target.execute("PRAGMA journal_mode=DELETE")
+        ok = target.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        target.close()
+    if ok != "ok":
+        os.remove(tmp)
+        raise RuntimeError(f"snapshot failed its integrity check: {ok}")
+    os.replace(tmp, dest)
+
+
 class ChangesUnavailable(RuntimeError):
     """This database has no change cursor yet (contract C16).
 
@@ -858,26 +919,8 @@ class Database:
         return done
 
     def snapshot(self, dest: str) -> None:
-        """Copy the database to *dest* with SQLite's online backup API.
-
-        The copy is consistent even while other connections read, and it
-        is written to a temporary name first, so *dest* is either complete
-        or absent. It is left in rollback-journal mode (no -wal sidecar).
-        """
-        tmp = dest + ".partial"
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        target = sqlite3.connect(tmp)
-        try:
-            self.conn.backup(target)
-            target.execute("PRAGMA journal_mode=DELETE")
-            ok = target.execute("PRAGMA quick_check").fetchone()[0]
-        finally:
-            target.close()
-        if ok != "ok":
-            os.remove(tmp)
-            raise RuntimeError(f"snapshot failed its integrity check: {ok}")
-        os.replace(tmp, dest)
+        """Copy the database to *dest* (see :func:`_backup_into`)."""
+        _backup_into(self.conn, dest)
 
     # ── FTS rows (v8: by column scan; v9: by the ids index) ──
 

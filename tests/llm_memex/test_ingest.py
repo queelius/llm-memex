@@ -867,6 +867,46 @@ def _base_v8_db(db_dir: Path) -> None:
         db.conn.commit()
 
 
+class TestMigrateOrder:
+    """llmA-7: ``migrate`` snapshots before anything opens the database
+    writable (a writable open already adds columns, and upgrades an older
+    database to v8), and ``--dry-run`` changes nothing at all."""
+
+    def _shape(self, path: Path):
+        with _raw(path) as raw:
+            cols = {r[1] for r in raw.execute("PRAGMA table_info(conversations)")}
+            tables = {r[0] for r in raw.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+        return "modified_at" in cols, "tombstones" in tables
+
+    def test_the_snapshot_is_the_database_as_it_was(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _base_v8_db(db_dir)
+        code, out, err = _cli("migrate", "--db", db_dir)
+        assert code == 0, err
+        (snap,) = (db_dir / "backups").glob("conversations-pre-v9-*.db")
+        assert self._shape(snap) == (False, False)
+        assert self._shape(db_dir / "conversations.db") == (True, True)
+        assert "Migrated to v9" in out
+
+    def test_dry_run_leaves_an_older_database_untouched(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _base_v8_db(db_dir)
+        db_file = db_dir / "conversations.db"
+        before = db_file.read_bytes()
+        code, out, _ = _cli("migrate", "--db", db_dir, "--dry-run")
+        assert code == 0 and "Pending: v9." in out
+        assert self._shape(db_file) == (False, False)
+        assert db_file.read_bytes() == before
+
+    def test_an_empty_file_is_not_a_database_to_migrate(self, tmp_path):
+        db_dir = tmp_path / "db"
+        db_dir.mkdir()
+        (db_dir / "conversations.db").touch()
+        code, out, _ = _cli("migrate", "--db", db_dir)
+        assert code == 0 and "Nothing to migrate." in out
+
+
 class TestOwnershipSchema:
     def test_old_db_gains_columns_on_writable_open_and_migrate_backfills(self, tmp_path):
         import re

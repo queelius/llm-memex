@@ -255,67 +255,80 @@ def _free_bytes(path: Path) -> int:
 
 
 def _cmd_migrate(args):
-    """``llm-memex migrate``: snapshot, check space, apply explicit upgrades."""
+    """``llm-memex migrate``: check space, snapshot, then upgrade.
+
+    The database is inspected through a read-only connection and the
+    snapshot is taken before the first writable open, because a writable
+    open already applies the steps up to ``OPEN_SCHEMA_VERSION`` (an older
+    database) and the additive columns. ``--dry-run`` never opens it
+    writable.
+    """
     import time
     from datetime import datetime, timezone
 
-    from llm_memex.db import Database
+    from llm_memex.db import (
+        SCHEMA_VERSION, Database, peek_schema_version, snapshot_file,
+    )
 
     db_dir = Path(_db_path(args))
     db_file = db_dir / "conversations.db"
     if not db_file.exists():
         print(f"Error: no database at {db_file}", file=sys.stderr)
         sys.exit(1)
-    with Database(str(db_dir)) as db:
-        pending = db.pending_migrations()
-        print(f"{db_file}: schema v{db.schema_version}")
-        if not pending:
-            print("Nothing to migrate.")
-            return
-        size = db_file.stat().st_size
-        wal = db_file.with_name(db_file.name + "-wal")
-        size += wal.stat().st_size if wal.exists() else 0
-        backup_dir = Path(args.backup_dir).expanduser() if args.backup_dir \
-            else db_dir / "backups"
-        # The upgrade itself grows the database and its WAL by a fraction of
-        # its size (the v9 FTS map is ~5% of a typical archive); a quarter
-        # plus 100 MiB is a generous bound.
-        need_work = size // 4 + 100 * _MiB
-        need_backup = 0 if args.no_backup else size
-        free_db = _free_bytes(db_dir)
-        free_backup = free_db if args.no_backup else _free_bytes(backup_dir)
-        same_fs = args.no_backup or (
-            os.stat(_nearest(backup_dir)).st_dev == os.stat(db_dir).st_dev
-        )
-        steps = ", ".join(f"v{v}" for v in pending)
-        print(f"Pending: {steps}. Database: {size / _MiB:.1f} MiB.")
-        if not args.no_backup:
-            print(f"Snapshot: {size / _MiB:.1f} MiB into {backup_dir} "
-                  f"({free_backup / _MiB:.0f} MiB free)")
-        print(f"Working space: up to {need_work / _MiB:.0f} MiB next to the "
-              f"database ({free_db / _MiB:.0f} MiB free)")
-        short = (
-            free_db < need_work + need_backup if same_fs
-            else free_db < need_work or free_backup < need_backup
-        )
-        if short:
-            print("Error: not enough free disk space; nothing was changed.",
-                  file=sys.stderr)
-            sys.exit(1)
-        if args.dry_run:
-            print("Dry run: nothing was changed.")
-            return
-        if not args.no_backup:
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            dest = backup_dir / f"conversations-pre-v{pending[-1]}-{stamp}.db"
-            t = time.monotonic()
-            db.snapshot(str(dest))
-            print(f"Snapshot written: {dest} ({time.monotonic() - t:.1f} s)")
+    version = peek_schema_version(str(db_file))
+    if version is None:
+        print(f"{db_file}: no llm-memex database yet. Nothing to migrate.")
+        return
+    print(f"{db_file}: schema v{version}")
+    pending = list(range(version + 1, SCHEMA_VERSION + 1))
+    if not pending:
+        print("Nothing to migrate.")
+        return
+    size = db_file.stat().st_size
+    wal = db_file.with_name(db_file.name + "-wal")
+    size += wal.stat().st_size if wal.exists() else 0
+    backup_dir = Path(args.backup_dir).expanduser() if args.backup_dir \
+        else db_dir / "backups"
+    # The upgrade itself grows the database and its WAL by a fraction of
+    # its size (the v9 FTS map is ~5% of a typical archive); a quarter
+    # plus 100 MiB is a generous bound.
+    need_work = size // 4 + 100 * _MiB
+    need_backup = 0 if args.no_backup else size
+    free_db = _free_bytes(db_dir)
+    free_backup = free_db if args.no_backup else _free_bytes(backup_dir)
+    same_fs = args.no_backup or (
+        os.stat(_nearest(backup_dir)).st_dev == os.stat(db_dir).st_dev
+    )
+    steps = ", ".join(f"v{v}" for v in pending)
+    print(f"Pending: {steps}. Database: {size / _MiB:.1f} MiB.")
+    if not args.no_backup:
+        print(f"Snapshot: {size / _MiB:.1f} MiB into {backup_dir} "
+              f"({free_backup / _MiB:.0f} MiB free)")
+    print(f"Working space: up to {need_work / _MiB:.0f} MiB next to the "
+          f"database ({free_db / _MiB:.0f} MiB free)")
+    short = (
+        free_db < need_work + need_backup if same_fs
+        else free_db < need_work or free_backup < need_backup
+    )
+    if short:
+        print("Error: not enough free disk space; nothing was changed.",
+              file=sys.stderr)
+        sys.exit(1)
+    if args.dry_run:
+        print("Dry run: nothing was changed.")
+        return
+    if not args.no_backup:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        dest = backup_dir / f"conversations-pre-v{pending[-1]}-{stamp}.db"
         t = time.monotonic()
-        done = db.migrate(progress=lambda v: print(f"Upgrading to v{v}...",
-                                                   flush=True))
-        print(f"Migrated to v{done[-1]} in {time.monotonic() - t:.1f} s.")
+        snapshot_file(str(db_file), str(dest))
+        print(f"Snapshot written: {dest} ({time.monotonic() - t:.1f} s)")
+    t = time.monotonic()
+    with Database(str(db_dir)) as db:
+        db.migrate(progress=lambda v: print(f"Upgrading to v{v}...", flush=True))
+        reached = db.schema_version
+    print(f"Migrated to v{reached} in {time.monotonic() - t:.1f} s.")
 
 
 def _nearest(path: Path) -> Path:
