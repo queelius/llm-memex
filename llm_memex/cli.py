@@ -164,6 +164,12 @@ def main():
                           "(and notes on them) in an html or longecho export, "
                           "which leave them out by default. arkiv, json and "
                           "markdown always keep them")
+    exp.add_argument("--include-host-paths", action="store_true",
+                     help="Keep host details in an html or longecho export: "
+                          "provenance source file paths and the metadata keys "
+                          "outside the published list (cwd, git branch, "
+                          "workspace URIs, source file lists). Both leave them "
+                          "out by default; other formats ignore this")
     exp.add_argument("--owner", default=None, metavar="NAME",
                      help="Name shown in a longecho archive's README "
                           "(other formats ignore it)")
@@ -839,6 +845,7 @@ def _cmd_export(args):
     include_notes = not getattr(args, "no_notes", False)
     include_archived = getattr(args, "include_archived", False)
     include_sensitive = getattr(args, "include_sensitive", False)
+    include_host_paths = getattr(args, "include_host_paths", False)
 
     owner = getattr(args, "owner", None)
 
@@ -854,6 +861,7 @@ def _cmd_export(args):
                     include_notes=include_notes,
                     include_archived=include_archived,
                     include_sensitive=include_sensitive,
+                    include_host_paths=include_host_paths,
                     owner=owner,
                 )
             except ValueError as e:
