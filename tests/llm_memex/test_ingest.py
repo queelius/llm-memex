@@ -879,3 +879,47 @@ class TestRefusalMessage:
         assert "The thin format is a lossy copy, so" in msg
         assert "no branches" not in msg
         db.close()
+
+
+class TestAuthoredStateInPublications:
+    """Two things this branch stores are not for publication: a tombstone
+    names a conversation or note the user hard-deleted, and
+    ``conversations.tags_removed`` names importer tags the user removed. The
+    publication pipeline (exporters/_snapshot.py, track llm-B's file) copies
+    the database and drops what it knows; it does not know these yet, so a
+    published bundle carries them. Strict xfail: when the merged pipeline
+    drops them a case passes, fails as XPASS, and its marker must go."""
+
+    @pytest.mark.xfail(strict=True, reason="exporters must drop tombstones and "
+                       "tags_removed (merge with llm-B)")
+    @pytest.mark.parametrize("fmt", ["html", "longecho"])
+    @pytest.mark.parametrize("leak", ["tombstone", "removed_tag"])
+    def test_private_authored_state_does_not_travel(self, tmp_path, fmt, leak):
+        kit = pytest.importorskip("arkiv.kit.testing")
+        from datetime import datetime, timezone
+        from llm_memex.models import Conversation, Message, text_block
+
+        private, kept = kit.new_sentinel(), kit.new_sentinel()
+        db_dir = tmp_path / "db"
+        db = Database(str(db_dir))
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        ids = [kept, private] if leak == "tombstone" else [kept]
+        for cid in ids:
+            conv = Conversation(id=cid, title="t", created_at=t, updated_at=t,
+                                tags=[private] if leak == "removed_tag" else [])
+            conv.add_message(Message(id="m1", role="user", content=[text_block("hi")]))
+            db.save_conversation(conv)
+        if leak == "tombstone":
+            db.delete_conversation(private)
+            assert db.is_tombstoned(private)
+        else:
+            db.update_conversation(kept, remove_tags=[private])
+            assert private not in db.load_conversation(kept).tags
+        db.close()
+
+        out = tmp_path / "out"
+        extra = ["--owner", "Test"] if fmt == "longecho" else []
+        code, _, err = _cli("export", out, "--format", fmt, "--db", db_dir, *extra)
+        assert code == 0, err
+        kit.assert_sentinels_present(out, [kept])  # the scan sees the bundle
+        kit.assert_no_sentinels(out, [private])

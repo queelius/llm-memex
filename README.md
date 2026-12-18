@@ -21,7 +21,7 @@ pip install -e ".[dev]"
 ```bash
 llm-memex import conversations.json          # auto-detects format
 llm-memex import ~/.claude/projects/          # directory of Claude Code sessions
-llm-memex import ~/.codex/sessions/           # directory of Codex CLI sessions
+llm-memex import ~/.codex                     # Codex CLI sessions and archived sessions
 llm-memex import ~/.gemini/antigravity-cli --format agy --db ~/.memex/agy
 llm-memex import ~/.claude/history.jsonl      # Claude Code prompt history (survives transcript pruning)
 llm-memex import ~/.config/Code/User          # VS Code Copilot Chat sessions
@@ -92,16 +92,38 @@ when available. Media references stay local and are never fetched. Conversations
 with no transcript cannot be reconstructed from a summary. Preserve the native
 files separately if you need a restorable archive.
 
-For Codex, import the archived_sessions directory separately to include
-archived-only threads (`scripts/backup-agents.sh`, a proposed daily backup of
-every agent source, imports both roots). A partial import also looks for
-sibling segments of selected threads in both session trees. For very large
-collections, use smaller subdirectories to limit the number of threads held in
-memory at once.
+For Codex, import the Codex home (`~/.codex`): that reads its `sessions` and
+`archived_sessions` trees, so archived-only threads are included
+(`scripts/backup-agents.sh`, a proposed daily backup of every agent source,
+does this). A partial import also looks for sibling segments of selected
+threads in both session trees.
+
+Claude Code, Codex and agy imports read and save one conversation at a time,
+and skip a source file whose path, size and modification time match the last
+import without reading it ("N unchanged source(s) skipped without parsing").
+`--force` reads everything again.
+
+Re-imports keep what you changed: a title or metadata you set, tags you
+removed, messages you appended, and message text you edited or redacted. A
+conversation you deleted is not brought back by a later import (it says how
+many it skipped); `--force` brings it back.
+
+### Upgrading a database
+
+Opening a database applies only cheap changes. The full-text index upgrade
+(schema v9) runs by hand, after a snapshot:
+
+```bash
+llm-memex migrate --db ~/.memex/conversations --dry-run   # steps and space needed
+llm-memex migrate --db ~/.memex/conversations             # backup to <db>/backups/, then migrate
+```
+
+Until then everything works on the older schema, only slower when
+re-importing or deleting conversations.
 
 ## Arkiv round trip
 
-An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download archive" button) keeps only the text of each message, as a linear chain. It has no tool calls, thinking, media, branches, flags or provenance. To bring notes and new messages from a bundle back into a database that already holds those conversations, always merge:
+An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download archive" button) keeps only the text of each message, as a linear chain. It has no tool calls, thinking, media, branches, flags or provenance. (The importer keeps branches when a record names its parent in `metadata.parent_id`.) To bring notes and new messages from a bundle back into a database that already holds those conversations, always merge:
 
 ```bash
 llm-memex import llm-memex-2026-12-17.jsonl.gz --merge
