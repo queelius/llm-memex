@@ -29,7 +29,7 @@ def box(tmp_path):
         lines += [f"  {name}:", f"    path: {home / name}"]
     (home / "config.yaml").write_text("\n".join(lines) + "\n")
     passfile = tmp_path / "pass"
-    passfile.write_text("correct horse\n")
+    passfile.write_text("correct horse battery staple\n")
     passfile.chmod(0o600)
     gnupg = tmp_path / "gnupg"
     gnupg.mkdir(mode=0o700)
@@ -104,7 +104,17 @@ def test_refuses_a_readable_or_missing_passphrase_file(box):
     passfile.chmod(0o644)
     assert "chmod 600" in go(env).stdout
     passfile.unlink()
-    assert "no passphrase" in go(env).stdout
+    assert "no passphrase file" in go(env).stdout
+    assert sets(remote) == []
+
+
+@pytest.mark.parametrize("text", ["", "\n", "short\n", "\nthe real passphrase on line two\n",
+                                  "a long enough first line\nand another line\n"])
+def test_refuses_a_passphrase_gpg_would_not_use_as_written(box, text):
+    _, _, remote, passfile, env = box
+    passfile.write_text(text)
+    done = go(env)
+    assert done.returncode == 1 and "one line of at least 16" in done.stdout
     assert sets(remote) == []
 
 

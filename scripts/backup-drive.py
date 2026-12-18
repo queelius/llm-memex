@@ -44,6 +44,7 @@ import yaml
 
 SET_NAME = re.compile(r"^\d{8}T\d{6}Z$")
 PARTIAL_NAME = re.compile(r"^\d{8}T\d{6}Z\.partial$")
+MIN_PASSPHRASE = 16
 DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 GPG = ["gpg", "--batch", "--yes", "--quiet", "--no-symkey-cache", "--pinentry-mode", "loopback"]
 
@@ -198,8 +199,12 @@ def run() -> dict:
     for tool in ("zstd", "gpg", "rclone", "sha256sum"):
         if not shutil.which(tool):
             raise BackupError(f"{tool} is not installed")
-    if not passfile.is_file() or not passfile.read_text().strip():
-        raise BackupError(f"no passphrase in {passfile}")
+    if not passfile.is_file():
+        raise BackupError(f"no passphrase file at {passfile}")
+    # gpg uses only the first line, exactly as written: check that line.
+    phrase, _, rest = passfile.read_bytes().partition(b"\n")
+    if len(phrase.strip()) < MIN_PASSPHRASE or rest.strip():
+        raise BackupError(f"{passfile} must hold one line of at least {MIN_PASSPHRASE} characters")
     if passfile.stat().st_mode & 0o077:
         raise BackupError(f"{passfile} must be readable by you only (chmod 600)")
 
