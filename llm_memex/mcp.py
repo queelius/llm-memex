@@ -814,8 +814,8 @@ def _register_read_tools(mcp: FastMCP):
         conversation_id = message_id = None
         if target_uri is not None:
             conversation_id, message_id = _parse_target(target_uri)
-        local_since = (_read_call(read.to_column_time, since, "local-naive", "since")
-                       if since else None)
+        column_since = (_read_call(read.to_column_time, since, "utc-naive", "since")
+                        if since else None)
         wanted = offset + page + 1
         notes: list = []
         for name, database in _databases(mcp, ctx, db):
@@ -825,7 +825,7 @@ def _register_read_tools(mcp: FastMCP):
                 continue
             rows, _ = _read_call(
                 marginalia.list_rows, database, conversation_id=conversation_id,
-                message_id=message_id, since=local_since,
+                message_id=message_id, since=column_since,
                 include_archived=include_archived, limit=wanted - len(notes), offset=0,
             )
             notes.extend(marginalia.to_record(r, name) for r in rows)

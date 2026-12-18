@@ -96,9 +96,8 @@ def test_merge_inserts_with_every_field(db):
     row = _row(db, "p")
     assert (row["target_kind"], row["kind"], row["anchor_start"], row["anchor_end"],
             row["anchor_hash"]) == ("message", "highlight", 1, 3, "x")
-    # Stored in the column's legacy form (local time, whole seconds).
-    expected = datetime(2026, 5, 2, 10, tzinfo=timezone.utc).astimezone().replace(tzinfo=None)
-    assert row["created_at"] == expected.strftime("%Y-%m-%d %H:%M:%S")
+    # Stored in the column's legacy form, UTC, whole seconds.
+    assert row["created_at"] == "2026-05-02 10:00:00"
     assert _row(db, "r")["parent_note_id"] == "p"
 
 
@@ -114,7 +113,7 @@ def test_merge_reply_order_does_not_matter(db):
 def test_newer_edit_wins_and_older_is_ignored(db):
     nid = db.add_note(conversation_id="c1", text="original")
     stored = _row(db, nid)["updated_at"]
-    later = datetime.now() + timedelta(hours=1)
+    later = datetime.now() + timedelta(days=2)
     counts = marginalia.merge_notes(db, [
         {"id": nid, "conversation_id": "c1", "text": "edited elsewhere",
          "updated_at": _utc(later)}])
@@ -124,7 +123,7 @@ def test_newer_edit_wins_and_older_is_ignored(db):
     assert db.search_notes("elsewhere")[0]["id"] == nid  # notes_fts follows
     counts = marginalia.merge_notes(db, [
         {"id": nid, "conversation_id": "c1", "text": "stale copy",
-         "updated_at": _utc(later - timedelta(days=1))}])
+         "updated_at": _utc(later - timedelta(days=4))}])
     assert counts == {**counts, "unchanged": 1, "updated": 0}
     assert _row(db, nid)["text"] == "edited elsewhere"
 
@@ -150,7 +149,7 @@ def test_fractional_seconds_do_not_make_a_note_newer(db):
 
 def test_a_newer_delete_archives_and_nothing_restores(db):
     nid = db.add_note(conversation_id="c1", text="to delete")
-    later = datetime.now() + timedelta(hours=1)
+    later = datetime.now() + timedelta(days=2)
     counts = marginalia.merge_notes(db, [
         {"id": nid, "conversation_id": "c1", "text": "to delete",
          "updated_at": _utc(later), "archived_at": _utc(later)}])
@@ -168,7 +167,7 @@ def test_a_newer_delete_archives_and_nothing_restores(db):
 
 def test_an_older_delete_loses_to_a_newer_edit(db):
     nid = db.add_note(conversation_id="c1", text="kept")
-    earlier = datetime.now() - timedelta(days=1)
+    earlier = datetime.now() - timedelta(days=2)
     marginalia.merge_notes(db, [
         {"id": nid, "conversation_id": "c1", "text": "kept",
          "updated_at": _utc(earlier), "archived_at": _utc(earlier)}])

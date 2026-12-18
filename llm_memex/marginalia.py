@@ -11,9 +11,11 @@ contract asks of a record kind on top of it, without changing ``db.py``:
   (``YYYY-MM-DDTHH:MM:SS.ffffffZ``, UTC); it is a new column, so it holds one
   form from the start.
 - **Mutation time.** ``notes.updated_at`` is the change cursor (C16). It is
-  bumped on every edit, archive and restore, in the column's existing legacy
-  form (local time, ``YYYY-MM-DD HH:MM:SS``, as ``Database.add_note`` writes
-  it), so the column never holds two forms.
+  bumped on every edit, archive and restore, in the column's legacy form
+  (``YYYY-MM-DD HH:MM:SS``) and in UTC, as contract C17 asks of new writes.
+  Rows written before December 2026 hold local time in the same form; they
+  are read as UTC (off by at most the UTC offset) until an explicit
+  ``llm-memex migrate`` converts them.
 - **Tombstones.** A hard delete writes ``(uri, kind, deleted_at)`` into a
   ``tombstones`` table, created on first use.
 - **Round trip.** Exports carry every note field (:func:`export_payload`;
@@ -35,7 +37,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from arkiv.kit.uri import build_uri
 
-from llm_memex.db import Database, _fmt_dt
+from llm_memex.db import Database
 
 ARCHIVE = "llm-memex"
 KIND = "marginalia"
@@ -67,8 +69,8 @@ def utc_now() -> str:
 
 
 def _legacy_now() -> str:
-    """Now in the legacy form ``notes.updated_at`` already holds (local time)."""
-    return _fmt_dt(datetime.now())
+    """Now in the legacy column form (``YYYY-MM-DD HH:MM:SS``), UTC."""
+    return _legacy(datetime.now(timezone.utc))
 
 
 def note_uri(note_id: str) -> str:
@@ -376,8 +378,8 @@ def rows_for_export(
 def _instant(value: Any, *, whole_seconds: bool = True) -> Optional[datetime]:
     """A stored or incoming time as an aware UTC instant.
 
-    Naive values are the legacy column form (local time); ``Z`` and offsets
-    are honored. None when absent or unreadable. Whole seconds by default,
+    Naive values (the legacy column form) are UTC; ``Z`` and offsets are
+    honored. None when absent or unreadable. Whole seconds by default,
     because the legacy form has no fraction: a time must compare equal to
     itself after a store and a re-export.
     """
@@ -394,14 +396,14 @@ def _instant(value: Any, *, whole_seconds: bool = True) -> Optional[datetime]:
         except ValueError:
             return None
     if dt.tzinfo is None:
-        dt = dt.astimezone()
+        dt = dt.replace(tzinfo=timezone.utc)
     dt = dt.astimezone(timezone.utc)
     return dt.replace(microsecond=0) if whole_seconds else dt
 
 
 def _legacy(instant: datetime) -> str:
-    """An instant in the legacy column form (local time, whole seconds)."""
-    return _fmt_dt(instant.astimezone().replace(tzinfo=None))
+    """An aware instant in the legacy column form, UTC, whole seconds."""
+    return instant.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _c17(instant: datetime) -> str:
@@ -443,13 +445,13 @@ def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, in
     optional. Rules:
 
     - A new id is inserted with every field it brings (times stored in the
-      column's legacy form, ``archived_at`` in the C17 form). Its target
+      column's legacy form in UTC, ``archived_at`` in the C17 form). Its target
       conversation must exist. A reply whose parent is in neither the batch
       nor the database is kept as a top-level note (``detached``).
     - A known id changes only when the incoming ``updated_at`` is later than
-      the stored one (whole seconds): text, kind and the anchor fields it
-      carries are taken, and ``updated_at`` moves forward. Identity fields
-      (target, parent, ``created_at``) never change.
+      the stored one (whole seconds; a naive time is UTC): text, kind and
+      the anchor fields it carries are taken, and ``updated_at`` moves
+      forward. Identity fields (target, parent, ``created_at``) never change.
     - An incoming ``archived_at`` archives a known note when it wins; nothing
       here ever restores an archived note (restore is an explicit edit), so
       an older bundle cannot bring back what was deleted.
