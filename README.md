@@ -62,6 +62,8 @@ llm-memex export ./archive --format longecho --owner "Your Name"   # resilient a
 llm-memex mcp
 ```
 
+The server never creates a database. If the primary one does not exist yet, `llm-memex mcp` prints one line naming it and the import that creates it, and exits with status 1; import something first.
+
 **Scripts:**
 ```bash
 llm-memex run --list                                           # available scripts
@@ -83,8 +85,8 @@ llm-memex run enrich_trivial --apply
 | Antigravity CLI (agy) | Yes    | -      | Prefers the full transcript per conversation. Keeps step order, repeated indices, tool arguments and parent references. |
 | Claude Code history   | Yes    | -      | `~/.claude/history.jsonl`: the user's prompts only, grouped by session (or project and day before session ids existed) |
 | GitHub Copilot Chat   | Yes    | -      | VS Code chat sessions (JSON snapshots and JSONL operation logs), conversation-only |
-| Markdown              | -      | Yes    | Branches: the first path whole, then each later branch's new messages after the message it continues from |
-| JSON                  | -      | Yes    | |
+| Markdown              | -      | Yes    | Branches: the first path whole, then each later branch's new messages after the message it continues from. Written one conversation at a time |
+| JSON                  | -      | Yes    | One array, written one conversation at a time |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
 | Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange, written one conversation at a time (a `.zip`/`.tar.gz` is packed from a temporary folder in `$TMPDIR`); re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
@@ -120,7 +122,8 @@ many it skipped); `--force` brings it back.
 ### Upgrading a database
 
 Opening a database applies only cheap changes. The full-text index upgrade
-(schema v9) runs by hand, after a snapshot taken before anything else touches
+(schema v9, which also fills the change times of older conversations and
+notes) runs by hand, after a snapshot taken before anything else touches
 the database (`--dry-run` changes nothing):
 
 ```bash
@@ -196,7 +199,7 @@ llm-memex run note delete <note_id> --apply    # for good, with a tombstone
 
 `note list` and `note search` print full note ids, which `note archive`, `note restore` and `note delete` take; `note list` marks archived notes. `note delete` refuses a note with replies unless you pass `--force`, which deletes the replies too. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
 
-Notes are included in exports by default. Use `--no-notes` to strip them:
+Notes are included in exports by default, archived notes only with `--include-archived` (in every format). Use `--no-notes` to strip them:
 
 ```bash
 llm-memex export ./public --format html              # includes notes
@@ -239,22 +242,22 @@ Read tools:
 
 - `get_schema`: tables (FTS shadow and legacy tables left out) with DDL and columns, each with its time zone (`utc-naive`, `local-naive` or `utc`), soft-delete and change-cursor marks, and what it means. Times llm-memex sets itself (flags, notes, enrichments, import times) are `utc-naive` once `schema_version.utc_since` records when a version that writes UTC first opened the database, and the note quotes that time; note times are always read as UTC. Read it before writing SQL.
 - `get_record(uri)`: one record by URI, archived ones included. It looks in every configured database in order, full-fidelity copies (`<name>_full`) before their indexes, unless the config sets `resolve_order` or the call passes `db`; `db` and `also_in` say where it was found. A `#msg=` or `#msg-a-b` fragment is echoed and adds a `segment` (at most 50 messages). Missing: `{"status": "not_found", "uri"}`.
-- `get_record_kinds`: `conversation` and `marginalia`, for the federation, each with its change cursor as `updated_column` when the database has one: `updated_at` for notes, `modified_at` for conversations once a writable open has added that column.
+- `get_record_kinds`: `conversation` and `marginalia`, for the federation, each with its change cursor as `updated_column` when the database has one: `modified_at` (when this database last changed the row) for both, once a writable open has added the column. A note's `updated_at` is its own edit time, which a merge keeps from the bundle, so it is not the cursor.
 - `execute_sql(sql, params, limit)`: one read-only statement on a separate read-only connection. Returns `{columns, rows, row_count, truncated, reason}`: 500 rows by default, at most 5000, 256 KiB, 5 s (a `sql_limits` mapping in the config changes these). BLOBs come back as `{"$blob": <length>}`. Writes, `ATTACH`, setting PRAGMAs and `PRAGMA database_list` are refused.
 - `search(query, ...)`: ranked message search (bm25) with snippets. Every word must match, each taken literally; if nothing does, the words are retried with OR and the result says `"fallback": "or"`. `raw_fts=true` passes FTS5 syntax through. Filters: conversation, role, source, date range, archived. Pages of at most 100 hits with `next_cursor`.
 - `get_context(uri)`: the messages before and after one message, as text with tool calls summarized.
 - `list_conversations(...)`: newest first, filtered by source, model, tag, title, words, flags, and created or updated date ranges; pages of at most 200 with `next_cursor`.
 - `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown (each later path shows only its new messages; `path_index` gives one path whole) or json.
 - `list_marginalia(target_uri, since, limit, offset)`: notes, oldest first, archived ones only with `include_archived`.
-- `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read.
-- `list_changes(since, limit, cursor)`: what changed since a time (contract C16), for incremental sync: `{upserts, tombstones, next_cursor, has_more}`, ordered by time and URI, pages of 500 by default and at most 5000. It wraps `Database.list_changes`; a database without a change cursor yet (`conversations.modified_at`, added by the first writable open) is an error, and the caller falls back to full discovery.
+- `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read. A configured database that does not exist yet is skipped, not created, and listed under `missing`.
+- `list_changes(since, limit, cursor)`: what changed since a time (contract C16), for incremental sync: `{upserts, tombstones, next_cursor, has_more}`, ordered by time and URI, pages of 500 by default and at most 5000. Upserts are conversations and notes (`kind` says which, with `archived_at`); tombstones are hard deletes of either. It wraps `Database.list_changes`; a database without the change cursors yet (`conversations.modified_at` and `notes.modified_at`, added by the first writable open) is an error, and the caller falls back to full discovery.
 
 Write tools (refused on a database configured `readonly: true`):
 
 - `update_conversations`: titles, summaries, flags, tags, metadata and enrichments, in bulk.
 - `append_message`: add a message to a conversation tree.
 - `add_marginalia(target_uris, body)` and `update_marginalia(id_or_uri, body)`: notes on a conversation or one message (`#msg=`), replies through `parent_uri`. A new note goes to one database that holds its conversation: the primary if it does, else the first other one in configured order, and a `<name>_full` copy only when nothing else holds the conversation, because those copies are rebuilt from raw sources and left out of backups. A `write_order` list in the config changes the order, and `db` pins one database. The result's `db` says where the note went; `get_record` and `list_marginalia` find notes in every database.
-- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise the error names the CLI command, `llm-memex run note delete <id> --db <name> --apply`, with the database that holds the note. Conversations are never hard-deleted over MCP.
+- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise the error names the CLI command, `llm-memex run note delete <note id> --db <name> --apply`, with placeholders, and says which database holds the note. Conversations are never hard-deleted over MCP.
 - `execute_sql_write`: raw SQL that may write. It exists only when the config sets `sql_write: true` (or `MEMEX_SQL_WRITE=true`); `execute_sql` stays read-only either way.
 
 Deprecated aliases, kept for one release: `get_conversations` (use `list_conversations` or `search`; its `search` words are now ANDed literals, as in `search`) and `add_note` (use `add_marginalia`).
@@ -268,7 +271,7 @@ Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://d
 ## Development
 
 ```bash
-pytest tests/llm_memex/ -v             # run tests (1766 passed on 2026-12-18)
+pytest tests/llm_memex/ -v             # run tests (1793 passed on 2026-12-18)
 pytest tests/llm_memex/ --cov=llm_memex    # with coverage
 ```
 
