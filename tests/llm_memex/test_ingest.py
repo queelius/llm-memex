@@ -177,7 +177,17 @@ class TestSkipBeforeParse:
         f = projects / "-w-proj" / "sess-2.jsonl"
         st = f.stat()
         os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
-        code, out, err = _cli("import", projects, "--db", db_dir)
+
+        # The touched file is parsed (new mtime), but its bytes are the same:
+        # the hash check (llm-A-P2) skips it before its stored copy is loaded
+        # and folded (review llmA-4: nothing else exercises that check).
+        def no_load(self, *a, **k):
+            raise AssertionError("load_conversation for a touched, unchanged file")
+
+        with monkeypatch.context() as m:
+            m.setattr(Database, "load_conversation", no_load)
+            code, out, err = _cli("import", projects, "--db", db_dir)
+        assert code == 0, err
         assert "Imported 0 conversation(s) (3 unchanged)" in out
         assert "2 unchanged source(s) skipped without parsing" in err
         self._forbid(monkeypatch, ccf, "_import_single")
