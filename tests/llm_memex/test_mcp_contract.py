@@ -589,6 +589,28 @@ class TestGetConversationPaging:
             d.close()
 
 
+    def test_formats_are_plain_text(self, db):
+        """A string result goes out as one text block, no structured content."""
+        server = create_server(db=db)
+
+        async def both(session):
+            md = await session.call_tool("get_conversation", {"id": "c1", "format": "markdown"})
+            js = await session.call_tool("get_conversation", {"id": "c1", "format": "json"})
+            one_path = await session.call_tool(
+                "get_conversation", {"id": "c1", "format": "markdown", "path_index": 0})
+            bad = await session.call_tool(
+                "get_conversation", {"id": "c1", "format": "markdown", "path_index": 9})
+            return md, js, one_path, bad
+
+        md, js, one_path, bad = run(server, both)
+        assert md.structuredContent is None and md.content[0].text.startswith("# Alpha talk")
+        assert "**assistant**: beta gamma" in md.content[0].text
+        assert [m["id"] for m in json.loads(js.content[0].text)["messages"]] == ["c1-m1", "c1-m2", "c1-m3"]
+        assert one_path.content[0].text == md.content[0].text
+        assert bad.isError and "out of range" in bad.content[0].text
+        assert "not found" in fails(server, "get_conversation", {"id": "zz"})
+
+
 # --------------------------------------------------------------------------
 # C18 marginalia and lifecycle
 # --------------------------------------------------------------------------
