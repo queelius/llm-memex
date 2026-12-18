@@ -862,6 +862,26 @@ class Database:
             return False
         return True
 
+    def source_unchanged(self, conv_id: str, source_type: str,
+                         importer_version: str, source_hash: str) -> bool:
+        """True when *conv_id* was last read from this exact source.
+
+        The stored provenance for *source_type* must record the same
+        importer revision and the same content hash. Same bytes read by the
+        same importer revision give the same conversation, so the import
+        can skip it without loading or folding the stored copy (llm-A-P2).
+        """
+        row = self.conn.execute(
+            "SELECT importer_version, source_hash FROM provenance "
+            "WHERE conversation_id=? AND source_type=?",
+            (conv_id, source_type),
+        ).fetchone()
+        return (
+            row is not None
+            and row["importer_version"] == importer_version
+            and row["source_hash"] == source_hash
+        )
+
     def existing_conversation_ids(self, ids: List[str]) -> set:
         """The subset of *ids* that are stored conversations."""
         wanted = list(dict.fromkeys(ids))

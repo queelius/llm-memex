@@ -307,6 +307,23 @@ def refuse_lossy_overwrite(convs, db, importer, *, merge=False,
     )
 
 
+def _source_unchanged(conv, prov, db) -> bool:
+    """True when the importer read the same bytes it read last time.
+
+    Checked before :func:`keep_missing_messages`, which loads the whole
+    stored conversation: an unchanged accumulating source (``codex_full``,
+    ``claude_code_full``, ``agy``) used to reload every stored conversation
+    on every run (llm-A-P2). Needs both an importer revision and a source
+    hash; importers without a hash keep the timestamp and count check.
+    """
+    if not prov or not prov.get("source_hash") or not prov.get("importer_version"):
+        return False
+    return db.source_unchanged(
+        conv.id, prov.get("source_type", "unknown"),
+        prov["importer_version"], prov["source_hash"],
+    )
+
+
 def save_conversations(convs, db, *, source_dir: Path,
                        asset_dir: Optional[Path], force: bool = False,
                        merge: bool = False, copy_assets: bool = True,
@@ -387,6 +404,11 @@ def save_conversations(convs, db, *, source_dir: Path,
         # row read by an older importer revision or a different source_hash
         # counts as changed.
         prov = conv.metadata.pop("_provenance", None)
+        if not force and _source_unchanged(conv, prov, db):
+            unchanged += 1
+            if pending_notes:
+                db.merge_notes(pending_notes)
+            continue
         preserved_superset = False
         if prov and prov.get("keep_missing_messages"):
             preserved_superset = keep_missing_messages(conv, db)
