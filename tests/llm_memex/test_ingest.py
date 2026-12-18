@@ -686,6 +686,36 @@ class TestAuthoredDataSurvives:
                 "archived_at": "2099-01-01T00:00:00.000000Z"}]) == 0
             assert db.get_notes(conversation_id="sess-0") == []
 
+    def test_only_the_round_trip_marks_merged_messages_authored(self, projects,
+                                                                tmp_path):
+        """llmA-5: a platform importer's --merge adds the source's messages;
+        only the arkiv/SPA round trip adds a person's (origin = user)."""
+        from llm_memex.exporters.arkiv_export import export as arkiv_export
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        _session(projects / "-w-proj" / "sess-1.jsonl", "sess-1", 1, start=4)
+        code, out, err = _cli("import", projects, "--db", db_dir, "--merge")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            conv = db.load_conversation("sess-1")
+            assert {"sess-1-m4", "sess-1-m5"} <= set(conv.messages)
+            assert all("origin" not in m.metadata for m in conv.messages.values())
+            bundle = tmp_path / "bundle"
+            arkiv_export([conv], str(bundle), db=db)
+        jsonl = bundle / "conversations.jsonl"
+        jsonl.write_text(jsonl.read_text() + json.dumps({
+            "mimetype": "text/plain", "content": "typed in the viewer",
+            "timestamp": "2026-02-18T10:00:30Z",
+            "metadata": {"conversation_id": "sess-1", "role": "user",
+                         "message_id": "spa-9", "parent_id": "sess-1-m5"}}) + "\n")
+        code, _, err = _cli("import", bundle, "--db", db_dir, "--merge")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            conv = db.load_conversation("sess-1")
+            assert conv.messages["spa-9"].metadata.get("origin") == "user"
+            assert "origin" not in conv.messages["sess-1-m5"].metadata
+
     def test_messages_added_by_a_merge_survive_reimport(self, projects, tmp_path):
         from llm_memex.models import Message, text_block
 

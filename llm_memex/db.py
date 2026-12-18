@@ -1446,7 +1446,8 @@ class Database:
             messages=authored,
         )
 
-    def merge_conversation(self, conv: Conversation) -> Dict[str, int]:
+    def merge_conversation(self, conv: Conversation, *,
+                           mark_authored: bool = True) -> Dict[str, int]:
         """Merge a conversation into the DB without clobbering existing state.
 
         If the conversation does not exist, this is equivalent to
@@ -1463,10 +1464,13 @@ class Database:
         - recompute conversations.message_count from live rows;
         - push conversations.updated_at forward to the newest inserted
           message's created_at (only moves forward);
-        - mark each message added to an existing conversation as authored
+        - with *mark_authored* (the arkiv/SPA round trip, the default),
+          mark each message added to an existing conversation as authored
           (``metadata.origin = "user"``, unless it says otherwise), so a
-          later re-import from the platform carries it over (C21), and
-          bump ``modified_at``.
+          later re-import from the platform carries it over (C21). A
+          platform importer's ``--merge`` passes False: its messages are
+          the source's, not a person's;
+        - bump ``modified_at``.
 
         Returns a stats dict: {"added_messages": N, "added_tags": N,
         "created_conversation": 0 or 1}.
@@ -1495,7 +1499,7 @@ class Database:
             for msg in conv.messages.values():
                 row = list(_message_row(conv.id, msg))
                 meta = json.loads(row[-1])
-                if ORIGIN_KEY not in meta:
+                if mark_authored and ORIGIN_KEY not in meta:
                     row[-1] = json.dumps({**meta, ORIGIN_KEY: "user"})
                 cur = c.execute(
                     "INSERT OR IGNORE INTO messages "

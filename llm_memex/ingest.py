@@ -536,7 +536,9 @@ class _Saver:
             if conv.parent_conversation_id is None:
                 link_existing_parent(conv, db)
             with db.transaction():
-                stats = db.merge_conversation(conv)
+                # Only the round trip (no provenance) adds a person's
+                # messages; a platform's --merge adds the source's.
+                stats = db.merge_conversation(conv, mark_authored=not prov)
                 if prov and stats["created_conversation"]:
                     self._provenance(conv.id, prov, fingerprint)
                 if pending_notes:
