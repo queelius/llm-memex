@@ -585,6 +585,7 @@ class Database:
         # first use; see execute_agent_sql.
         self._agent_conn: Optional[sqlite3.Connection] = None
         self._tx_depth = 0
+        self._fingerprint_col: Optional[bool] = None
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = _dict_factory
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -639,6 +640,11 @@ class Database:
             self._apply_migrations()
         if not self.readonly:
             self._ensure_additive()
+
+    def _has_fingerprint_column(self) -> bool:
+        if self._fingerprint_col is None:
+            self._fingerprint_col = "source_fingerprint" in self._columns("provenance")
+        return self._fingerprint_col
 
     def _columns(self, table: str) -> set:
         return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -728,6 +734,40 @@ class Database:
         """Commit, unless inside :meth:`transaction` (which commits at its end)."""
         if self._tx_depth == 0:
             self.conn.commit()
+
+    def _rollback(self) -> None:
+        """Roll back, unless inside :meth:`transaction` (which rolls back
+        the whole group when the exception reaches it)."""
+        if self._tx_depth == 0:
+            self.conn.rollback()
+
+    @contextmanager
+    def import_session(self):
+        """Connection settings for a bulk import, restored afterwards.
+
+        ``synchronous=NORMAL`` (safe in WAL mode: a crash cannot corrupt the
+        database; a power loss can lose the last few commits, which the
+        next import re-reads), a 60 s busy timeout so a concurrent reader's
+        checkpoint does not fail the import, and a larger WAL autocheckpoint.
+        """
+        if self.readonly:
+            yield self
+            return
+        conn = self.conn
+        saved = {
+            name: conn.execute(f"PRAGMA {name}").fetchone()
+            for name in ("synchronous", "busy_timeout", "wal_autocheckpoint")
+        }
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute("PRAGMA wal_autocheckpoint=10000")
+        try:
+            yield self
+        finally:
+            for name, row in saved.items():
+                if row is not None:
+                    value = next(iter(row.values())) if isinstance(row, dict) else row[0]
+                    conn.execute(f"PRAGMA {name}={int(value)}")
 
     def __enter__(self):
         return self
@@ -995,7 +1035,14 @@ class Database:
         ).fetchone()
         return None if row is None else json.loads(row["content"] or "[]")
 
-    def save_conversation(self, conv: Conversation) -> None:
+    def save_conversation(self, conv: Conversation, *,
+                          source_type: Optional[str] = None) -> None:
+        """Store *conv*, replacing its messages, FTS rows and importer tags.
+
+        Notes, user tags, user flags, enrichments and the parent link
+        survive. *source_type* names the source being imported; its
+        provenance row is removed for the caller to rewrite.
+        """
         c = self.conn.cursor()
         try:
             # Upsert the row in place. We deliberately avoid INSERT OR REPLACE:
@@ -1051,8 +1098,22 @@ class Database:
             deleted_messages = c.execute(
                 "DELETE FROM messages WHERE conversation_id=?", (conv.id,)
             ).rowcount
-            c.execute("DELETE FROM enrichments WHERE conversation_id=?", (conv.id,))
-            c.execute("DELETE FROM provenance WHERE conversation_id=?", (conv.id,))
+            # Enrichments are left alone: they are derived or user-authored,
+            # and no importer carries them. Provenance is per source type:
+            # the row for *source_type* is the caller's to rewrite, and the
+            # rows of other sources stay as a record, but no longer describe
+            # what is stored, so their hash and fingerprint are cleared (their
+            # next import re-reads instead of skipping as unchanged).
+            if source_type is not None:
+                c.execute(
+                    "DELETE FROM provenance WHERE conversation_id=? AND source_type=?",
+                    (conv.id, source_type),
+                )
+            stale = "source_hash=NULL"
+            if self._has_fingerprint_column():
+                stale += ", source_fingerprint=NULL"
+            c.execute(f"UPDATE provenance SET {stale} WHERE conversation_id=?",
+                      (conv.id,))
             if deleted_messages:
                 c.execute(
                     "DELETE FROM messages_fts WHERE conversation_id=?", (conv.id,)
@@ -1077,9 +1138,9 @@ class Database:
                     "VALUES (?,?)",
                     (conv.id, tag),
                 )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def merge_conversation(self, conv: Conversation) -> Dict[str, int]:
@@ -1178,9 +1239,9 @@ class Database:
                     (conv.id, conv.id, conv.id),
                 )
 
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
         return stats
 
@@ -1234,9 +1295,9 @@ class Database:
                         )
                     except sqlite3.Error:
                         pass
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
         return added
 
@@ -1600,9 +1661,9 @@ class Database:
                         "DELETE FROM tags WHERE conversation_id=? AND tag=?",
                         (id, t),
                     )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def append_message(self, conversation_id, message):
@@ -1636,9 +1697,9 @@ class Database:
                 "updated_at=? WHERE id=?",
                 (conversation_id, now, conversation_id),
             )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def update_message_content(
@@ -1673,9 +1734,9 @@ class Database:
                     "(conversation_id,message_id,text) VALUES (?,?,?)",
                     (conversation_id, message_id, text),
                 )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def delete_conversation(self, conversation_id: str) -> bool:
@@ -1719,10 +1780,10 @@ class Database:
                         (note_id, row["conversation_id"], row["message_id"],
                          row["text"]),
                     )
-            self.conn.commit()
+            self._commit()
             return cursor.rowcount > 0
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     # ── Enrichments ──────────────────────────────────────────────
@@ -1758,9 +1819,9 @@ class Database:
                         now,
                     ),
                 )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def get_enrichments(self, conversation_id: str) -> List[Dict[str, Any]]:
@@ -1815,10 +1876,10 @@ class Database:
                 "WHERE conversation_id=? AND type=? AND value=?",
                 (conversation_id, type, value),
             )
-            self.conn.commit()
+            self._commit()
             return cursor.rowcount > 0
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     # ── Notes (marginalia) ──────────────────────────────────────
@@ -1890,9 +1951,9 @@ class Database:
                 "VALUES (?, ?, ?, ?)",
                 (note_id, conversation_id, message_id, text),
             )
-            self.conn.commit()
+            self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
         return note_id
 
@@ -1905,7 +1966,7 @@ class Database:
                 (text, now, note_id),
             )
             if cursor.rowcount == 0:
-                self.conn.commit()
+                self._commit()
                 return False
             # Re-index FTS5: DELETE old row, INSERT new with fresh text
             row = self.conn.execute(
@@ -1922,10 +1983,10 @@ class Database:
                     "VALUES (?, ?, ?, ?)",
                     (note_id, row["conversation_id"], row["message_id"], text),
                 )
-            self.conn.commit()
+            self._commit()
             return True
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def delete_note(self, note_id: str) -> bool:
@@ -1937,10 +1998,10 @@ class Database:
             cursor = self.conn.execute(
                 "DELETE FROM notes WHERE id = ?", (note_id,)
             )
-            self.conn.commit()
+            self._commit()
             return cursor.rowcount > 0
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def get_notes(
@@ -2029,7 +2090,7 @@ class Database:
             )
             self._commit()
         except Exception:
-            self.conn.rollback()
+            self._rollback()
             raise
 
     def get_provenance(self, conversation_id: str) -> List[Dict[str, Any]]:

@@ -403,15 +403,16 @@ class _Saver:
 
     def _unchanged(self, conv, prov, fingerprint, pending_notes) -> str:
         self.unchanged += 1
-        if fingerprint is not None and prov:
-            # Parsed, yet unchanged (a touched file, or the first run that
-            # computes fingerprints): remember the fingerprint so the next
-            # run skips this source before parsing it.
-            self.db.set_source_fingerprint(
-                conv.id, prov.get("source_type", "unknown"), fingerprint,
-            )
-        if pending_notes:
-            self.db.merge_notes(pending_notes)
+        with self.db.transaction():
+            if fingerprint is not None and prov:
+                # Parsed, yet unchanged (a touched file, or the first run
+                # that computes fingerprints): remember the fingerprint so
+                # the next run skips this source before parsing it.
+                self.db.set_source_fingerprint(
+                    conv.id, prov.get("source_type", "unknown"), fingerprint,
+                )
+            if pending_notes:
+                self.db.merge_notes(pending_notes)
         return "unchanged"
 
     def save(self, conv, *, fingerprint: Optional[str] = None) -> str:
@@ -434,11 +435,12 @@ class _Saver:
                 drop_dangling_parent(conv, db)
             if conv.parent_conversation_id is None:
                 link_existing_parent(conv, db)
-            stats = db.merge_conversation(conv)
-            if prov and stats["created_conversation"]:
-                self._provenance(conv.id, prov, fingerprint)
-            if pending_notes:
-                db.merge_notes(pending_notes)
+            with db.transaction():
+                stats = db.merge_conversation(conv)
+                if prov and stats["created_conversation"]:
+                    self._provenance(conv.id, prov, fingerprint)
+                if pending_notes:
+                    db.merge_notes(pending_notes)
             if stats["created_conversation"] or stats["added_messages"] or stats["added_tags"]:
                 self.imported += 1
                 return "imported"
@@ -483,21 +485,17 @@ class _Saver:
             drop_dangling_parent(conv, db)
         if conv.parent_conversation_id is None:
             link_existing_parent(conv, db)
-        # save_conversation does a full replace of the conversation's child
-        # rows (it DELETEs enrichments). Enrichments are derived OR
-        # user-authored (summary/topic/importance/excerpt set via
-        # update_conversations), and the importer never carries them, so a
-        # routine re-import of an active conversation would silently wipe
-        # them. Capture them before the replace and re-insert after, exactly
-        # as provenance is re-written below.
-        existing_enrichments = db.get_enrichments(conv.id)
-        db.save_conversation(conv)
-        if existing_enrichments:
-            db.save_enrichments(conv.id, existing_enrichments)
-        if prov:
-            self._provenance(conv.id, prov, fingerprint)
-        if pending_notes:
-            db.merge_notes(pending_notes)
+        # One transaction: the conversation, its provenance and its notes
+        # land together or not at all (llm-A-B9). save_conversation leaves
+        # enrichments alone and removes only this source's provenance row.
+        with db.transaction():
+            db.save_conversation(
+                conv, source_type=prov.get("source_type", "unknown") if prov else None,
+            )
+            if prov:
+                self._provenance(conv.id, prov, fingerprint)
+            if pending_notes:
+                db.merge_notes(pending_notes)
         self.imported += 1
         return "imported"
 
@@ -549,10 +547,11 @@ def save_conversations(convs, db, *, source_dir: Path,
     saver = _Saver(db, source_dir=source_dir, asset_dir=asset_dir, force=force,
                    merge=merge, copy_assets=copy_assets)
     show = len(convs) > 10
-    for conv in convs:
-        saver.save(conv)
-        if show:
-            saver.progress(len(convs))
+    with db.import_session():
+        for conv in convs:
+            saver.save(conv)
+            if show:
+                saver.progress(len(convs))
     if show:
         saver.clear_progress()
     return (saver.imported, saver.unchanged)
@@ -594,21 +593,22 @@ def import_items(items: Iterable[Item], db, *, importer_version: Optional[str],
     saver = _Saver(db, source_dir=source_dir, asset_dir=asset_dir, force=force,
                    merge=merge, copy_assets=copy_assets)
     saver.streaming = True
-    for item in _enumerate(items):
-        if (not force and not merge and item.fingerprint is not None
-                and item.source_type is not None
-                and db.fingerprint_unchanged(item.id, item.source_type,
-                                             importer_version, item.fingerprint)):
-            saver.unchanged += 1
-            saver.not_parsed += 1
-        else:
-            conv = item.load()
-            if conv is not None:
-                prov = conv.metadata.get("_provenance")
-                if isinstance(prov, dict):
-                    prov.setdefault("importer_version", importer_version)
-                saver.save(conv, fingerprint=item.fingerprint)
-                del conv
-        saver.progress()
+    with db.import_session():
+        for item in _enumerate(items):
+            if (not force and not merge and item.fingerprint is not None
+                    and item.source_type is not None
+                    and db.fingerprint_unchanged(item.id, item.source_type,
+                                                 importer_version, item.fingerprint)):
+                saver.unchanged += 1
+                saver.not_parsed += 1
+            else:
+                conv = item.load()
+                if conv is not None:
+                    prov = conv.metadata.get("_provenance")
+                    if isinstance(prov, dict):
+                        prov.setdefault("importer_version", importer_version)
+                    saver.save(conv, fingerprint=item.fingerprint)
+                    del conv
+            saver.progress()
     saver.clear_progress()
     return (saver.imported, saver.unchanged, saver.not_parsed)

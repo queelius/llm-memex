@@ -298,3 +298,78 @@ class TestAdditiveColumns:
         with Database(str(db_dir)) as db:
             cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(provenance)")}
             assert "source_fingerprint" in cols
+
+
+class TestOneTransactionPerConversation:
+    """llm-A-B9, P4: a conversation, its provenance and its notes commit together."""
+
+    def test_a_failed_provenance_write_leaves_no_conversation(self, projects, tmp_path,
+                                                              monkeypatch):
+        db_dir = tmp_path / "db"
+
+        def broken(self, *a, **k):
+            raise RuntimeError("disk said no")
+
+        monkeypatch.setattr(Database, "save_provenance", broken)
+        with pytest.raises(RuntimeError, match="disk said no"):
+            _cli("import", projects / "-w-proj" / "sess-0.jsonl", "--db", db_dir)
+        monkeypatch.undo()
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("sess-0") is None
+            n = db.conn.execute("SELECT COUNT(*) AS n FROM messages_fts").fetchone()["n"]
+            assert n == 0
+
+    def test_transaction_commits_once_and_rolls_back_as_a_group(self, tmp_db_path):
+        from llm_memex.models import Conversation
+        from datetime import datetime, timezone
+
+        db = Database(tmp_db_path)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        with pytest.raises(RuntimeError):
+            with db.transaction():
+                db.save_conversation(Conversation(id="t1", title="t", created_at=now,
+                                                  updated_at=now))
+                db.save_provenance("t1", source_type="x")
+                raise RuntimeError("boom")
+        assert db.load_conversation("t1") is None
+        with db.transaction():
+            with db.transaction():  # nested blocks join the outer one
+                db.save_conversation(Conversation(id="t2", title="t", created_at=now,
+                                                  updated_at=now))
+            assert db.conn.in_transaction
+        assert not db.conn.in_transaction
+        assert db.load_conversation("t2") is not None
+        db.close()
+
+    def test_import_session_restores_connection_settings(self, tmp_db_path):
+        db = Database(tmp_db_path)
+
+        def pragma(name):
+            return next(iter(db.conn.execute(f"PRAGMA {name}").fetchone().values()))
+
+        before = {n: pragma(n) for n in ("synchronous", "busy_timeout",
+                                         "wal_autocheckpoint")}
+        with db.import_session():
+            assert pragma("synchronous") == 1  # NORMAL
+            assert pragma("busy_timeout") == 60000
+            assert pragma("wal_autocheckpoint") == 10000
+        assert {n: pragma(n) for n in before} == before
+        db.close()
+
+    def test_reimport_keeps_enrichments_and_other_sources_provenance(
+        self, projects, tmp_path
+    ):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            db.save_enrichment("sess-0", "topic", "synthetic", "user")
+            db.save_provenance("sess-0", source_type="other", source_hash="h",
+                               importer_version="other@1")
+        _cli("import", projects, "--db", db_dir, "--force")
+        with Database(str(db_dir), readonly=True) as db:
+            assert [e["value"] for e in db.get_enrichments("sess-0")] == ["synthetic"]
+            prov = {p["source_type"]: p for p in db.get_provenance("sess-0")}
+            assert set(prov) == {"claude_code_full", "other"}
+            # The other source no longer describes what is stored.
+            assert prov["other"]["source_hash"] is None
+            assert prov["claude_code_full"]["source_hash"]

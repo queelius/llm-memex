@@ -831,12 +831,15 @@ class TestEnrichments:
         db.save_conversation(_make_conv())
         assert db.delete_enrichment("c1", "topic", "nope") is False
 
-    def test_cascade_on_conversation_delete(self, tmp_db_path):
+    def test_resave_keeps_enrichments_and_delete_cascades(self, tmp_db_path):
         db = Database(tmp_db_path)
         db.save_conversation(_make_conv())
         db.save_enrichment("c1", "topic", "python", "claude")
-        # Re-saving triggers INSERT OR REPLACE → CASCADE deletes enrichments
+        # A re-import (re-save) leaves enrichments alone (llm-A-B1).
         db.save_conversation(_make_conv())
+        assert [e["value"] for e in db.get_enrichments("c1")] == ["python"]
+        # Deleting the conversation still cascades.
+        db.delete_conversation("c1")
         assert db.get_enrichments("c1") == []
 
     def test_query_by_type(self, tmp_db_path):
@@ -952,11 +955,18 @@ class TestProvenance:
         assert db.conversation_unchanged("c1", *same)
         db.close()
 
-    def test_cascade_on_conversation_delete(self, tmp_db_path):
+    def test_resave_is_per_source_type_and_delete_cascades(self, tmp_db_path):
         db = Database(tmp_db_path)
         db.save_conversation(_make_conv())
-        db.save_provenance("c1", source_type="openai")
-        db.save_conversation(_make_conv())  # CASCADE
+        db.save_provenance("c1", source_type="openai", source_hash="h1")
+        db.save_provenance("c1", source_type="codex", source_hash="h2")
+        # Re-saving from openai drops only openai's row (the caller rewrites
+        # it); codex's row stays, but its hash no longer describes the
+        # stored copy.
+        db.save_conversation(_make_conv(), source_type="openai")
+        prov = {p["source_type"]: p for p in db.get_provenance("c1")}
+        assert set(prov) == {"codex"} and prov["codex"]["source_hash"] is None
+        db.delete_conversation("c1")
         assert db.get_provenance("c1") == []
 
 
