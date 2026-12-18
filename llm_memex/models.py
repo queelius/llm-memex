@@ -179,26 +179,54 @@ class Conversation:
         return roots
 
     def get_all_paths(self) -> List[List[Message]]:
-        """Get all root-to-leaf paths. Uses iterative DFS to avoid recursion limits.
-        A per-path visited set breaks cycles (a malformed import can repeat a message
-        id and re-parent it into an ancestor) so traversal always terminates."""
+        """Get all root-to-leaf paths, in depth-first order (roots, then
+        children, in the order they were added).
+
+        Iterative, so 50k-message chains do not hit the recursion limit, and
+        linear in the size of the result: one shared path is extended and
+        cut back as the walk goes (backtracking), and copied only when it
+        reaches a leaf. (Copying it at every step made a linear chain of n
+        messages cost O(n^2).) A per-path visited set breaks cycles (a
+        malformed import can repeat a message id and re-parent it into an
+        ancestor) so traversal always terminates."""
+        messages = self.messages
+        children_of = self._children
         paths: List[List[Message]] = []
-        # Stack entries: (message_id, path_so_far, ids_on_path)
-        stack: List[tuple[str, List[Message], frozenset]] = [
-            (rid, [], frozenset()) for rid in reversed(self._effective_roots())
-        ]
-        while stack:
-            msg_id, current, on_path = stack.pop()
-            if msg_id not in self.messages:
+
+        def open_children(msg_id: str, on_path: set) -> List[str]:
+            return [c for c in children_of.get(msg_id, ()) if c not in on_path]
+
+        for root in self._effective_roots():
+            if root not in messages:
                 continue
-            path = current + [self.messages[msg_id]]
-            on_path = on_path | {msg_id}
-            children = [c for c in self._children.get(msg_id, []) if c not in on_path]
-            if not children:
-                paths.append(path)
-            else:
-                for cid in reversed(children):
-                    stack.append((cid, path, on_path))
+            path: List[Message] = [messages[root]]
+            ids: List[str] = [root]
+            on_path = {root}
+            pending = open_children(root, on_path)
+            if not pending:
+                paths.append(list(path))
+                continue
+            # One iterator of unvisited children per non-leaf on the path.
+            stack = [iter(pending)]
+            while stack:
+                child = next(stack[-1], None)
+                if child is None:  # every child of the deepest node is done
+                    stack.pop()
+                    path.pop()
+                    on_path.discard(ids.pop())
+                    continue
+                if child not in messages:
+                    continue
+                path.append(messages[child])
+                ids.append(child)
+                on_path.add(child)
+                pending = open_children(child, on_path)
+                if pending:
+                    stack.append(iter(pending))
+                else:
+                    paths.append(list(path))
+                    path.pop()
+                    on_path.discard(ids.pop())
         return paths
 
     def get_path(self, leaf_id: str) -> Optional[List[Message]]:
