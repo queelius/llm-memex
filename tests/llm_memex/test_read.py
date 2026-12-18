@@ -1,0 +1,148 @@
+"""Read-side helpers behind the MCP tools (llm_memex.read, records, schema_info)."""
+import random
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from llm_memex import read, records, schema_info
+from llm_memex.db import Database
+from llm_memex.models import Conversation, Message, text_block
+
+
+class TestDefaultPath:
+    """Tree.default_path must equal Conversation.get_all_paths()[0], the path
+    every exporter and the old get_conversation(path_index=0) use, without
+    enumerating every path."""
+
+    def _random_conv(self, rng, n):
+        when = datetime(2026, 1, 1)
+        conv = Conversation(id="g", created_at=when, updated_at=when)
+        ids = []
+        for i in range(n):
+            mid = f"m{i}"
+            r = rng.random()
+            if not ids or r < 0.1:
+                parent = None  # another root
+            elif r < 0.18:
+                parent = f"gone{i}"  # dangling parent: an orphan root
+            else:
+                parent = rng.choice(ids[-6:] if rng.random() < 0.7 else ids)
+            # Ties and out-of-order timestamps on purpose.
+            stamp = when + timedelta(seconds=rng.choice([0, 1, 1, 2, i, n - i]))
+            conv.add_message(Message(id=mid, role="user", content=[text_block(mid)],
+                                     parent_id=parent, created_at=stamp))
+            ids.append(mid)
+        return conv
+
+    @pytest.mark.parametrize("seed", range(40))
+    def test_matches_get_all_paths(self, tmp_path, seed):
+        rng = random.Random(seed)
+        d = Database(str(tmp_path / f"t{seed}"))
+        try:
+            d.save_conversation(self._random_conv(rng, rng.randint(1, 40)))
+            loaded = d.load_conversation("g")
+            expected = [m.id for m in loaded.get_all_paths()[0]]
+            assert read.Tree.load(d, "g").default_path() == expected
+        finally:
+            d.close()
+
+    def test_cycle_without_root_is_empty(self):
+        tree = read.Tree([{"id": "a", "parent_id": "b"}, {"id": "b", "parent_id": "a"}])
+        assert tree.default_path() == []
+
+    def test_cycle_below_a_root_terminates(self):
+        tree = read.Tree([{"id": "r", "parent_id": None}, {"id": "a", "parent_id": "r"},
+                          {"id": "b", "parent_id": "a"}, {"id": "a", "parent_id": "b"}])
+        assert tree.default_path()[:2] == ["r", "a"]
+
+
+class TestTimes:
+    @pytest.mark.parametrize("value,expected", [
+        ("2026-03-01", "2026-03-01 00:00:00"),
+        ("2026-03-01T05:06:07Z", "2026-03-01 05:06:07"),
+        ("2026-03-01T05:06:07+02:00", "2026-03-01 03:06:07"),
+        ("2026-03-01 05:06:07", "2026-03-01 05:06:07"),
+        ("2026-03-01T05:06:07.123456Z", "2026-03-01 05:06:07"),
+    ])
+    def test_utc_columns(self, value, expected):
+        assert read.to_column_time(value, "utc-naive") == expected
+
+    def test_local_columns_convert_aware_values(self):
+        aware = datetime(2026, 3, 1, 5, 6, 7, tzinfo=timezone.utc)
+        expected = aware.astimezone().replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+        assert read.to_column_time("2026-03-01T05:06:07Z", "local-naive") == expected
+
+    @pytest.mark.parametrize("value", ["yesterday", "", "2026-13-01", "1/2/2026"])
+    def test_bad_values(self, value):
+        with pytest.raises(read.ReadError):
+            read.to_column_time(value, "utc-naive", "after")
+
+
+class TestCursors:
+    def test_round_trip_and_binding(self):
+        token = read.encode_cursor({"f": "abc", "o": 20})
+        assert read.decode_cursor(token, "abc")["o"] == 20
+        with pytest.raises(read.ReadError):
+            read.decode_cursor(token, "other")
+        for junk in ("", "%%%", "bm90IGpzb24", read.encode_cursor({"o": 1})):
+            with pytest.raises(read.ReadError):
+                read.decode_cursor(junk, "abc")
+
+    def test_clamp(self):
+        assert read.clamp(None, 20, 100) == 20
+        assert read.clamp(0, 20, 100) == 1
+        assert read.clamp(-3, 20, 100) == 1
+        assert read.clamp(10**9, 20, 100) == 100
+
+
+class TestRenderText:
+    def test_blocks(self):
+        content = [
+            {"type": "text", "text": "hi"},
+            {"type": "thinking", "text": "hmm"},
+            {"type": "tool_use", "name": "grep", "input": {"q": "x"}},
+            {"type": "tool_result", "content": "found"},
+            {"type": "image", "media_type": "image/png"},
+        ]
+        text, cut = read.render_text(content, 1000)
+        assert "hi" in text and "[thinking]" in text and "[tool_use grep]" in text
+        assert "[tool_result] found" in text and "[image]" in text and cut is False
+        short, cut = read.render_text(content, 3)
+        assert len(short) <= 3 and cut is True
+
+    def test_stored_json_string(self):
+        assert read.render_text('[{"type": "text", "text": "x"}]', 10)[0] == "x"
+
+
+class TestResolutionOrder:
+    def test_full_copies_first(self):
+        dbs = dict.fromkeys(["openai", "claude_code", "codex", "claude_code_full", "codex_full"])
+        assert records.resolution_order(dbs) == [
+            "openai", "claude_code_full", "codex_full", "claude_code", "codex"]
+
+    def test_configured_order(self):
+        dbs = dict.fromkeys(["a", "b", "c"])
+        assert records.resolution_order(dbs, ["c", "missing"]) == ["c", "a", "b"]
+
+
+class TestSchemaInfo:
+    def test_every_documented_column_exists(self, tmp_path):
+        """COLUMN_NOTES must describe real columns, so a schema change that
+        renames one fails here rather than shipping stale prose."""
+        d = Database(str(tmp_path / "s"))
+        try:
+            described = schema_info.describe(d)["tables"]
+            # Columns and tables that appear later: modified_at with track A's
+            # migration, notes.archived_at on a writable server's first start,
+            # tombstones on the first hard delete.
+            optional = {("conversations", "modified_at"), ("notes", "archived_at")}
+            optional |= {("tombstones", c) for c in schema_info.COLUMN_NOTES.get("tombstones", {})}
+            for table, columns in schema_info.COLUMN_NOTES.items():
+                for column in columns:
+                    if (table, column) in optional or table not in described:
+                        assert (table, column) in optional, (table, column)
+                        continue
+                    names = {c["name"] for c in described[table]["columns"]}
+                    assert column in names, (table, column)
+        finally:
+            d.close()
