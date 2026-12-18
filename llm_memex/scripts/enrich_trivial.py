@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import re
 
+from llm_memex._display import display
+
 
 GREETING_PATTERNS = re.compile(
     r"^(hi|hello|hey|howdy|greetings|good\s+(morning|afternoon|evening)|"
@@ -149,8 +151,8 @@ def run(db, args, apply=False):
 
     for conv, enrichments, preview, labels in pending:
         flag = "WRITE" if apply else "DRY"
-        print(f"  [{flag}] {conv['id'][:12]}... ({conv['message_count']}msg) "
-              f"{conv['title']!r}: [{labels}] {preview!r}")
+        print(display(f"  [{flag}] {conv['id'][:12]}... ({conv['message_count']}msg) "
+                      f"{conv['title']!r}: [{labels}] {preview!r}"))
         if apply:
             db.save_enrichments(conv["id"], enrichments)
 

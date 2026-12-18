@@ -11,6 +11,8 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+from llm_memex._display import display
+
 
 def _cli_config_path() -> str:
     return os.environ.get(
@@ -63,10 +65,12 @@ def _resolve_db_path(name_or_path: str) -> str:
         return expanded
     known = ", ".join(sorted(databases)) or "none"
     print(
-        f"Error: unknown database '{name_or_path}': it is not defined in "
-        f"{_cli_config_path()} (known: {known}) and is not an existing "
-        f"directory. Pass a path such as {shlex.quote('./' + name_or_path)} "
-        f"to create a database there.",
+        display(
+            f"Error: unknown database '{name_or_path}': it is not defined in "
+            f"{_cli_config_path()} (known: {known}) and is not an existing "
+            f"directory. Pass a path such as {shlex.quote('./' + name_or_path)} "
+            f"to create a database there."
+        ),
         file=sys.stderr,
     )
     sys.exit(1)
@@ -104,7 +108,7 @@ def _open_db(args, readonly=True):
     try:
         return Database(db_path, readonly=readonly)
     except FileNotFoundError:
-        print(f"Error: database not found: {db_name}", file=sys.stderr)
+        print(display(f"Error: database not found: {db_name}"), file=sys.stderr)
         sys.exit(1)
 
 
@@ -233,7 +237,7 @@ def main():
     args, remaining = parser.parse_known_args()
     if remaining and not (args.command == "run" and args.name):
         (sub.choices.get(args.command) or parser).error(
-            f"unrecognized arguments: {' '.join(remaining)}"
+            display(f"unrecognized arguments: {' '.join(remaining)}")
         )
     if args.command == "import":
         _cmd_import(args)
@@ -280,13 +284,13 @@ def _cmd_migrate(args):
     db_dir = Path(_db_path(args))
     db_file = db_dir / "conversations.db"
     if not db_file.exists():
-        print(f"Error: no database at {db_file}", file=sys.stderr)
+        print(display(f"Error: no database at {db_file}"), file=sys.stderr)
         sys.exit(1)
     version = peek_schema_version(str(db_file))
     if version is None:
-        print(f"{db_file}: no llm-memex database yet. Nothing to migrate.")
+        print(display(f"{db_file}: no llm-memex database yet. Nothing to migrate."))
         return
-    print(f"{db_file}: schema v{version}")
+    print(display(f"{db_file}: schema v{version}"))
     pending = list(range(version + 1, SCHEMA_VERSION + 1))
     if not pending:
         print("Nothing to migrate.")
@@ -309,8 +313,8 @@ def _cmd_migrate(args):
     steps = ", ".join(f"v{v}" for v in pending)
     print(f"Pending: {steps}. Database: {size / _MiB:.1f} MiB.")
     if not args.no_backup:
-        print(f"Snapshot: {size / _MiB:.1f} MiB into {backup_dir} "
-              f"({free_backup / _MiB:.0f} MiB free)")
+        print(display(f"Snapshot: {size / _MiB:.1f} MiB into {backup_dir} "
+                      f"({free_backup / _MiB:.0f} MiB free)"))
     print(f"Working space: up to {need_work / _MiB:.0f} MiB next to the "
           f"database ({free_db / _MiB:.0f} MiB free)")
     short = (
@@ -330,7 +334,7 @@ def _cmd_migrate(args):
         dest = backup_dir / f"conversations-pre-v{pending[-1]}-{stamp}.db"
         t = time.monotonic()
         snapshot_file(str(db_file), str(dest))
-        print(f"Snapshot written: {dest} ({time.monotonic() - t:.1f} s)")
+        print(display(f"Snapshot written: {dest} ({time.monotonic() - t:.1f} s)"))
     t = time.monotonic()
     with Database(str(db_dir)) as db:
         db.migrate(progress=lambda v: print(f"Upgrading to v{v}...", flush=True))
@@ -361,7 +365,7 @@ def _list_formats(formats, label):
     """Print available formats with descriptions."""
     print(f"Available {label} formats:\n")
     for name, info in sorted(formats.items()):
-        print(f"  {name:20s}  {info['description']}")
+        print(display(f"  {name:20s}  {info['description']}"))
     print()
 
 
@@ -371,7 +375,7 @@ def _print_import_result(imported, unchanged, db_path):
     if unchanged:
         parts.append(f"({unchanged} unchanged)")
     parts.append(f"into {db_path}")
-    print(" ".join(parts))
+    print(display(" ".join(parts)))
 
 
 # The import policy lives in llm_memex.ingest; these names stay for callers
@@ -388,9 +392,13 @@ from llm_memex.ingest import (  # noqa: E402,F401
 
 def _cmd_import(args):
     import logging
-    logging.basicConfig(
-        level=logging.INFO, format="%(message)s", stream=sys.stderr,
-    )
+
+    from llm_memex._display import DisplayFormatter
+
+    # Importers log source file names, thread ids and error text (D15).
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(DisplayFormatter("%(message)s"))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     # Discover importers once per run: discovery executes every importer
     # module, and a recursive import would otherwise repeat it per file.
     importers = _discover_importers()
@@ -398,8 +406,8 @@ def _cmd_import(args):
         _list_formats(importers, "import")
         return
     if args.format and args.format not in importers:
-        print(f"Error: unknown format '{args.format}'. "
-              f"Available: {', '.join(sorted(importers))}",
+        print(display(f"Error: unknown format '{args.format}'. "
+                      f"Available: {', '.join(sorted(importers))}"),
               file=sys.stderr)
         sys.exit(1)
     if not args.file:
@@ -446,9 +454,9 @@ def _cmd_import(args):
             elif args.recursive:
                 _import_tree(file_path, args, db_path, importers)
             else:
-                print(f"Error: '{args.file}' is a directory. "
-                      f"Use --recursive to import all files, "
-                      f"or point at a recognized export directory.",
+                print(display(f"Error: '{args.file}' is a directory. "
+                              f"Use --recursive to import all files, "
+                              f"or point at a recognized export directory."),
                       file=sys.stderr)
                 sys.exit(1)
         else:
@@ -458,7 +466,7 @@ def _cmd_import(args):
                 )
                 _print_import_result(n_imp, n_unch, db_path)
     except _ImportRefused as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(display(f"Error: {e}"), file=sys.stderr)
         sys.exit(1)
 
 
@@ -479,7 +487,7 @@ def _import_tree(root, args, db_path, importers):
             try:
                 n_imp, n_unch = _import_one(child, args, db, importers=importers)
             except _ImportRefused as e:
-                print(f"Warning: skipped {child}: {e}", file=sys.stderr)
+                print(display(f"Warning: skipped {child}: {e}"), file=sys.stderr)
                 refused += 1
                 n_imp = n_unch = 0
             if n_imp > 0 or n_unch > 0:
@@ -494,7 +502,7 @@ def _import_tree(root, args, db_path, importers):
         if stats["unchanged"]:
             parts.append(f"({stats['unchanged']} unchanged)")
         parts.append(f"into {db_path}")
-        print(" ".join(parts))
+        print(display(" ".join(parts)))
     if refused:
         print(f"Error: {refused} file(s) refused; see the warnings above.",
               file=sys.stderr)
@@ -582,9 +590,11 @@ def _import_with(name, module, file_path, args, db, *, exit_on_fail):
         )
     except SourceError as e:
         if exit_on_fail:
-            print(f"Error: failed to import {file_path}: {e}", file=sys.stderr)
+            print(display(f"Error: failed to import {file_path}: {e}"),
+                  file=sys.stderr)
             sys.exit(1)
-        print(f"Warning: failed to import {file_path}: {e}", file=sys.stderr)
+        print(display(f"Warning: failed to import {file_path}: {e}"),
+              file=sys.stderr)
         return None
     if not_parsed:
         print(f"{not_parsed} unchanged source(s) skipped without parsing",
@@ -620,8 +630,11 @@ def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""
                 builtin_names.add(name)
             elif name in builtin_names:
                 print(
-                    f"Warning: user plugin '{name}' shadows built-in. "
-                    f"Rename to avoid conflicts, or use --format to select explicitly.",
+                    display(
+                        f"Warning: user plugin '{name}' shadows built-in. "
+                        f"Rename to avoid conflicts, or use --format to "
+                        f"select explicitly."
+                    ),
                     file=sys.stderr,
                 )
             try:
@@ -634,8 +647,10 @@ def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""
             except Exception as exc:
                 kind = "built-in" if d == directory else "plugin"
                 print(
-                    f"Warning: could not load {kind} {py_file}: "
-                    f"{type(exc).__name__}: {exc}",
+                    display(
+                        f"Warning: could not load {kind} {py_file}: "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
                     file=sys.stderr,
                 )
                 continue
@@ -691,9 +706,11 @@ def _run_import_path(name, module, file_path, exit_on_fail):
         convs = module.import_path(file_path)
     except Exception as e:
         if exit_on_fail:
-            print(f"Error: failed to import {file_path}: {e}", file=sys.stderr)
+            print(display(f"Error: failed to import {file_path}: {e}"),
+                  file=sys.stderr)
             sys.exit(1)
-        print(f"Warning: failed to import {file_path}: {e}", file=sys.stderr)
+        print(display(f"Warning: failed to import {file_path}: {e}"),
+              file=sys.stderr)
         return None
     version = _importer_version(name, module)
     for conv in convs or []:
@@ -736,8 +753,8 @@ def _find_importer(file_path, format_name, importers=None, *, exit_on_fail=True)
         importers = _discover_importers()
     if format_name:
         if format_name not in importers:
-            print(f"Error: unknown format '{format_name}'. "
-                  f"Available: {', '.join(sorted(importers))}",
+            print(display(f"Error: unknown format '{format_name}'. "
+                          f"Available: {', '.join(sorted(importers))}"),
                   file=sys.stderr)
             sys.exit(1)
         return format_name, importers[format_name]["module"]
@@ -755,7 +772,8 @@ def _find_importer(file_path, format_name, importers=None, *, exit_on_fail=True)
         if info["module"].detect(file_path):
             return name, info["module"]
     if exit_on_fail:
-        print(f"Error: no importer found for {file_path}", file=sys.stderr)
+        print(display(f"Error: no importer found for {file_path}"),
+              file=sys.stderr)
         sys.exit(1)
     return None
 
@@ -773,29 +791,38 @@ def _cmd_show(args):
                 for item in result["items"]:
                     found = True
                     tags = f"  [{item['tags_csv']}]" if item.get("tags_csv") else ""
-                    print(f"{item['id']}  {item['message_count']:3d} msgs  {item['title'] or '(untitled)'}{tags}")
+                    print(display(
+                        f"{item['id']}  {item['message_count']:3d} msgs  "
+                        f"{item['title'] or '(untitled)'}{tags}"
+                    ))
                 if not result["has_more"]:
                     break
                 cursor = result["next_cursor"]
             if not found:
                 if args.search:
-                    print(f"No conversations matching '{args.search}'.")
+                    print(display(f"No conversations matching '{args.search}'."))
                 else:
                     print("No conversations found.")
             return
 
         conv = db.load_conversation(args.id)
         if conv is None:
-            print(f"Error: conversation '{args.id}' not found", file=sys.stderr)
+            print(display(f"Error: conversation '{args.id}' not found"),
+                  file=sys.stderr)
             sys.exit(1)
 
         print(_render_conversation_md(conv))
 
 
 def _render_conversation_md(conv):
-    """Render a conversation as markdown text."""
+    """Render a conversation as markdown text for the terminal (``show``).
+
+    Every value goes through :func:`display` (D15): the title, metadata and
+    roles as single lines, message text keeping its line breaks. ``export
+    --format markdown`` is the byte-exact copy.
+    """
     lines = []
-    lines.append(f"# {conv.title or conv.id}")
+    lines.append(display(f"# {conv.title or conv.id}"))
     lines.append("")
     meta = []
     if conv.source:
@@ -807,7 +834,7 @@ def _render_conversation_md(conv):
     if conv.message_count:
         meta.append(f"**Messages:** {conv.message_count}")
     if meta:
-        lines.append(" | ".join(meta))
+        lines.append(display(" | ".join(meta)))
         lines.append("")
     lines.append("---")
     lines.append("")
@@ -818,9 +845,9 @@ def _render_conversation_md(conv):
             lines.append("")
         for msg in path_msgs:
             text = msg.get_content_md()
-            lines.append(f"### {msg.role}")
+            lines.append(display(f"### {msg.role}"))
             lines.append("")
-            lines.append(text)
+            lines.append(display(text, multiline=True))
             lines.append("")
 
     return "\n".join(lines)
@@ -832,8 +859,8 @@ def _cmd_export(args):
         return
     exporters = _discover_exporters()
     if args.format not in exporters:
-        print(f"Error: unknown export format '{args.format}'. "
-              f"Available: {', '.join(sorted(exporters))}",
+        print(display(f"Error: unknown export format '{args.format}'. "
+                      f"Available: {', '.join(sorted(exporters))}"),
               file=sys.stderr)
         sys.exit(1)
     if not args.output:
@@ -865,9 +892,9 @@ def _cmd_export(args):
                     owner=owner,
                 )
             except ValueError as e:
-                print(f"Error: {e}", file=sys.stderr)
+                print(display(f"Error: {e}"), file=sys.stderr)
                 sys.exit(1)
-            print(f"Exported {count} conversation(s) to {args.output}")
+            print(display(f"Exported {count} conversation(s) to {args.output}"))
             return
 
         # An exporter that takes a list (every built-in one reads the
@@ -899,9 +926,9 @@ def _cmd_export(args):
                 include_sensitive=include_sensitive,
             )
         except ValueError as e:
-            print(f"Error: {e}", file=sys.stderr)
+            print(display(f"Error: {e}"), file=sys.stderr)
             sys.exit(1)
-        print(f"Exported {len(convs)} conversation(s) to {args.output}")
+        print(display(f"Exported {len(convs)} conversation(s) to {args.output}"))
 
 
 def _cmd_run(args, remaining):
@@ -914,14 +941,14 @@ def _cmd_run(args, remaining):
             return
         print("Available scripts:\n")
         for name, info in sorted(scripts.items()):
-            print(f"  {name:20s}  {info['description']}")
+            print(display(f"  {name:20s}  {info['description']}"))
         print("\nUsage: llm-memex run <name> [--apply] [script args...]")
         return
 
     try:
         mod = load_script(args.name)
     except ValueError as e:
-        print(f"Error: {e}", file=sys.stderr)
+        print(display(f"Error: {e}"), file=sys.stderr)
         sys.exit(1)
 
     # Build a sub-parser for the script's own arguments
@@ -932,11 +959,11 @@ def _cmd_run(args, remaining):
     with _open_db(args, readonly=not args.apply) as db:
         result = mod.run(db, script_args, apply=args.apply)
         if args.verbose and result:
-            print(f"\nResult: {result}")
+            print("\n" + display(f"Result: {result}"))
     # A script reports failure by raising SystemExit or by returning
     # {"error": ...}; the latter used to exit 0, so a cron job never knew.
     if isinstance(result, dict) and result.get("error"):
-        print(f"Error: {result['error']}", file=sys.stderr)
+        print(display(f"Error: {result['error']}"), file=sys.stderr)
         sys.exit(1)
 
 

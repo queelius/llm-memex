@@ -37,6 +37,7 @@ from pydantic import Field, ValidationError
 
 from llm_memex import db as db_module
 from llm_memex import marginalia, read, records, schema_info
+from llm_memex._display import display
 from llm_memex.config import (
     DatabaseRegistry, entry_path, load_config, store_exists, store_file,
 )
@@ -1448,7 +1449,7 @@ def main():
     config, fallback = _resolve_server_config()
     refusal = startup_refusal(config, fallback=fallback)
     if refusal is not None:
-        print(refusal, file=sys.stderr)
+        print(display(refusal), file=sys.stderr)
         sys.exit(1)
     if fallback:
         _warn_fallback()

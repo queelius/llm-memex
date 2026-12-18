@@ -17,13 +17,15 @@ from __future__ import annotations
 import sqlite3
 import sys
 
+from llm_memex._display import display
+
 USAGE_ERROR = 2
 NOT_FOUND = 1
 
 
 def _fail(message: str, status: int) -> None:
     """Report *message* on stderr and exit with *status*."""
-    print(f"Error: {message}", file=sys.stderr)
+    print(display(f"Error: {message}"), file=sys.stderr)
     raise SystemExit(status)
 
 
@@ -102,7 +104,7 @@ def _add(db, args, apply):
 
     if not apply:
         target = f"msg {args.msg}" if args.msg else "conversation"
-        print(f"[DRY] Would add note to conv {args.conv} ({target}):")
+        print(display(f"[DRY] Would add note to conv {args.conv} ({target}):"))
         print(f"  {text!r}")
         print("\nRe-run with --apply to write.")
         return {"action": "add", "applied": False}
@@ -116,7 +118,7 @@ def _add(db, args, apply):
     except (ValueError, sqlite3.IntegrityError) as e:
         _fail(f"could not add the note: {e}", NOT_FOUND)
     target = "message" if args.msg else "conversation"
-    print(f"Added {target} note {note_id} to conv {args.conv}")
+    print(display(f"Added {target} note {note_id} to conv {args.conv}"))
     return {"action": "add", "applied": True, "note_id": note_id}
 
 
@@ -137,7 +139,7 @@ def _list(db, args):
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
         ts = n["created_at"]
         flag = " (archived)" if n.get("archived_at") else ""
-        print(f"  [{n['id']}] ({target}){flag} {ts}: {n['text']}")
+        print(display(f"  [{n['id']}] ({target}){flag} {ts}: {n['text']}"))
 
     print(f"\n{len(notes)} note(s).")
     return {"action": "list", "count": len(notes)}
@@ -157,7 +159,7 @@ def _search(db, args):
     for n in results:
         conv = n["conversation_id"] or "(conversation deleted)"
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
-        print(f"  [{n['id']}] conv {conv} ({target}): {n['text']}")
+        print(display(f"  [{n['id']}] conv {conv} ({target}): {n['text']}"))
 
     print(f"\n{len(results)} result(s).")
     return {"action": "search", "count": len(results)}
@@ -179,14 +181,14 @@ def _archive(db, args, apply, *, archived):
     action = "archive" if archived else "restore"
     note_id = _note_arg(db, args, action)
     if not apply:
-        print(f"[DRY] Would {action} note {note_id}.")
+        print(display(f"[DRY] Would {action} note {note_id}."))
         print("\nRe-run with --apply to write.")
         return {"action": action, "applied": False}
     try:
         stamp = marginalia.set_archived(db, note_id, archived)
     except marginalia.MarginaliaError as e:
         _fail(str(e), NOT_FOUND)
-    print(f"{'Archived' if archived else 'Restored'} note {note_id}.")
+    print(display(f"{'Archived' if archived else 'Restored'} note {note_id}."))
     return {"action": action, "applied": True, "archived_at": stamp}
 
 
@@ -203,7 +205,7 @@ def _delete(db, args, apply):
 
     if not apply:
         extra = f" and {len(replies)} repl{'y' if len(replies) == 1 else 'ies'}" if replies else ""
-        print(f"[DRY] Would delete note {note_id}{extra}.")
+        print(display(f"[DRY] Would delete note {note_id}{extra}."))
         print("\nRe-run with --apply to write.")
         return {"action": "delete", "applied": False}
 
@@ -211,6 +213,7 @@ def _delete(db, args, apply):
     # tombstone (the database's own cascade would do neither); one
     # transaction, so nothing is deleted without its tombstone.
     marginalia.hard_delete(db, note_id, with_replies=True)
-    print(f"Deleted note {note_id}" + (f" and {len(replies)} replies." if replies else "."))
+    print(display(f"Deleted note {note_id}"
+                  + (f" and {len(replies)} replies." if replies else ".")))
     return {"action": "delete", "applied": True, "deleted": True,
             "replies_deleted": len(replies)}

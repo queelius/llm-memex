@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from llm_memex._display import display
+
 
 # -- Data Structures ---------------------------------------------------------
 
@@ -257,10 +259,11 @@ def run(db, args, apply=False):
                 # Per-item failure must not abort the whole batch (REDACT-4).
                 # The failed item's writes are atomic, so nothing is half-applied.
                 failed.append(result.conversation_id)
-                print(f"  [FAILED] conv {result.conversation_id}: {exc}")
+                print(display(f"  [FAILED] conv {result.conversation_id}: {exc}"))
         if failed:
             stats["failed"] = failed
-            print(f"\n{len(failed)} conversation(s) failed: {', '.join(failed)}")
+            print("\n" + display(f"{len(failed)} conversation(s) failed: "
+                                 f"{', '.join(failed)}"))
     else:
         interactive_stats = interactive_review(pending, db, args.level)
         stats.update(interactive_stats)
@@ -296,19 +299,19 @@ def _print_dry_run(pending, level, stats):
         if level == "word":
             for match in result.matches:
                 if match.start < 0:
-                    print(f"  [BLOCK] conv {conv_short}... msg {result.message_id}: "
-                          f"matched '{match.term}' in a non-text block "
-                          f"(tool/thinking) — whole message will be redacted")
+                    print(display(f"  [BLOCK] conv {conv_short}... msg {result.message_id}: "
+                                  f"matched '{match.term}' in a non-text block "
+                                  f"(tool/thinking) — whole message will be redacted"))
                 else:
-                    print(f"  [WORD]  conv {conv_short}... msg {result.message_id}: "
-                          f"matched '{match.term}' at {match.start}:{match.end}")
+                    print(display(f"  [WORD]  conv {conv_short}... msg {result.message_id}: "
+                                  f"matched '{match.term}' at {match.start}:{match.end}"))
         elif level == "message":
             terms = ", ".join(sorted({m.term for m in result.matches}))
-            print(f"  [MSG]   conv {conv_short}... msg {result.message_id}: "
-                  f"matches: {terms}")
+            print(display(f"  [MSG]   conv {conv_short}... msg {result.message_id}: "
+                          f"matches: {terms}"))
         elif level == "conversation":
             terms = ", ".join(sorted({m.term for m in result.matches}))
-            print(f"  [CONV]  conv {conv_short}...: matches across messages: {terms}")
+            print(display(f"  [CONV]  conv {conv_short}...: matches across messages: {terms}"))
 
     print("\nSummary:")
     if stats["word_redactions"]:
@@ -543,8 +546,9 @@ def interactive_review(pending, db, level, input_fn=None):
                 else:
                     text = block.get("text", "")
                     preview = "..." + text[max(0, m.start - 20):m.end + 20] + "..."
-                print(f"\n[{i+1}/{len(pending)}] conv {conv_short}... msg {result.message_id}:")
-                print(f"  {preview}")
+                print("\n" + display(f"[{i+1}/{len(pending)}] conv {conv_short}... "
+                                     f"msg {result.message_id}:"))
+                print(display(f"  {preview}"))
                 choice = input_fn("  [r]edact  [s]kip  [a]ll  [q]uit\n> ").strip().lower()
                 if choice == "a":
                     auto_terms.add(m.term)
@@ -571,8 +575,9 @@ def interactive_review(pending, db, level, input_fn=None):
                 stats["skipped"] += 1
         else:
             terms = ", ".join(sorted({m.term for m in result.matches}))
-            print(f"\n[{i+1}/{len(pending)}] conv {conv_short}... msg {result.message_id}:")
-            print(f"  matches: {terms}")
+            print("\n" + display(f"[{i+1}/{len(pending)}] conv {conv_short}... "
+                                 f"msg {result.message_id}:"))
+            print(display(f"  matches: {terms}"))
             choice = input_fn("  [r]edact  [s]kip  [q]uit\n> ").strip().lower()
             if choice == "r":
                 _apply_single(db, result, level)

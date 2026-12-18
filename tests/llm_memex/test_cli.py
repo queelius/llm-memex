@@ -1814,16 +1814,21 @@ class TestCLIDbResolution:
 
     def test_hostile_name_is_quoted_in_the_suggested_path(self, tmp_path, monkeypatch):
         """D13: the suggested ./NAME is shell-quoted, so pasting it runs no
-        part of the name."""
+        part of the name. D15: the line is then made terminal-safe (the
+        newline becomes U+FFFD), and the shown form is still one word."""
         import shlex
 
+        from llm_memex._display import display
+
         monkeypatch.chdir(tmp_path)
-        hostile = "x'; touch pwned; $(id)\nrm -rf ~"
+        hostile = "x'; touch pwned; $(id)\nrm -rf ~\x1b[2J"
         result = _run_cli([*_CLI_PREFIX, "show", "--db", hostile])
         assert result.returncode == 1
-        quoted = shlex.quote("./" + hostile)
-        assert f"such as {quoted} to create" in result.stderr
-        assert shlex.split(quoted) == ["./" + hostile]
+        shown = display(shlex.quote("./" + hostile))
+        assert f"such as {shown} to create" in result.stderr
+        assert shlex.split(shown) == [display("./" + hostile)]
+        assert "\x1b" not in result.stderr
+        assert result.stderr.count("\n") == 1
         assert sorted(p.name for p in tmp_path.iterdir()) == []
 
     def test_unknown_bare_name_errors_for_show_and_export(self, tmp_path, monkeypatch):
