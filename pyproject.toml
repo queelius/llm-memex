@@ -31,8 +31,9 @@ dependencies = [
     # FastMCP and uses its tool manager, so stay below the next major. 1.10
     # is the first release with what mcp.py uses (FuncMetadata.output_schema
     # and wrap_output, ToolManager.call_tool(convert_result=...), the
-    # low-level (content, structuredContent) result): checked against the
-    # 1.10.0 wheel's source on 2026-12-18; the suite runs on 1.28.
+    # low-level (content, structuredContent) result). Run, not just read:
+    # the MCP tests pass with the 1.10.0 wheel first on PYTHONPATH (newer
+    # dependencies) as of 2026-12-18; see CLAUDE.md. The suite runs on 1.28.
     "mcp>=1.10,<2",
     "pyyaml",
     # mcp.py imports pydantic.Field directly; the SDK brings pydantic too,

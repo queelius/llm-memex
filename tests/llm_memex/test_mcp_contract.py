@@ -144,7 +144,18 @@ class TestHygiene:
             capture_output=True, text=True, check=True)
         assert out.stdout.strip() == "False"
 
-    def test_stdio_end_to_end(self, tmp_path):
+    # The second run configures the root logger at INFO before the server
+    # exists, as importing mcp 1.10 does (mcp/client/session.py calls
+    # logging.basicConfig(level=INFO)); the SDK's own level setting is then
+    # a no-op, and only the server's explicit "mcp" logger level keeps the
+    # per-request lines off stderr.
+    @pytest.mark.parametrize("args", [
+        ["-m", "llm_memex", "mcp"],
+        ["-c", "import logging, sys; logging.basicConfig(level=logging.INFO); "
+               "sys.argv = ['llm-memex', 'mcp']; "
+               "from llm_memex.cli import main; main()"],
+    ], ids=["plain", "root-logger-preconfigured"])
+    def test_stdio_end_to_end(self, tmp_path, args):
         """`llm-memex mcp` over real stdio, configured by MEMEX_CONFIG."""
         import os
         import sys
@@ -158,7 +169,7 @@ class TestHygiene:
         cfg = tmp_path / "config.yaml"
         cfg.write_text(f"primary: a\ndatabases:\n  a:\n    path: {tmp_path / 'a'}\n")
         env = dict(os.environ, MEMEX_CONFIG=str(cfg), HOME=str(tmp_path))
-        params = StdioServerParameters(command=sys.executable, args=["-m", "llm_memex", "mcp"], env=env)
+        params = StdioServerParameters(command=sys.executable, args=args, env=env)
 
         env.pop("FASTMCP_LOG_LEVEL", None)
         errlog = tmp_path / "stderr.log"

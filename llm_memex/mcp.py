@@ -377,8 +377,15 @@ def create_server(db=None, sql_write=False, registry=None, config=None):
         server_lifespan = _make_lifespan(config)
     else:
         server_lifespan = None
+    level = _log_level()
     mcp = _ArchiveServer(SERVER_NAME, instructions=INSTRUCTIONS,
-                         lifespan=server_lifespan, log_level=_log_level())
+                         lifespan=server_lifespan, log_level=level)
+    # The SDK applies log_level only through logging.basicConfig, which does
+    # nothing once the root logger has a handler. mcp 1.10 configures it on
+    # import (mcp/client/session.py: basicConfig(level=INFO)), so its
+    # per-request INFO lines would reach stderr (D7). Set the SDK's own
+    # logger as well, which holds whichever SDK version is installed.
+    logging.getLogger("mcp").setLevel(level)
     # serverInfo.version is the package's, not the SDK's (contract C19).
     mcp._mcp_server.version = _package_version()
     mcp._test_db = db
