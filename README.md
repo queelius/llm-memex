@@ -196,7 +196,7 @@ All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) t
 
 Read tools:
 
-- `get_schema`: tables (FTS shadow and legacy tables left out) with DDL and columns, each with its time zone (`utc-naive`, `local-naive` or `utc`), soft-delete and change-cursor marks, and what it means. Read it before writing SQL.
+- `get_schema`: tables (FTS shadow and legacy tables left out) with DDL and columns, each with its time zone (`utc-naive`, `local-naive` or `utc`), soft-delete and change-cursor marks, and what it means. Times llm-memex sets itself (flags, notes, enrichments, import times) are `utc-naive` once `schema_version.utc_since` records when a version that writes UTC first opened the database, and the note quotes that time; note times are always read as UTC. Read it before writing SQL.
 - `get_record(uri)`: one record by URI, archived ones included. It looks in every configured database in order, full-fidelity copies (`<name>_full`) before their indexes, unless the config sets `resolve_order` or the call passes `db`; `db` and `also_in` say where it was found. A `#msg=` or `#msg-a-b` fragment is echoed and adds a `segment` (at most 50 messages). Missing: `{"status": "not_found", "uri"}`.
 - `get_record_kinds`: `conversation` and `marginalia` (with `updated_column` for notes), for the federation.
 - `execute_sql(sql, params, limit)`: one read-only statement on a separate read-only connection. Returns `{columns, rows, row_count, truncated, reason}`: 500 rows by default, at most 5000, 256 KiB, 5 s (a `sql_limits` mapping in the config changes these). BLOBs come back as `{"$blob": <length>}`. Writes, `ATTACH`, setting PRAGMAs and `PRAGMA database_list` are refused.

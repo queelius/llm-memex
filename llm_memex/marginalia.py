@@ -46,6 +46,10 @@ from llm_memex.db import Database
 
 ARCHIVE = "llm-memex"
 KIND = "marginalia"
+# How this module writes and reads notes.created_at and updated_at (the
+# legacy naive form, in UTC); get_schema reports it as their tz, and
+# list_marginalia converts a caller's `since` with it.
+TIME_TZ = "utc-naive"
 
 log = logging.getLogger("llm_memex.marginalia")
 

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from llm_memex import read, records, schema_info
+from llm_memex import marginalia, read, records, schema_info
 from llm_memex.db import Database
 from llm_memex.models import Conversation, Message, text_block
 
@@ -163,5 +163,47 @@ class TestSchemaInfo:
                         continue
                     names = {c["name"] for c in described[table]["columns"]}
                     assert column in names, (table, column)
+            for table, column in schema_info._SET_TIMES:
+                assert column in {c["name"] for c in described[table]["columns"]}
+        finally:
+            d.close()
+
+    def test_times_llm_memex_sets_follow_utc_since(self, tmp_path):
+        """llmB-5: get_schema gives the zone the server writes and compares
+        in. Notes are UTC (marginalia.TIME_TZ, which list_marginalia converts
+        `since` with); other set times are UTC once schema_version.utc_since
+        says a UTC-writing version opened the database, local before."""
+        d = Database(str(tmp_path / "s"))
+        try:
+            columns = {r["name"] for r in d.execute_sql(
+                "SELECT name FROM pragma_table_info('schema_version')")}
+            if "utc_since" not in columns:  # track llm-A adds it on open
+                d.execute_sql("ALTER TABLE schema_version ADD COLUMN utc_since TEXT")
+            d.execute_sql("UPDATE schema_version SET utc_since = NULL")
+
+            def cols(table):
+                return {c["name"]: c for c in schema_info.describe(d)["tables"][table]["columns"]}
+
+            notes, conv = cols("notes"), cols("conversations")
+            assert notes["updated_at"]["tz"] == marginalia.TIME_TZ == "utc-naive"
+            assert notes["updated_at"]["change_cursor"] is True
+            assert notes["created_at"]["tz"] == "utc-naive"
+            assert conv["starred_at"]["tz"] == "local-naive"
+            assert cols("provenance")["imported_at"]["tz"] == "local-naive"
+            assert "local time" in conv["updated_at"]["note"]
+            # Times the source gave are UTC either way.
+            assert conv["created_at"]["tz"] == cols("messages")["created_at"]["tz"] == "utc-naive"
+
+            since = "2026-12-18T03:00:00.000000Z"
+            d.execute_sql("UPDATE schema_version SET utc_since = ?", (since,))
+            notes, conv = cols("notes"), cols("conversations")
+            for table, column in schema_info._SET_TIMES:
+                described = cols(table)[column]
+                assert described["tz"] == "utc-naive", (table, column)
+                assert since in described["note"], (table, column)
+            assert conv["archived_at"]["soft_delete"] is True
+            assert conv["archived_at"]["note"].startswith("NULL = no")
+            assert f"UTC since {since}" in conv["updated_at"]["note"]
+            assert "{" not in conv["updated_at"]["note"]
         finally:
             d.close()

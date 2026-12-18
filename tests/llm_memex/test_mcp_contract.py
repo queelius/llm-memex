@@ -921,6 +921,32 @@ class TestMarginalia:
         assert one(server, "list_marginalia", {"since": "2999-01-01"})["marginalia"] == []
         assert fails(server, "list_marginalia", {"since": "last week"})
 
+    def test_since_compares_in_the_zone_get_schema_gives(self, db, monkeypatch):
+        """llmB-5: in a UTC-6 zone, a note edited just now is after a time a
+        minute ago and before a time a minute ahead, both given in UTC, and
+        get_schema says the column is UTC."""
+        import time
+        from datetime import timezone
+        monkeypatch.setenv("TZ", "America/Chicago")
+        time.tzset()
+        try:
+            server = create_server(db=db)
+            note = one(server, "add_marginalia",
+                       {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
+            one(server, "update_marginalia", {"id_or_uri": note["uri"], "body": "edited"})
+            now = datetime.now(timezone.utc)
+            iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+            ago = one(server, "list_marginalia", {"since": iso(now - timedelta(minutes=1))})
+            assert [n["id"] for n in ago["marginalia"]] == [note["id"]]
+            ahead = one(server, "list_marginalia", {"since": iso(now + timedelta(minutes=1))})
+            assert ahead["marginalia"] == []
+            notes = {c["name"]: c for c in
+                     one(server, "get_schema")["tables"]["notes"]["columns"]}
+            assert notes["updated_at"]["tz"] == "utc-naive"
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+
 
 class TestArchiveRecord:
     def test_conversation_soft_delete(self, db):

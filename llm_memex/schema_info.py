@@ -12,8 +12,10 @@ and tables older schemas had and this code no longer writes (``edges``,
 """
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Dict, List, Optional
 
+from llm_memex import marginalia
 from llm_memex.db import Database
 
 _FTS_SHADOW_SUFFIXES = ("_data", "_idx", "_content", "_docsize", "_config")
@@ -30,6 +32,17 @@ _SOURCE_UTC = (
 _LOCAL = "set by llm-memex in local time, without an offset (legacy form)"
 _FLAG = "NULL = no; a time = yes, and when it was set"
 
+# Times llm-memex sets itself, in the legacy naive form. Their zone depends on
+# the database (see _set_time): a version that writes UTC stamps
+# schema_version.utc_since (C17 form) the first time it opens a database for
+# writing; values set before that instant are local time, never converted on
+# open. Their notes in COLUMN_NOTES leave the zone out; describe() adds it.
+_SET_TIMES = frozenset({
+    ("conversations", "starred_at"), ("conversations", "pinned_at"),
+    ("conversations", "archived_at"), ("enrichments", "created_at"),
+    ("provenance", "imported_at"), ("notes", "created_at"), ("notes", "updated_at"),
+})
+
 COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
     "conversations": {
         "id": {"note": "llm-memex://conversation/<id>; the platform's conversation or session id"},
@@ -40,17 +53,17 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
             "tz": "utc-naive",
             "note": ("the source's last activity, UTC without an offset. Edits "
                      "through update_conversations and append_message also set "
-                     "it, in local time (legacy; mixed). Not a change cursor"),
+                     "it ({edit_zone}). Not a change cursor"),
         },
         "modified_at": {"tz": "utc", "change_cursor": True,
                         "note": "last local change (import, edit, archive, restore)"},
-        "starred_at": {"tz": "local-naive", "note": f"{_FLAG}; {_LOCAL}"},
-        "pinned_at": {"tz": "local-naive", "note": f"{_FLAG}; {_LOCAL}"},
+        "starred_at": {"note": _FLAG},
+        "pinned_at": {"note": _FLAG},
         "archived_at": {
-            "tz": "local-naive", "soft_delete": True,
-            "note": (f"{_FLAG}; {_LOCAL}. Archived conversations stay visible "
-                     "in local reads (filter with archived_at IS NULL) and are "
-                     "left out of published exports"),
+            "soft_delete": True,
+            "note": (f"{_FLAG}. Archived conversations stay visible in local "
+                     "reads (filter with archived_at IS NULL) and are left out "
+                     "of published exports"),
         },
         "parent_conversation_id": {"note": "the conversation this one was spawned from (subagents, forks)"},
         "sensitive": {"note": "1 = kept out of published exports"},
@@ -70,12 +83,12 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
     "enrichments": {
         "type": {"note": "summary, topic, importance or excerpt"},
         "source": {"note": "user, claude or heuristic"},
-        "created_at": {"tz": "local-naive", "note": _LOCAL},
+        "created_at": {"note": "when the enrichment was added"},
     },
     "provenance": {
         "source_type": {"note": "the importer that wrote the conversation (e.g. claude_code_full)"},
         "source_file": {"note": "absolute path of the imported file on this host"},
-        "imported_at": {"tz": "local-naive", "note": _LOCAL},
+        "imported_at": {"note": "when the conversation was last imported"},
         "importer_version": {"note": "<importer>@<IMPORTER_REVISION>"},
         "source_format": {"note": "the on-disk layout the importer read, e.g. codex-rollout/2"},
     },
@@ -89,9 +102,9 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
         "anchor_start": {"note": "character offset into the message text"},
         "anchor_end": {"note": "character offset into the message text"},
         "parent_note_id": {"note": "the note this one replies to"},
-        "created_at": {"tz": "local-naive", "note": _LOCAL},
-        "updated_at": {"tz": "local-naive", "change_cursor": True,
-                       "note": f"bumped on edit, archive and restore; {_LOCAL}"},
+        "created_at": {"note": "when the note was written"},
+        "updated_at": {"change_cursor": True,
+                       "note": "bumped on edit, archive and restore"},
         "archived_at": {"tz": "utc", "soft_delete": True,
                         "note": "NULL = active. Written as YYYY-MM-DDTHH:MM:SS.ffffffZ"},
     },
@@ -123,6 +136,33 @@ TIPS = [
 ]
 
 
+def utc_since(database: Database) -> Optional[str]:
+    """``schema_version.utc_since``: when a version that writes UTC first
+    opened this database for writing (C17 form), or None."""
+    try:
+        columns = {r["name"] for r in database.execute_sql(
+            "SELECT name FROM pragma_table_info('schema_version')")}
+        if "utc_since" not in columns:
+            return None
+        rows = database.execute_sql("SELECT MIN(utc_since) AS since FROM schema_version")
+    except sqlite3.Error:
+        return None
+    return rows[0]["since"] if rows else None
+
+
+def _set_time(table: str, since: Optional[str]) -> Dict[str, str]:
+    """``tz`` and the zone sentence for a time llm-memex sets (``_SET_TIMES``)."""
+    if since:
+        return {"tz": "utc-naive",
+                "zone": (f"set by llm-memex in UTC without an offset since {since}; "
+                         "values set before then are local time (not converted)")}
+    if table == "notes":
+        return {"tz": marginalia.TIME_TZ,
+                "zone": ("set by llm-memex in UTC without an offset; notes older "
+                         "versions wrote hold local time (not converted)")}
+    return {"tz": "local-naive", "zone": _LOCAL}
+
+
 def _shadow_names(fts_tables: List[str]) -> set:
     return {f"{t}{suffix}" for t in fts_tables for suffix in _FTS_SHADOW_SUFFIXES}
 
@@ -141,6 +181,9 @@ def describe(database: Database, record_kinds: Optional[Dict[str, str]] = None) 
     for o in objects:
         if o["type"] == "index":
             indexes.setdefault(o["tbl_name"], []).append(o["sql"])
+    since = utc_since(database)
+    edit_zone = (f"UTC since {since}, local time before" if since
+                 else "in local time (legacy; mixed)")
     tables: Dict[str, Any] = {}
     for o in objects:
         name = o["name"]
@@ -166,6 +209,13 @@ def describe(database: Database, record_kinds: Optional[Dict[str, str]] = None) 
                     "notnull": bool(col["notnull"]), "pk": bool(col["pk"]),
                 }
                 column.update(notes.get(col["name"], {}))
+                if (name, col["name"]) in _SET_TIMES:
+                    zone = _set_time(name, since)
+                    column["tz"] = zone["tz"]
+                    column["note"] = "; ".join(
+                        part for part in (column.get("note"), zone["zone"]) if part)
+                elif "{edit_zone}" in column.get("note", ""):
+                    column["note"] = column["note"].replace("{edit_zone}", edit_zone)
                 columns.append(column)
             entry["columns"] = columns
             if name in indexes:

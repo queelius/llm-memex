@@ -7,10 +7,12 @@ stops at a deadline instead of freezing the server. Primary-key lookups use
 the database's own connection.
 
 Time columns are naive ``YYYY-MM-DD HH:MM:SS`` strings (see
-``schema_info``): importers store source times in UTC, while times
-llm-memex stamps itself (stars, notes, edits) are local. A time a caller
-passes is rewritten in the column's form by :func:`to_column_time` before any
-string comparison (contract C17).
+``schema_info``, which gives each column's zone): importers store source
+times in UTC. Times llm-memex stamps itself (stars, edits, notes) are UTC
+from the first writable open by a version that writes UTC
+(``schema_version.utc_since``) and local time before; notes' times are read
+as UTC. A time a caller passes is rewritten in the column's form by
+:func:`to_column_time` before any string comparison (contract C17).
 """
 from __future__ import annotations
 

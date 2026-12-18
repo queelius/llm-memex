@@ -900,7 +900,7 @@ def _register_read_tools(mcp: FastMCP):
         conversation_id = message_id = None
         if target_uri is not None:
             conversation_id, message_id = _parse_target(target_uri)
-        column_since = (_read_call(read.to_column_time, since, "utc-naive", "since")
+        column_since = (_read_call(read.to_column_time, since, marginalia.TIME_TZ, "since")
                         if since else None)
         wanted = offset + page + 1
         notes: list = []
