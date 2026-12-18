@@ -1,10 +1,14 @@
 """Export conversations as Markdown."""
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from llm_memex.exporters._snapshot import report_sensitive_kept
+from llm_memex.exporters._snapshot import SensitiveTally
 from llm_memex.models import Conversation, Message
 
 _FORK_TEXT_MAX = 60
+
+# The CLI hands this exporter its database instead of a list, and it reads
+# one conversation at a time, so the archive is never held in memory.
+READS_DATABASE = True
 
 
 def fresh_branches(conv: Conversation) -> Iterator[Tuple[int, Optional[Message], List[Message]]]:
@@ -34,60 +38,79 @@ def fork_line(parent: Optional[Message]) -> str:
     return f"*Continues after {parent.role} message {parent.id}: {shown}*"
 
 
-def export(conversations: List[Conversation], path: str, **kwargs) -> None:
-    """Export conversations to a Markdown file.
+def export(conversations: Iterable[Conversation], path: str, **kwargs) -> int:
+    """Export conversations to a Markdown file; return how many.
 
     Each conversation becomes a top-level heading with messages listed below.
     A branching conversation shows its first path whole; each later branch
     follows a horizontal rule, under "## Branch N" with the message it forks
-    from, and shows only the messages no earlier branch showed.
+    from, and shows only the messages no earlier branch showed. Written one
+    conversation at a time.
+
+    With no *conversations* but a ``db`` and ``db_path`` (how the CLI calls
+    a ``READS_DATABASE`` exporter), the conversations are read from the
+    database one at a time, archived ones only with ``include_archived``.
 
     Parameters
     ----------
     include_notes : bool
         Include notes as blockquotes (default True).
     include_archived : bool
-        Include archived notes too (default False).
+        Include archived conversations (database mode) and archived notes
+        (default False).
     db : Database | None
-        Database instance for querying notes.
+        Database instance for reading conversations and notes.
     """
     include_notes = kwargs.get("include_notes", True)
     # Archived notes stay out unless asked for, like archived conversations.
     include_archived = kwargs.get("include_archived", False)
-    conversations = list(conversations)
-    report_sensitive_kept(conversations, "markdown")
     db = kwargs.get("db")
-
-    lines: List[str] = []
-    for conv in conversations:
-        lines.append(f"# {conv.title or conv.id}\n")
-        if conv.source:
-            lines.append(f"*Source: {conv.source}*\n")
-
-        # Conversation-level notes
-        conv_notes: List[Dict] = []
-        msg_notes: Dict[str, List[Dict]] = {}
-        if include_notes and db:
-            all_notes = db.get_notes(conversation_id=conv.id,
-                                     include_archived=include_archived)
-            for note in all_notes:
-                if note["target_kind"] == "conversation":
-                    conv_notes.append(note)
-                elif note["target_kind"] == "message" and note["message_id"]:
-                    msg_notes.setdefault(note["message_id"], []).append(note)
-
-        for note in conv_notes:
-            lines.append(f"> **Note:** {note['text']}\n")
-
-        for branch, (_index, parent, fresh) in enumerate(fresh_branches(conv), start=1):
-            if branch > 1:
-                lines.append(f"## Branch {branch}\n")
-                lines.append(fork_line(parent) + "\n")
-            for msg in fresh:
-                text = msg.get_content_md()
-                lines.append(f"**{msg.role}**: {text}\n")
-                for note in msg_notes.get(msg.id, []):
-                    lines.append(f"> **Note:** {note['text']}\n")
-            lines.append("---\n")
+    if not conversations and db is not None and kwargs.get("db_path") is not None:
+        from llm_memex.exporters.arkiv_export import iter_conversations
+        conversations = iter_conversations(db, include_archived=include_archived)
+    tally = SensitiveTally()
+    count = 0
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        for conv in tally.watch(conversations):
+            lines = _conversation_lines(conv, db, include_notes, include_archived)
+            # Every line is joined to the next by one more newline, across
+            # conversations too.
+            f.write(("\n" if count else "") + "\n".join(lines))
+            count += 1
+    tally.report("markdown")
+    return count
+
+
+def _conversation_lines(conv: Conversation, db: Any, include_notes: bool,
+                        include_archived: bool) -> List[str]:
+    """The Markdown lines of one conversation (each ends with a newline)."""
+    lines: List[str] = [f"# {conv.title or conv.id}\n"]
+    if conv.source:
+        lines.append(f"*Source: {conv.source}*\n")
+
+    # Conversation-level notes
+    conv_notes: List[Dict] = []
+    msg_notes: Dict[str, List[Dict]] = {}
+    if include_notes and db:
+        all_notes = db.get_notes(conversation_id=conv.id,
+                                 include_archived=include_archived)
+        for note in all_notes:
+            if note["target_kind"] == "conversation":
+                conv_notes.append(note)
+            elif note["target_kind"] == "message" and note["message_id"]:
+                msg_notes.setdefault(note["message_id"], []).append(note)
+
+    for note in conv_notes:
+        lines.append(f"> **Note:** {note['text']}\n")
+
+    for branch, (_index, parent, fresh) in enumerate(fresh_branches(conv), start=1):
+        if branch > 1:
+            lines.append(f"## Branch {branch}\n")
+            lines.append(fork_line(parent) + "\n")
+        for msg in fresh:
+            text = msg.get_content_md()
+            lines.append(f"**{msg.role}**: {text}\n")
+            for note in msg_notes.get(msg.id, []):
+                lines.append(f"> **Note:** {note['text']}\n")
+        lines.append("---\n")
+    return lines

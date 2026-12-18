@@ -459,3 +459,80 @@ class TestArchivedNotesInExports:
             assert [n["text"] for n in active] == ["KEPT-NOTE"]
         finally:
             db.close()
+
+
+class TestStreamedJsonAndMarkdown:
+    """llm-B:s2: json and markdown read the database one conversation at a
+    time (READS_DATABASE), and write what the list-building versions wrote."""
+
+    def _db(self, tmp_path):
+        from llm_memex.db import Database
+
+        db = Database(str(tmp_path / "db"))
+        for i in range(3):
+            conv = _make_conv(f"c{i}", f"Chat {i} \u00e9")
+            db.save_conversation(conv)
+        db.add_note(conversation_id="c1", message_id="m1", text="a note")
+        db.update_conversation("c2", archived=True)
+        return db
+
+    def test_json_bytes_are_those_of_json_dump(self, tmp_path):
+        db = self._db(tmp_path)
+        try:
+            convs = [db.load_conversation(f"c{i}") for i in range(3)]
+            for kwargs in ({}, {"db": db}):
+                out = tmp_path / "out.json"
+                assert json_export(convs, str(out), **kwargs) == 3
+                text = out.read_text()
+                assert text == json.dumps(json.loads(text), indent=2)
+            json_export([], str(tmp_path / "empty.json"))
+            assert (tmp_path / "empty.json").read_text() == "[]"
+        finally:
+            db.close()
+
+    @pytest.mark.parametrize("module", ["markdown", "json_export"])
+    def test_database_mode_matches_the_list_in_cli_order(self, tmp_path, module):
+        import importlib
+
+        from llm_memex.exporters.arkiv_export import iter_conversations
+
+        exporter = importlib.import_module(f"llm_memex.exporters.{module}")
+        assert exporter.READS_DATABASE is True
+        db = self._db(tmp_path)
+        try:
+            listed = list(iter_conversations(db, include_archived=False))
+            assert [c.id for c in listed] and "c2" not in {c.id for c in listed}
+            exporter.export(listed, str(tmp_path / "list"), db=db)
+            n = exporter.export([], str(tmp_path / "from-db"), db=db, db_path=db.db_path)
+            assert n == len(listed)
+            assert (tmp_path / "list").read_bytes() == (tmp_path / "from-db").read_bytes()
+            n_all = exporter.export([], str(tmp_path / "all"), db=db, db_path=db.db_path,
+                                    include_archived=True)
+            assert n_all == 3
+        finally:
+            db.close()
+
+    def test_markdown_separates_conversations_as_before(self, tmp_path):
+        out = tmp_path / "out.md"
+        md_export([_make_conv("a", "A"), _make_conv("b", "B")], str(out))
+        assert out.read_text() == (
+            "# A\n\n*Source: test*\n\n**user**: hello\n\n**assistant**: hi there\n\n---\n"
+            "\n# B\n\n*Source: test*\n\n**user**: hello\n\n**assistant**: hi there\n\n---\n"
+        )
+
+    def test_cli_export_streams_and_counts(self, tmp_path, monkeypatch, capsys):
+        import sys
+
+        import llm_memex.cli
+
+        db = self._db(tmp_path)
+        db.close()
+        for fmt, name in (("json", "out.json"), ("markdown", "out.md")):
+            monkeypatch.setattr(sys, "argv", [
+                "llm-memex", "export", str(tmp_path / name), "--format", fmt,
+                "--db", str(tmp_path / "db")])
+            llm_memex.cli.main()
+            assert "Exported 2 conversation(s)" in capsys.readouterr().out
+        exported = json.loads((tmp_path / "out.json").read_text())
+        assert sorted(c["id"] for c in exported) == ["c0", "c1"]  # c2 is archived
+        assert (tmp_path / "out.md").read_text().count("\n---\n") == 2

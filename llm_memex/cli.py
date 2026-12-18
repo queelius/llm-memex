@@ -870,13 +870,11 @@ def _cmd_export(args):
             print(f"Exported {count} conversation(s) to {args.output}")
             return
 
-        # Load conversations in chunks to avoid memory exhaustion.
+        # An exporter that takes a list (every built-in one reads the
+        # database itself; this is for user exporters in ~/.memex/exporters).
         # Privacy contract: soft-deleted (archived) conversations must not
-        # travel in a published bundle by default. Filtering at this shared
-        # load step protects every record-emitting exporter (arkiv, json,
-        # markdown) at once. (The HTML exporter additionally strips archived
-        # rows from its DB copy.) Pass archived=False unless the caller opts
-        # in with --include-archived.
+        # travel in a bundle by default, so archived=False unless the caller
+        # opts in with --include-archived.
         query_archived = None if include_archived else False
         convs = []
         cursor = None
