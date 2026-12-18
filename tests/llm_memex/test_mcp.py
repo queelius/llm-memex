@@ -12,7 +12,7 @@ import pytest
 
 from llm_memex.db import Database
 from llm_memex.models import Conversation, Message, text_block
-from llm_memex.mcp import create_server, _conv_metadata
+from llm_memex.mcp import ToolError, create_server, _conv_metadata
 
 
 def _get_tool_fn(server, name):
@@ -75,14 +75,23 @@ class TestCreateServer:
         server = create_server(db=db)
         assert server._test_db is db
 
-    def test_server_has_seven_tools(self, db):
+    def test_server_tool_set(self, db):
         server = create_server(db=db)
         tool_names = [t.name for t in server._tool_manager._tools.values()]
         assert sorted(tool_names) == sorted([
-            "execute_sql", "get_conversation", "get_conversations",
-            "update_conversations", "append_message", "add_note",
-            "get_record_kinds",
+            "get_record_kinds", "get_schema", "get_record", "execute_sql",
+            "search", "get_context", "list_conversations", "get_conversation",
+            "get_conversations", "list_marginalia", "get_stats",
+            "get_import_status", "update_conversations", "append_message",
+            "add_marginalia", "add_note", "update_marginalia",
+            "archive_record", "restore_record",
         ])
+
+    def test_sql_write_adds_a_separate_write_tool(self, db):
+        """Writes never go through execute_sql (contract C12): sql_write
+        registers execute_sql_write instead."""
+        assert "execute_sql_write" not in create_server(db=db)._tool_manager._tools
+        assert "execute_sql_write" in create_server(db=db, sql_write=True)._tool_manager._tools
 
 
 class TestRecordKinds:
@@ -90,12 +99,15 @@ class TestRecordKinds:
         """Every declared kind's table/id column exists, and the record tool
         resolves a real row of it."""
         server = create_server(db=db)
+        db.add_note(conversation_id="c1", text="n")
         kinds = _get_tool_fn(server, "get_record_kinds")()["kinds"]
-        assert [k["kind"] for k in kinds] == ["conversation"]
+        assert [k["kind"] for k in kinds] == ["conversation", "marginalia"]
         for k in kinds:
             rows = db.execute_sql(f'SELECT `{k["id_column"]}` AS id FROM `{k["table"]}` LIMIT 1')
-            got = _get_tool_fn(server, "get_conversation")(id=rows[0]["id"])
+            got = _get_tool_fn(server, "get_record")(uri=f"llm-memex://{k['kind']}/{rows[0]['id']}")
             assert got["id"] == rows[0]["id"]
+            # C1: every declared record table has archived_at.
+            db.execute_sql(f'SELECT archived_at FROM `{k["table"]}` LIMIT 1')
 
     def test_server_has_two_resources(self, db):
         server = create_server(db=db)
@@ -297,7 +309,7 @@ class TestUpdateConversationsEnrichments:
 
     def test_enrichment_validation_invalid_type(self, db):
         """Invalid enrichment type raises ToolError."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=db, sql_write=True)
         tool_fn = _get_tool_fn(server, "update_conversations")
         with pytest.raises(ToolError, match="Invalid enrichment type"):
@@ -310,7 +322,7 @@ class TestUpdateConversationsEnrichments:
 
     def test_enrichment_validation_invalid_source(self, db):
         """Invalid enrichment source raises ToolError."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=db, sql_write=True)
         tool_fn = _get_tool_fn(server, "update_conversations")
         with pytest.raises(ToolError, match="Invalid enrichment source"):
@@ -323,7 +335,7 @@ class TestUpdateConversationsEnrichments:
 
     def test_enrichment_validation_confidence_range(self, db):
         """Confidence outside 0.0-1.0 raises ToolError."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=db, sql_write=True)
         tool_fn = _get_tool_fn(server, "update_conversations")
         with pytest.raises(ToolError, match="Confidence must be"):
@@ -353,7 +365,7 @@ class TestUpdateConversationsEnrichments:
 
     def test_remove_enrichments_missing_keys(self, db):
         """remove_enrichments with missing type/value raises ToolError."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=db, sql_write=True)
         tool_fn = _get_tool_fn(server, "update_conversations")
         with pytest.raises(ToolError, match="must have 'type' and 'value'"):
@@ -361,7 +373,7 @@ class TestUpdateConversationsEnrichments:
 
     def test_add_enrichments_missing_value(self, db):
         """add_enrichments with missing value raises ToolError."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=db, sql_write=True)
         tool_fn = _get_tool_fn(server, "update_conversations")
         with pytest.raises(ToolError, match="non-empty 'value'"):
@@ -450,7 +462,7 @@ class TestGetConversations:
         assert len(result) == 1
 
     def test_requires_filter(self, multi_db):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         server = create_server(db=multi_db)
         fn = _get_tool_fn(server, "get_conversations")
         with pytest.raises(ToolError, match="filter"):
@@ -650,7 +662,7 @@ class TestSqlSecurity:
 
     def test_append_message_denied_on_readonly(self, db, tmp_db_path):
         """append_message must refuse cleanly on a readonly DB, like the other write tools (MCP-4)."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         ro = Database(tmp_db_path, readonly=True)
         server = create_server(db=ro, sql_write=False)
         fn = _get_tool_fn(server, "append_message")
@@ -688,20 +700,28 @@ class TestSqlWriteDecoupling:
     def test_raw_sql_reads_see_structured_writes(self, db):
         server = create_server(db=db, sql_write=False)
         _get_tool_fn(server, "update_conversations")(ids=["c1"], title="Fresh")
-        rows = _get_tool_fn(server, "execute_sql")(sql="SELECT title FROM conversations")
+        rows = _get_tool_fn(server, "execute_sql")(sql="SELECT title FROM conversations")["rows"]
         assert rows[0]["title"] == "Fresh"
 
     def test_raw_sql_cannot_change_main_connection_state(self, db):
         """Agent SQL runs on its own connection, so a PRAGMA it sets cannot
         weaken the connection the structured writes use."""
-        server = create_server(db=db, sql_write=False)
-        _get_tool_fn(server, "execute_sql")(sql="PRAGMA foreign_keys=OFF")
+        server = create_server(db=db, sql_write=True)
+        # execute_sql refuses a PRAGMA that sets anything (contract C12).
+        with pytest.raises(ToolError, match="not authorized"):
+            _get_tool_fn(server, "execute_sql")(sql="PRAGMA foreign_keys=OFF")
+        _get_tool_fn(server, "execute_sql_write")(sql="PRAGMA foreign_keys=OFF")
         assert db.conn.execute("PRAGMA foreign_keys").fetchone()["foreign_keys"] == 1
 
     def test_sql_write_enables_raw_writes(self, db):
         server = create_server(db=db, sql_write=True)
-        _get_tool_fn(server, "execute_sql")(sql="UPDATE conversations SET title='W' WHERE id='c1'")
+        result = _get_tool_fn(server, "execute_sql_write")(
+            sql="UPDATE conversations SET title='W' WHERE id='c1'")
+        assert result["changes"] == 1
         assert db.execute_sql("SELECT title FROM conversations")[0]["title"] == "W"
+        # execute_sql itself stays read-only even with sql_write on.
+        with pytest.raises(ToolError):
+            _get_tool_fn(server, "execute_sql")(sql="UPDATE conversations SET title='X'")
 
     def test_registry_opens_writable_unless_configured_readonly(self, tmp_path):
         from llm_memex.config import DatabaseRegistry
@@ -750,22 +770,26 @@ class TestSqlBoundsAndContract:
         assert ids[0] == "c1000"
 
     def test_execute_sql_caps_huge_result(self, db):
-        """execute_sql must not materialize an unbounded result set; a query
-        exceeding the row cap is rejected with guidance (MCP-5)."""
-        from fastmcp.exceptions import ToolError
+        """execute_sql never materializes an unbounded result: it returns the
+        first page, marked truncated (contract C12; MCP-5)."""
         server = create_server(db=db, sql_write=False)
         fn = _get_tool_fn(server, "execute_sql")
         huge = ("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL "
                 "SELECT n+1 FROM r WHERE n < 20000) SELECT n FROM r")
-        with pytest.raises(ToolError):
-            fn(sql=huge)
-        # a small query still works
-        assert fn(sql="SELECT 1 AS x")[0]["x"] == 1
+        page = fn(sql=huge)
+        assert page["row_count"] == 500 and page["truncated"] is True
+        assert page["reason"] == "row_limit"
+        assert fn(sql=huge, limit=10**9)["row_count"] == 5000
+        assert fn(sql=huge, limit=-5)["row_count"] == 1
+        # a small query is whole
+        assert fn(sql="SELECT 1 AS x") == {
+            "columns": ["x"], "rows": [{"x": 1}], "row_count": 1,
+            "truncated": False, "reason": None}
 
     def test_unknown_db_name_raises_tool_error(self, monkeypatch):
         """An unknown db name must surface as a clean ToolError, not a raw
         ValueError, across the tools (ARCH-3)."""
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         from llm_memex import mcp as mcp_mod
 
         class FakeReg:
@@ -848,7 +872,7 @@ class TestGetConversationsBounds:
         assert content == [{"type": "text", "text": "hi 249"}]
 
     def test_negative_offset_is_an_error(self, many_db):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         with pytest.raises(ToolError, match="offset"):
             self._fn(many_db)(tag="bulk", offset=-5)
 
@@ -924,7 +948,7 @@ class TestGetConversationsBounds:
         assert page == {"conversations": [], "has_more": False, "next_offset": None}
 
     def test_sql_errors_are_scrubbed(self, multi_db, monkeypatch):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
 
         def boom(*a, **k):
             raise sqlite3.OperationalError("unable to open /home/someone/private/x.db")
@@ -942,13 +966,13 @@ class TestGetConversationValidation:
         return _get_tool_fn(create_server(db=d), "get_conversation")
 
     def test_unknown_format_is_an_error(self, db):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         with pytest.raises(ToolError, match="Unknown format"):
             self._fn(db)(id="c1", format="html")
 
     @pytest.mark.parametrize("kwargs", [{"offset": -1}, {"limit": -1}])
     def test_negative_offset_or_limit_is_an_error(self, db, kwargs):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         with pytest.raises(ToolError, match="0 or more"):
             self._fn(db)(id="c1", path_index=0, **kwargs)
 
@@ -962,14 +986,14 @@ class TestAppendMessageValidation:
         return _get_tool_fn(create_server(db=d), "append_message")
 
     def test_unknown_role_is_an_error(self, db):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         with pytest.raises(ToolError, match="Unknown role"):
             self._fn(db)(conversation_id="c1", role="wizard",
                          content=[text_block("x")], parent_message_id="m2")
 
     @pytest.mark.parametrize("content", [[], [{"text": "no type"}], [{"type": ""}], ["str"]])
     def test_blocks_need_a_type(self, db, content):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         with pytest.raises(ToolError, match="type"):
             self._fn(db)(conversation_id="c1", role="user", content=content,
                          parent_message_id="m2")
@@ -978,7 +1002,7 @@ class TestAppendMessageValidation:
 
 class TestAddNoteValidation:
     def test_missing_conversation_is_a_clear_error(self, db):
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         fn = _get_tool_fn(create_server(db=db), "add_note")
         with pytest.raises(ToolError, match="Conversation not found"):
             fn(conversation_id="nope", text="x")
@@ -988,7 +1012,7 @@ class TestExecuteSqlBlobs:
     def test_blob_values_are_encoded(self, db):
         """llm-B17: a BLOB in the result crashed the response serializer."""
         fn = _get_tool_fn(create_server(db=db), "execute_sql")
-        rows = fn(sql="SELECT x'fffe' AS b, randomblob(4) AS r, 1 AS n")
+        rows = fn(sql="SELECT x'fffe' AS b, randomblob(4) AS r, 1 AS n")["rows"]
         assert rows == [{"b": {"$blob": 2}, "r": {"$blob": 4}, "n": 1}]
         json.dumps(rows)
 
@@ -999,39 +1023,37 @@ _RUNAWAY = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
 class TestExecuteSqlBounds:
     """llm-B11: a runaway query froze every tool (the audit's runaway.py: a
     recursive CTE was still running when a 60 s timeout killed the
-    process), and nothing capped the bytes of a result."""
+    process), and nothing capped the bytes of a result. execute_sql now runs
+    through arkiv.kit's bounded runner (contract C12)."""
 
     @pytest.fixture
     def quick(self, monkeypatch):
         import llm_memex.mcp
-        monkeypatch.setattr(llm_memex.mcp, "_SQL_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr(llm_memex.mcp, "_SQL_DEADLINE_S", 0.3)
+        monkeypatch.setattr(llm_memex.mcp, "_SQL_WRITE_TIMEOUT_SECONDS", 0.3)
 
     def test_runaway_query_is_stopped(self, multi_db, quick):
         import time
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
         start = time.monotonic()
-        with pytest.raises(ToolError, match="stopped after 0.3 s"):
+        with pytest.raises(ToolError, match="deadline"):
             fn(sql=_RUNAWAY + "SELECT count(*) FROM c")
         assert time.monotonic() - start < 10
-        # The connection is usable afterwards, with no deadline left on it.
-        assert fn(sql="SELECT COUNT(*) AS n FROM conversations") == [{"n": 3}]
+        # The server is usable afterwards.
+        assert fn(sql="SELECT COUNT(*) AS n FROM conversations")["rows"] == [{"n": 3}]
 
-    def test_runaway_during_fetch_is_stopped(self, multi_db, quick):
-        """Rows stream out while the deadline runs; a slow producer is cut too."""
-        from fastmcp.exceptions import ToolError
+    def test_runaway_during_fetch_returns_the_rows_so_far(self, multi_db, quick):
+        """Rows stream out while the deadline runs; an endless producer is cut
+        after the rows it already gave, marked reason=deadline."""
         fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
-        # The first row is instant (execute returns); the second runs away.
-        slow = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c "
-                "WHERE x < 10) SELECT x, CASE WHEN x > 1 THEN (SELECT count(*) FROM "
-                "(WITH RECURSIVE d(y) AS (SELECT 1 UNION ALL SELECT y+1 FROM d) "
-                "SELECT y FROM d LIMIT 1000000000)) END AS n FROM c")
-        with pytest.raises(ToolError, match="stopped after"):
-            fn(sql=slow)
+        page = fn(sql=_RUNAWAY + "SELECT x FROM c WHERE x < 100 OR x % 50000000 = 0", limit=500)
+        assert page["truncated"] is True and page["reason"] == "deadline"
+        assert page["rows"][0]["x"] == 1
 
     def test_runaway_write_is_stopped_and_rolled_back(self, multi_db, quick):
-        from fastmcp.exceptions import ToolError
-        fn = _get_tool_fn(create_server(db=multi_db, sql_write=True), "execute_sql")
+        from llm_memex.mcp import ToolError
+        fn = _get_tool_fn(create_server(db=multi_db, sql_write=True), "execute_sql_write")
         with pytest.raises(ToolError, match="stopped after"):
             fn(sql=_RUNAWAY + "INSERT INTO tags(conversation_id, tag) "
                               "SELECT 'c1', 'runaway-' || x FROM c")
@@ -1043,24 +1065,39 @@ class TestExecuteSqlBounds:
         assert multi_db.execute_sql(
             "SELECT COUNT(*) AS n FROM tags WHERE tag = 'after'") == [{"n": 1}]
 
-    def test_large_result_is_refused(self, multi_db, monkeypatch):
+    def test_large_result_is_cut_at_a_row_boundary(self, multi_db, monkeypatch):
         """A single row of group_concat(content) was 0.9 MB on a tiny DB."""
         import llm_memex.mcp
-        from fastmcp.exceptions import ToolError
-        monkeypatch.setattr(llm_memex.mcp, "_MAX_SQL_BYTES", 1000)
+        from llm_memex.mcp import ToolError
+        monkeypatch.setattr(llm_memex.mcp, "_SQL_MAX_BYTES", 1000)
         fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
-        with pytest.raises(ToolError, match="larger than 1000 bytes"):
+        with pytest.raises(ToolError, match="first row is larger"):
             fn(sql="SELECT replace(hex(zeroblob(1000)), '0', 'x') AS pad")
-        with pytest.raises(ToolError, match="larger than 1000 bytes"):
-            fn(sql=_RUNAWAY + "SELECT x, 'some text' AS t FROM c LIMIT 5000")
+        page = fn(sql=_RUNAWAY + "SELECT x, 'some text' AS t FROM c LIMIT 5000")
+        assert page["truncated"] is True and page["reason"] == "byte_limit"
+        assert 0 < page["row_count"] < 100
+        assert len(json.dumps(page["rows"], separators=(",", ":"))) <= 1000
         # Within the budget, the result is whole.
-        assert len(fn(sql="SELECT id FROM conversations")) == 3
+        assert fn(sql="SELECT id FROM conversations")["row_count"] == 3
 
     def test_default_budget_allows_a_full_page_of_ids(self, multi_db):
-        """The federation pages ids 500 at a time; 10,000 is the row cap."""
+        """The federation pages ids 500 at a time (its keyset LIMIT 500)."""
         fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
-        rows = fn(sql=_RUNAWAY + "SELECT printf('%036d', x) AS id FROM c LIMIT 10000")
-        assert len(rows) == 10000
+        page = fn(sql=_RUNAWAY + "SELECT printf('%036d', x) AS id FROM c LIMIT 500")
+        assert page["row_count"] == 500 and page["truncated"] is False
+
+    def test_bounds_are_server_configurable(self, multi_db, tmp_path):
+        from llm_memex.config import DatabaseRegistry
+        registry = DatabaseRegistry({
+            "primary": "a", "sql_limits": {"default_limit": 7, "max_limit": 9},
+            "databases": {"a": {"path": str(tmp_path / "a")}},
+        })
+        try:
+            fn = _get_tool_fn(create_server(registry=registry), "execute_sql")
+            assert fn(sql=_RUNAWAY + "SELECT x FROM c LIMIT 50")["row_count"] == 7
+            assert fn(sql=_RUNAWAY + "SELECT x FROM c LIMIT 50", limit=100)["row_count"] == 9
+        finally:
+            registry.close()
 
     def test_database_level_bounds(self, multi_db):
         from llm_memex.db import QueryLimitError
@@ -1077,21 +1114,37 @@ class TestToolAnnotations:
 
     EXPECTED = {
         "get_record_kinds": (True, False),
+        "get_schema": (True, False),
+        "get_record": (True, False),
         "execute_sql": (True, False),
+        "search": (True, False),
+        "get_context": (True, False),
+        "list_conversations": (True, False),
         "get_conversation": (True, False),
         "get_conversations": (True, False),
+        "list_marginalia": (True, False),
+        "get_stats": (True, False),
+        "get_import_status": (True, False),
         "update_conversations": (False, True),
         "append_message": (False, False),
+        "add_marginalia": (False, False),
         "add_note": (False, False),
+        "update_marginalia": (False, True),
+        "archive_record": (False, True),
+        "restore_record": (False, False),
+        "execute_sql_write": (False, True),
     }
 
     def test_hints(self, db):
-        server = create_server(db=db)
+        server = create_server(db=db, sql_write=True)
+        assert set(server._tool_manager._tools) == set(self.EXPECTED)
         for name, (read_only, destructive) in self.EXPECTED.items():
-            ann = server._tool_manager._tools[name].annotations
+            tool = server._tool_manager._tools[name]
+            ann = tool.annotations
             assert ann.readOnlyHint is read_only, name
             assert ann.destructiveHint is destructive, name
             assert ann.openWorldHint is False, name
+            assert tool.description and tool.description.strip(), name
 
 
 class TestInMemoryClient:
@@ -1099,11 +1152,14 @@ class TestInMemoryClient:
 
     @pytest.mark.asyncio
     async def test_blob_and_paging_round_trip(self, many_db):
-        from fastmcp import Client
+        from mcp.shared.memory import create_connected_server_and_client_session
 
-        async with Client(create_server(db=many_db)) as client:
+        server = create_server(db=many_db)
+        async with create_connected_server_and_client_session(server._mcp_server) as client:
             page = await client.call_tool("get_conversations", {"tag": "bulk", "limit": 3})
-            assert page.data["has_more"] is True
-            assert len(page.data["conversations"]) == 3
+            assert page.structuredContent["has_more"] is True
+            assert len(page.structuredContent["conversations"]) == 3
             blob = await client.call_tool("execute_sql", {"sql": "SELECT x'00' AS b"})
-            assert blob.structured_content["result"] == [{"b": {"$blob": 1}}]
+            assert blob.structuredContent["rows"] == [{"b": {"$blob": 1}}]
+            # The text block is the same object as compact JSON.
+            assert json.loads(blob.content[0].text) == blob.structuredContent

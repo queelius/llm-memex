@@ -428,7 +428,7 @@ class TestMCPAddNoteTool:
 
     def test_add_note_rejects_readonly(self, tmp_db_path):
         from llm_memex.mcp import create_server
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         db = self._setup_db(tmp_db_path)
         db.close()
         db = Database(tmp_db_path, readonly=True)
@@ -440,7 +440,7 @@ class TestMCPAddNoteTool:
 
     def test_enrichment_note_type_rejected(self, tmp_db_path):
         from llm_memex.mcp import create_server
-        from fastmcp.exceptions import ToolError
+        from llm_memex.mcp import ToolError
         db = self._setup_db(tmp_db_path)
         server = create_server(db=db, sql_write=True)
         update = _get_tool_fn(server, "update_conversations")

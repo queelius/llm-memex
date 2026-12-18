@@ -191,19 +191,34 @@ All CLI commands and MCP tools accept `--db <name>` (CLI) or `db=<name>` (MCP) t
 
 ## MCP Tools
 
-When running as an MCP server, llm-memex exposes 7 tools:
+`llm-memex mcp` serves the memex contract v2 surface over stdio (official MCP Python SDK). Records are `llm-memex://conversation/<id>` and `llm-memex://marginalia/<note id>`. A message is a position in its conversation, not a record: `#msg=<message id>` names one message, and `#msg-<a>-<b>` names messages a..b (1-based) of the default branch, the path every exporter shows.
 
-- `get_record_kinds`: The record kinds this archive resolves (`llm-memex://conversation/<id>`), for the memex federation.
-- `execute_sql`: Primary read interface. All queries via SQL (read-only by default). At most 10,000 rows and about 4 MB per result, and a query is stopped after 30 s; BLOB values come back as `{"$blob": <length>}`.
-- `get_conversation`: Tree-aware retrieval + export (metadata, messages along a path with `offset`/`limit`, `format` = `markdown` or `json`).
-- `get_conversations`: Bulk retrieval with filters (tag, source, model, search, ids, starred, pinned) and optional full messages. Returns a page, `{conversations, has_more, next_offset}`: `limit` defaults to the number of `ids` (else 20) and is clamped to 1..200 (1..20 with `include_messages`); pass `offset=next_offset` for the next page. With `include_messages`, each conversation carries at most 200 messages and 256 KiB of message content; `messages_truncated` marks a cut, and `get_conversation` reads the rest.
-- `update_conversations`: Modify properties, tags, and enrichments (bulk).
-- `append_message`: Add messages to conversation trees (role `user`, `assistant`, `system` or `tool`; content a list of typed blocks).
-- `add_note`: Annotate a message or conversation with a free-form text note.
+Read tools:
 
-Every tool carries `readOnlyHint`, `destructiveHint` and `openWorldHint` annotations, and errors never include host paths.
+- `get_schema`: tables (FTS shadow and legacy tables left out) with DDL and columns, each with its time zone (`utc-naive`, `local-naive` or `utc`), soft-delete and change-cursor marks, and what it means. Read it before writing SQL.
+- `get_record(uri)`: one record by URI, archived ones included. It looks in every configured database in order, full-fidelity copies (`<name>_full`) before their indexes, unless the config sets `resolve_order` or the call passes `db`; `db` and `also_in` say where it was found. A `#msg=` or `#msg-a-b` fragment is echoed and adds a `segment` (at most 50 messages). Missing: `{"status": "not_found", "uri"}`.
+- `get_record_kinds`: `conversation` and `marginalia` (with `updated_column` for notes), for the federation.
+- `execute_sql(sql, params, limit)`: one read-only statement on a separate read-only connection. Returns `{columns, rows, row_count, truncated, reason}`: 500 rows by default, at most 5000, 256 KiB, 5 s (a `sql_limits` mapping in the config changes these). BLOBs come back as `{"$blob": <length>}`. Writes, `ATTACH`, setting PRAGMAs and `PRAGMA database_list` are refused.
+- `search(query, ...)`: ranked message search (bm25) with snippets. Every word must match, each taken literally; if nothing does, the words are retried with OR and the result says `"fallback": "or"`. `raw_fts=true` passes FTS5 syntax through. Filters: conversation, role, source, date range, archived. Pages of at most 100 hits with `next_cursor`.
+- `get_context(uri)`: the messages before and after one message, as text with tool calls summarized.
+- `list_conversations(...)`: newest first, filtered by source, model, tag, title, words, flags, and created or updated date ranges; pages of at most 200 with `next_cursor`.
+- `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown or json.
+- `list_marginalia(target_uri, since, limit, offset)`: notes, oldest first, archived ones only with `include_archived`.
+- `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read.
 
-Resources: `llm-memex://schema` (DDL + query patterns), `llm-memex://databases` (multi-db discovery + stats).
+Write tools (refused on a database configured `readonly: true`):
+
+- `update_conversations`: titles, summaries, flags, tags, metadata and enrichments, in bulk.
+- `append_message`: add a message to a conversation tree.
+- `add_marginalia(target_uris, body)` and `update_marginalia(id_or_uri, body)`: notes on a conversation or one message (`#msg=`), replies through `parent_uri`.
+- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise use `llm-memex run note delete <id> --apply`. Conversations are never hard-deleted over MCP.
+- `execute_sql_write`: raw SQL that may write. It exists only when the config sets `sql_write: true` (or `MEMEX_SQL_WRITE=true`); `execute_sql` stays read-only either way.
+
+Deprecated aliases, kept for one release: `get_conversations` (use `list_conversations` or `search`; its `search` words are now ANDed literals, as in `search`) and `add_note` (use `add_marginalia`).
+
+Every tool states `readOnlyHint` and `destructiveHint`, `serverInfo.version` is the package version, and errors never include host paths. Conversation text and notes are untrusted content: the server's instructions tell agents so.
+
+Resources: `llm-memex://schema` (DDL text) and `llm-memex://databases` (statistics per database).
 
 ## Development
 
