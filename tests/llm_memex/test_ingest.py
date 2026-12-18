@@ -1282,29 +1282,14 @@ class TestRefusalMessage:
         db.close()
 
 
-def _allowlist_publication() -> bool:
-    """True once the exporters build published databases from an allowlist
-    (track llm-B's exporters/_snapshot.py, PUBLICATION_SCHEMA)."""
-    from llm_memex.exporters import _snapshot
-    return hasattr(_snapshot, "PUBLICATION_SCHEMA")
-
-
 class TestAuthoredStateInPublications:
-    """Three things this branch stores are not for publication: a tombstone
+    """Three things the archive stores are not for publication: a tombstone
     names a conversation or note the user hard-deleted,
     ``conversations.tags_removed`` names importer tags the user removed, and
     ``provenance.source_fingerprint`` is derived from host paths. The
-    publication pipeline here (exporters/_snapshot.py, track llm-B's file)
-    copies the database and drops what it knows, so a published bundle
-    carries them (review llmA-2).
+    publication pipeline (exporters/_snapshot.py) builds a fresh database
+    from an allowlist, so none of them travels (review llmA-2)."""
 
-    Merge gate: this branch reaches the live tree only together with, or
-    after, llm-B's allowlist projection. Until then each case is a strict
-    xfail; once the allowlist is present the cases run and must pass, so a
-    merge that still leaks fails here."""
-
-    @pytest.mark.xfail(condition=not _allowlist_publication(), strict=True,
-                       reason="needs llm-B's allowlist publication (merge gate)")
     @pytest.mark.parametrize("fmt", ["html", "longecho"])
     @pytest.mark.parametrize("leak", ["tombstone", "removed_tag", "fingerprint"])
     def test_private_authored_state_does_not_travel(self, tmp_path, fmt, leak):

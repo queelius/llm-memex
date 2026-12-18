@@ -347,20 +347,8 @@ def test_an_edit_stamps_utc_once(db, chicago):
         marginalia.update(db, nid, body="  ")
 
 
-def _database_stamps_utc() -> bool:
-    """True once ``Database`` writes UTC (track llm-A's ``utc_stamp``)."""
-    import llm_memex.db
-    return hasattr(llm_memex.db, "utc_stamp")
-
-
-@pytest.mark.xfail(condition=not _database_stamps_utc(), strict=True,
-                   reason="Database.add_note stamps local time until merged with llm-A")
-def test_merge_gate_database_add_note_stamps_utc(db, chicago):
-    """Merge gate (llmB-2): notes.updated_at is the declared change cursor
-    and this branch writes it in UTC; Database.add_note (track llm-A's
-    db.py) still stamps local time here. This branch reaches the live tree
-    only together with, or after, llm-A's UTC writes; until then this is a
-    strict xfail, and once they are present it runs and must pass."""
+def test_database_add_note_stamps_utc(db, chicago):
+    """llmB-2: Database.add_note, like every note write, stamps UTC."""
     nid = db.add_note(conversation_id="c1", text="x")
     row = _row(db, nid)
     assert _near_utc_now(row["created_at"]) and _near_utc_now(row["updated_at"])
