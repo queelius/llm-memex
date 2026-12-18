@@ -21,7 +21,7 @@ pip install -e ".[dev]"
 # tests/llm_memex/ is not a package (no __init__.py), so a copy of the tree
 # (git archive, a mutation test) runs its own code; test_shadow_guard.py
 # fails when the code under test is another checkout's.
-# 1800 passed on 2026-12-18 (memex-dev venv).
+# 1827 passed on 2026-12-18 (memex-dev venv).
 python -m pytest -q -p no:cacheprovider
 
 # Run a single test file or test (add --no-cov to skip the coverage report)
@@ -92,6 +92,7 @@ llm_memex/
   marginalia.py        # Notes as records (llm-memex://marginalia/<id>): archive/restore, hard delete with tombstones, export payload, merge_notes
   assets.py            # Asset resolution, copying, media markdown rendering
   cli.py               # argparse CLI (import, export, show, mcp, run, migrate)
+  _display.py          # display() and DisplayFormatter: terminal-safe text for every human-facing line (D15)
   scripts/
     __init__.py          # Discovery + runner utilities
     enrich_trivial.py    # Bulk-enrich trivial conversations
@@ -179,7 +180,7 @@ WHERE notes_fts MATCH 'query'
 
 ## Testing
 
-- Tests in `tests/llm_memex/`, one `test_<module>.py` per module (`test_ingest.py`: skip before parse, one transaction per conversation, FTS v9 and `migrate` (snapshot order, dry run), ownership and pre-mark redactions, the `import --merge` note rules, tombstones, `list_changes` (notes too: `TestNoteChanges`), UTC and `utc_since`, the publication leak guard `TestAuthoredStateInPublications`), `test_mcp_contract.py` (the contract v2 surface over the wire), `test_note_roundtrip.py` (`marginalia.merge_notes`), `test_publication_sentinels.py` (nothing unlisted reaches a publication), plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), `test_html_snapshot.py` (published-snapshot privacy) and `test_backup_script.py` (runs `scripts/backup-agents.sh` against a scratch HOME)
+- Tests in `tests/llm_memex/`, one `test_<module>.py` per module (`test_ingest.py`: skip before parse, one transaction per conversation, FTS v9 and `migrate` (snapshot order, dry run), ownership and pre-mark redactions, the `import --merge` note rules, tombstones, `list_changes` (notes too: `TestNoteChanges`), UTC and `utc_since`, the publication leak guard `TestAuthoredStateInPublications`), `test_mcp_contract.py` (the contract v2 surface over the wire), `test_note_roundtrip.py` (`marginalia.merge_notes`), `test_publication_sentinels.py` (nothing unlisted reaches a publication), plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), `test_html_snapshot.py` (published-snapshot privacy), `test_backup_script.py` (runs `scripts/backup-agents.sh` against a scratch HOME) and `test_terminal_safety.py` (D15: no raw control bytes in CLI output; JSON and export files byte-exact)
 - `conftest.py` has an autouse fixture (`_isolated_home`) that points `HOME` and `MEMEX_CONFIG` at an empty scratch directory for every test, so nothing reads the live `~/.memex/config.yaml` or executes `~/.memex/importers`; subprocesses inherit it
 - `test_cli.py` runs the CLI in-process through `_run_cli` (a `subprocess.run` look-alike that captures stdout, stderr and importer log lines), so coverage sees `_cmd_import`
 - `pytest.ini` takes precedence over `[tool.pytest.ini_options]` in `pyproject.toml`, so pytest ignores the pyproject section (including its `asyncio_mode`). Change test config in `pytest.ini`
@@ -243,6 +244,7 @@ The HTML exporter outputs a self-contained directory (`index.html` + `conversati
 - Redact script scans only `type="text"` content blocks; tool_use/thinking blocks in full-fidelity imports are not scanned
 - MCP lifespan resolution: `MEMEX_CONFIG` env var, then `~/.memex/config.yaml`, then fallback to `~/.memex/default`
 - `llm-memex mcp` never creates a database (D12). `mcp.startup_refusal` runs before the server speaks MCP: a missing primary (or, with no primary, no existing database at all) prints one stderr line naming the file and `llm-memex import <source> --db <path>` (paths `shlex.quote`d) and exits 1. The lifespan opens the registry with `DatabaseRegistry(config, create=False)`: a missing secondary is skipped, kept in `registry.missing`, and reported under `missing` by `get_stats` and `get_import_status`; `db=<it>` gets a tool error naming the import command. A database removed mid-session gives tool errors, not a crash. `import`, `migrate` and the other CLI commands still create stores
+- Terminal output is made safe at the edge (D15). Every human-facing line that shows an archive or source value (titles, ids, tags, notes, message text, file names, paths, error text that echoes input) goes through `_display.display`: C0 controls except tab, DEL and C1 become U+FFFD, and a single-line field also loses newlines and the bidi overrides/isolates (U+202A-U+202E, U+2066-U+2069). `show` keeps a message body's line breaks (`multiline=True`, CRLF as one). `import` logs through `DisplayFormatter`. Stored data, JSON, arkiv and export files are never sanitized. Covered: `cli.py`, the `note`/`redact`/`enrich_trivial` scripts and the `mcp` startup refusal; `test_terminal_safety.py` checks each with hostile values. Not covered: the MCP server's own stderr log (config names, scrubbed errors) and script discovery's warning for an unparseable file in `~/.memex/scripts`
 - The repo's `.mcp.json` registers `llm-memex-lab-rat`: this working tree's code (via the `~/.venvs/memex` editable install) serving the user's **live** `~/.memex/config.yaml` databases. It is how to exercise uncommitted MCP changes against real data, and its structured write tools write to the real archive
 - `dev/` (gitignored) holds real ChatGPT/Claude platform exports used as importer sample data. It is private: never commit it, quote it in fixtures, or hand it to an external reviewer
 - Enrichment type `original_content` used by redact script is not validated by MCP (DB layer has no type constraints)
