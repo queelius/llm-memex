@@ -21,7 +21,11 @@ contract asks of a record kind on top of it, without changing ``db.py``:
 - **Round trip.** Exports carry every note field (:func:`export_payload`;
   the HTML viewer's download emits the same keys), and :func:`merge_notes`
   merges them back by id, last writer wins on ``updated_at``. A deletion
-  made elsewhere arrives as ``archived_at``; a merge never restores.
+  made elsewhere arrives as ``archived_at``; a merge never restores, and a
+  note hard-deleted here (a tombstone) stays deleted.
+- **Transactions.** Inside a caller's ``Database.transaction()`` block (an
+  import groups each conversation's writes into one), nothing here commits
+  or rolls back on its own: the block does, once.
 
 Notes keep their storage shape: one target per note (a conversation, or one
 message of it). As a URI, a message target is the conversation URI with a
@@ -73,6 +77,28 @@ def _legacy_now() -> str:
     return _legacy(datetime.now(timezone.utc))
 
 
+def _in_outer_transaction(database: Database) -> bool:
+    """True inside a ``Database.transaction()`` block, which commits (or
+    rolls back) the whole group itself."""
+    return getattr(database, "_tx_depth", 0) > 0
+
+
+def _commit(database: Database) -> None:
+    if not _in_outer_transaction(database):
+        database.conn.commit()
+
+
+def _rollback(database: Database) -> None:
+    if not _in_outer_transaction(database):
+        database.conn.rollback()
+
+
+def _has_table(conn, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone() is not None
+
+
 def note_uri(note_id: str) -> str:
     return build_uri(ARCHIVE, KIND, note_id)
 
@@ -114,7 +140,7 @@ def ensure_archived_column(database: Database, busy_ms: int = 500) -> bool:
     conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
     try:
         conn.execute("ALTER TABLE notes ADD COLUMN archived_at DATETIME")
-        conn.commit()
+        _commit(database)
     except sqlite3.OperationalError as e:
         if "duplicate column" not in str(e).lower():
             log.warning("could not add notes.archived_at yet: %s", e)
@@ -264,11 +290,12 @@ def reply_count(database: Database, note_id: str) -> int:
 def write_tombstone(database: Database, uri: str, kind: str) -> str:
     """Record a hard delete (contract C16); returns the deleted_at time."""
     deleted_at = utc_now()
-    database.execute_sql(_TOMBSTONES_DDL)
-    database.execute_sql(
+    database.conn.execute(_TOMBSTONES_DDL)
+    database.conn.execute(
         "INSERT OR REPLACE INTO tombstones (uri, kind, deleted_at) VALUES (?, ?, ?)",
         (uri, kind, deleted_at),
     )
+    _commit(database)
     return deleted_at
 
 
@@ -455,11 +482,15 @@ def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, in
     - An incoming ``archived_at`` archives a known note when it wins; nothing
       here ever restores an archived note (restore is an explicit edit), so
       an older bundle cannot bring back what was deleted.
+    - A note hard-deleted here (a ``tombstones`` row for its URI) stays
+      deleted: an older bundle that still carries it is not a reason to bring
+      it back (contract C21). It counts as ``tombstoned``.
 
-    Returns counts: added, updated, archived, unchanged, skipped, detached.
+    Returns counts: added, updated, archived, unchanged, skipped, detached,
+    tombstoned.
     """
     counts = {"added": 0, "updated": 0, "archived": 0, "unchanged": 0,
-              "skipped": 0, "detached": 0}
+              "skipped": 0, "detached": 0, "tombstoned": 0}
     valid = []
     for note in notes or []:
         if (isinstance(note, dict) and isinstance(note.get("id"), str) and note["id"]
@@ -476,17 +507,18 @@ def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, in
         has_archived = has_archived_column(database)
     conn = database.conn
     now = datetime.now(timezone.utc).replace(microsecond=0)
+    tombstones = _has_table(conn, "tombstones")
     try:
         for note in _parents_first(valid):
-            _merge_one(conn, database, note, has_archived, now, counts)
-        conn.commit()
+            _merge_one(conn, database, note, has_archived, tombstones, now, counts)
+        _commit(database)
     except Exception:
-        conn.rollback()
+        _rollback(database)
         raise
     return counts
 
 
-def _merge_one(conn, database, note, has_archived, now, counts) -> None:
+def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> None:
     nid = note["id"]
     row = conn.execute(
         f"SELECT {_select_columns(database)} FROM notes WHERE id = ?", (nid,)
@@ -498,6 +530,11 @@ def _merge_one(conn, database, note, has_archived, now, counts) -> None:
     kind = note.get("kind") if isinstance(note.get("kind"), str) and note["kind"] else None
 
     if row is None:
+        if tombstones and conn.execute(
+            "SELECT 1 FROM tombstones WHERE uri = ?", (note_uri(nid),)
+        ).fetchone() is not None:
+            counts["tombstoned"] += 1  # hard-deleted here: stays deleted
+            return
         cid = note["conversation_id"]
         if conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:
             counts["skipped"] += 1

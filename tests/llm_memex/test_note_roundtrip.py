@@ -225,3 +225,44 @@ def test_round_trip_through_arkiv(db, tmp_path):
         arkiv_export([_conv()], str(tmp_path / "two"), db=fresh, include_archived=True)
     second = _notes_in(_records(tmp_path / "two"))
     assert second == first
+
+
+# ------------------------------------------------------------ tombstones
+
+def test_a_hard_deleted_note_stays_deleted(db):
+    """llmB-1: re-importing a bundle made before a hard delete (the viewer
+    round trip) must not bring the note back."""
+    nid = db.add_note(conversation_id="c1", message_id="m1", text="deleted on purpose")
+    old_copy = {**marginalia.export_payload(_row(db, nid)),
+                "conversation_id": "c1", "message_id": "m1"}
+    marginalia.hard_delete(db, nid)
+    counts = marginalia.merge_notes(db, [old_copy])
+    assert counts["added"] == 0 and counts["tombstoned"] == 1
+    assert _row(db, nid) is None
+    assert db.search_notes("purpose") == []
+
+
+def test_merge_works_without_a_tombstones_table(db):
+    assert not db.execute_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tombstones'")
+    counts = marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x"}])
+    assert counts["added"] == 1 and counts["tombstoned"] == 0
+
+
+# ------------------------------------------------- the caller's transaction
+
+def test_merge_inside_a_transaction_leaves_the_commit_to_it(db):
+    """An import groups each conversation's writes into one transaction
+    (track llm-A's ``Database.transaction()``); merge_notes inside it must
+    neither commit part of the group nor roll back the caller's writes."""
+    db._tx_depth = 1  # what Database.transaction() sets while it runs
+    try:
+        db.conn.execute("UPDATE conversations SET title = 'caller write' WHERE id = 'c1'")
+        marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x",
+                                     "archived_at": "2026-05-01T00:00:00Z"}])
+        assert db.conn.in_transaction
+        db.conn.rollback()  # the block fails: everything goes
+    finally:
+        db._tx_depth = 0
+    assert _row(db, "n") is None
+    assert db.execute_sql("SELECT title FROM conversations")[0]["title"] == "title c1"
