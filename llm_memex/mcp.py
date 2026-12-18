@@ -363,6 +363,26 @@ def _databases(mcp, ctx, db_name=None) -> list:
     return [(name, dbs[name]) for name in order]
 
 
+def _note_home(mcp, ctx, found: list):
+    """``(name, Database)`` a new note goes to, among the databases *found*
+    to hold its conversation: the first writable one in write order
+    (``records.write_order``; the config's ``write_order`` overrides it)."""
+    registry = _registry_for(mcp, ctx)
+    if registry is None:
+        ranked = list(found)
+    else:
+        order = records.write_order(registry.all_dbs(), registry.config.get("write_order"),
+                                    registry.primary)
+        rank = {n: i for i, n in enumerate(order)}
+        ranked = sorted(found, key=lambda nd: rank.get(nd[0], len(rank)))
+    return next(((n, d) for n, d in ranked if not d.readonly), ranked[0])
+
+
+def _cli_db_flag(mcp, ctx, name: str) -> str:
+    """`` --db <name>`` for a CLI hint, when the server serves named databases."""
+    return f" --db {name}" if _registry_for(mcp, ctx) is not None else ""
+
+
 def _sql_limits(mcp, ctx) -> dict:
     limits = {
         "default_limit": _SQL_DEFAULT_LIMIT, "max_limit": _SQL_MAX_LIMIT,
@@ -1071,14 +1091,16 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         ctx: Context = None,
     ) -> dict[str, Any]:
         """Write a note (marginalia) on a conversation or one of its messages.
-        Returns {id, uri}; read it back with get_record(uri)."""
+        It goes to the primary database if that holds the conversation, else
+        the first other one that does; a <name>_full copy only when nothing
+        else holds it. Returns {id, uri, db}; read it back with get_record(uri)."""
         if not isinstance(target_uris, list) or len(target_uris) != 1:
             raise ToolError("target_uris takes exactly one URI (a note has one target)")
         conversation_id, message_id = _parse_target(target_uris[0])
         found = records.holders(_databases(mcp, ctx, db), "conversation", conversation_id)
         if not found:
             return {"status": "not_found", "uri": target_uris[0]}
-        name, database = next(((n, d) for n, d in found if not d.readonly), found[0])
+        name, database = _note_home(mcp, ctx, found)
         _require_writable(database)
         parent_id = _note_id(parent_uri) if parent_uri else None
         note_id = _read_call(
@@ -1152,11 +1174,6 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
                 "has no CLI command for it yet; archive_record(uri) archives it "
                 "(reversible)"
             )
-        if hard and not _hard_delete_enabled():
-            raise ToolError(
-                "hard delete is off over MCP on this server; delete the note from the "
-                f"CLI: llm-memex run note delete {raw_id} --apply"
-            )
         found = records.holders(_databases(mcp, ctx, db), kind, raw_id)
         if not found:
             return {"status": "not_found", "uri": uri}
@@ -1165,6 +1182,12 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
             _require_writable(found[0][1])
         if kind == "marginalia":
             name, database = writable[0]
+            if hard and not _hard_delete_enabled():
+                raise ToolError(
+                    "hard delete is off over MCP on this server; delete the note from "
+                    f"the CLI: llm-memex run note delete {raw_id}"
+                    f"{_cli_db_flag(mcp, ctx, name)} --apply"
+                )
             if hard:
                 _read_call(marginalia.hard_delete, database, raw_id)
                 return {"uri": canonical, "deleted": True}

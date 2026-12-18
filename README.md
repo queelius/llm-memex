@@ -211,8 +211,8 @@ Write tools (refused on a database configured `readonly: true`):
 
 - `update_conversations`: titles, summaries, flags, tags, metadata and enrichments, in bulk.
 - `append_message`: add a message to a conversation tree.
-- `add_marginalia(target_uris, body)` and `update_marginalia(id_or_uri, body)`: notes on a conversation or one message (`#msg=`), replies through `parent_uri`.
-- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise use `llm-memex run note delete <id> --apply`. Conversations are never hard-deleted over MCP.
+- `add_marginalia(target_uris, body)` and `update_marginalia(id_or_uri, body)`: notes on a conversation or one message (`#msg=`), replies through `parent_uri`. A new note goes to one database that holds its conversation: the primary if it does, else the first other one in configured order, and a `<name>_full` copy only when nothing else holds the conversation, because those copies are rebuilt from raw sources and left out of backups. A `write_order` list in the config changes the order, and `db` pins one database. The result's `db` says where the note went; `get_record` and `list_marginalia` find notes in every database.
+- `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise the error names the CLI command, `llm-memex run note delete <id> --db <name> --apply`, with the database that holds the note. Conversations are never hard-deleted over MCP.
 - `execute_sql_write`: raw SQL that may write. It exists only when the config sets `sql_write: true` (or `MEMEX_SQL_WRITE=true`); `execute_sql` stays read-only either way.
 
 Deprecated aliases, kept for one release: `get_conversations` (use `list_conversations` or `search`; its `search` words are now ANDed literals, as in `search`) and `add_note` (use `add_marginalia`).

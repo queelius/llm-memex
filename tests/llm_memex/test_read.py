@@ -125,6 +125,25 @@ class TestResolutionOrder:
         assert records.resolution_order(dbs, ["c", "missing"]) == ["c", "a", "b"]
 
 
+class TestWriteOrder:
+    """llmB-3: notes are written to the primary, then indexes, and to a
+    rebuildable <name>_full copy last."""
+
+    def test_primary_then_indexes_then_full_copies(self):
+        dbs = dict.fromkeys(["claude_code_full", "codex", "conversations", "codex_full",
+                             "claude_code", "lone_full"])
+        assert records.write_order(dbs, primary="conversations") == [
+            "conversations", "codex", "claude_code", "lone_full",
+            "claude_code_full", "codex_full"]
+
+    def test_configured_order(self):
+        dbs = dict.fromkeys(["a", "a_full", "b"])
+        assert records.write_order(dbs, ["a_full", "missing"], primary="b") == ["a_full", "a", "b"]
+
+    def test_unknown_primary(self):
+        assert records.write_order(dict.fromkeys(["x_full", "x"]), primary="gone") == ["x", "x_full"]
+
+
 class TestSchemaInfo:
     def test_every_documented_column_exists(self, tmp_path):
         """COLUMN_NOTES must describe real columns, so a schema change that

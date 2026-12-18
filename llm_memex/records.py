@@ -26,6 +26,11 @@ hit answers (``"db"``; other databases holding the same id are listed in
 one; otherwise the configured order, except that a database whose name has a
 ``<name>_full`` sibling comes after all the others, so the full-fidelity copy
 of a session answers first (contract.md, Q3).
+
+Writes pick a database separately (:func:`write_order`): a new note goes to
+the primary when it holds the conversation, and to a ``<name>_full`` copy
+only when nothing else does, because those copies are rebuilt from raw
+sources and left out of backups.
 """
 from __future__ import annotations
 
@@ -78,6 +83,28 @@ def resolution_order(dbs: Mapping[str, Database], configured: Optional[Sequence[
         return first + [n for n in names if n not in first]
     has_full = {n for n in names if f"{n}_full" in dbs}
     return [n for n in names if n not in has_full] + [n for n in names if n in has_full]
+
+
+def write_order(dbs: Mapping[str, Database], configured: Optional[Sequence[str]] = None,
+                primary: Optional[str] = None) -> List[str]:
+    """Database names in the order a new note's database is chosen.
+
+    The config's ``write_order`` list when it has one (unlisted databases
+    follow in configured order). Otherwise the primary first, then the
+    configured order, with each ``<name>_full`` database whose ``<name>``
+    sibling is configured last: a full-fidelity copy is rebuilt from raw
+    sources and left out of backups, so a note written only there could be
+    lost. The caller picks the first writable database that holds the
+    note's conversation.
+    """
+    names = list(dbs)
+    if configured:
+        first = [n for n in configured if n in dbs]
+        return first + [n for n in names if n not in first]
+    head = [primary] if primary in dbs else []
+    rest = [n for n in names if n not in head]
+    rebuildable = {n for n in rest if n.endswith("_full") and n[:-len("_full")] in dbs}
+    return head + [n for n in rest if n not in rebuildable] + [n for n in rest if n in rebuildable]
 
 
 def _columns(database: Database, table: str) -> set:
@@ -257,6 +284,11 @@ def get_record(dbs: Databases, uri: str) -> Dict[str, Any]:
     head["db"] = name
     if len(found) > 1:
         head["also_in"] = [n for n, _ in found[1:]]
+        if kind == "conversation":
+            # A note lives in one database, not always the one that answered
+            # (see write_order): count the conversation's notes in each.
+            head["marginalia_count"] = sum(
+                marginalia.count(d, conversation_id=raw_id) for _, d in found)
     if kind == "conversation":
         parsed = parse_fragment(fragment)
         if parsed and parsed[0] == "message":

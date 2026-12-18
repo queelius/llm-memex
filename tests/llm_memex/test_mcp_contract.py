@@ -479,6 +479,70 @@ class TestMultiDatabaseResolution:
         assert rec["db"] == "claude_code" and rec["also_in"] == ["claude_code_full"]
 
 
+class TestNoteHome:
+    """llmB-3/4: where a new note is written when several databases hold its
+    conversation, and the CLI hint that names that database."""
+
+    @pytest.fixture
+    def registry(self, tmp_path):
+        names = ("conversations", "codex", "codex_full")
+        for name in names:
+            d = Database(str(tmp_path / name))
+            d.save_conversation(_conv("chat", title=name))
+            if name != "conversations":
+                d.save_conversation(_conv("sess1", title=name, source="codex"))
+            d.close()
+        reg = DatabaseRegistry({
+            "primary": "conversations",
+            "databases": {n: {"path": str(tmp_path / n)} for n in names},
+        })
+        yield reg
+        reg.close()
+
+    def _add(self, registry, cid):
+        return one(create_server(registry=registry), "add_marginalia",
+                   {"target_uris": [f"llm-memex://conversation/{cid}"], "body": "mine"})
+
+    def test_not_in_the_rebuildable_full_copy(self, registry):
+        server = create_server(registry=registry)
+        note = self._add(registry, "sess1")
+        assert note["db"] == "codex"
+        assert registry.get_db("codex_full").execute_sql("SELECT COUNT(*) AS n FROM notes") == [{"n": 0}]
+        # Reads still find it: the conversation answers from the full copy,
+        # and its note count covers every database.
+        rec = one(server, "get_record", {"uri": "llm-memex://conversation/sess1"})
+        assert rec["db"] == "codex_full" and rec["marginalia_count"] == 1
+        assert one(server, "get_record", {"uri": note["uri"]})["db"] == "codex"
+        listed = one(server, "list_marginalia", {"target_uri": "llm-memex://conversation/sess1"})
+        assert [n["id"] for n in listed["marginalia"]] == [note["id"]]
+
+    def test_primary_first(self, registry):
+        assert self._add(registry, "chat")["db"] == "conversations"
+
+    def test_full_copy_when_it_alone_holds_it(self, registry):
+        registry.get_db("codex").execute_sql("DELETE FROM conversations WHERE id = 'sess1'")
+        assert self._add(registry, "sess1")["db"] == "codex_full"
+
+    def test_configured_write_order(self, registry):
+        registry.config["write_order"] = ["codex_full"]
+        assert self._add(registry, "sess1")["db"] == "codex_full"
+
+    def test_db_argument_pins_one_database(self, registry):
+        note = one(create_server(registry=registry), "add_marginalia",
+                   {"target_uris": ["llm-memex://conversation/sess1"], "body": "x",
+                    "db": "codex_full"})
+        assert note["db"] == "codex_full"
+
+    def test_hard_delete_hint_names_the_database(self, registry, monkeypatch):
+        monkeypatch.delenv(HARD_DELETE_ENV, raising=False)
+        server = create_server(registry=registry)
+        for cid, holder in (("sess1", "codex"), ("chat", "conversations")):
+            note = self._add(registry, cid)
+            text = fails(server, "archive_record", {"uri": note["uri"], "hard": True})
+            assert f"llm-memex run note delete {note['id']} --db {holder} --apply" in text
+            assert one(server, "get_record", {"uri": note["uri"]})["body"] == "mine"
+
+
 # --------------------------------------------------------------------------
 # C12 execute_sql
 # --------------------------------------------------------------------------
