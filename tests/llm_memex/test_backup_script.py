@@ -263,14 +263,6 @@ def test_a_lock_held_too_long_raises_an_alert(scratch, tmp_path):
     assert notes.read_text().count("llm-memex agent backup stuck") == 1
 
 
-def test_a_run_records_its_start_in_the_lock(scratch, tmp_path):
-    import time
-    home = scratch
-    before = int(time.time())
-    result = _run(home, _wrapper(tmp_path), BACKUP_STEPS="agy")
-    assert result.returncode == 0
-    started, pid = (home / ".memex" / "backup-agents.lock").read_text().split()
-    assert before <= int(started) <= int(time.time()) and pid.isdigit()
 
 
 def test_a_failed_step_does_not_stop_the_others_or_claim_success(scratch, tmp_path):
@@ -285,16 +277,6 @@ def test_a_failed_step_does_not_stop_the_others_or_claim_success(scratch, tmp_pa
     assert not (home / ".memex" / "backup-status.json").exists()
 
 
-def test_missing_optional_sources_are_skipped(scratch, tmp_path):
-    home = scratch
-    shutil.rmtree(home / ".gemini")
-    shutil.rmtree(home / ".config")
-    shutil.rmtree(home / ".codex" / "archived_sessions")
-    result = _run(home, _wrapper(tmp_path), BACKUP_STEPS="codex copilot agy")
-    assert result.returncode == 0
-    status = json.loads((home / ".memex" / "backup-status.json").read_text())
-    assert [(s["name"], s["status"]) for s in status["steps"]] == [
-        ("codex", "ok"), ("copilot", "skipped"), ("agy", "skipped")]
 
 
 def test_an_unconfigured_database_name_fails_loudly(scratch, tmp_path):

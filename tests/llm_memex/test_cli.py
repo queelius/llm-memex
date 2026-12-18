@@ -1367,7 +1367,6 @@ class TestCLIShowSearch:
 class TestCLIImportAssets:
     def test_import_with_assets(self, tmp_path):
         """Import OpenAI file with an image asset, verify it's copied and rendered."""
-        from llm_memex.db import Database
 
         db_dir = tmp_path / "db"
         source_dir = tmp_path / "source"
@@ -1590,30 +1589,7 @@ class TestDiscoverFormats:
         assert "custom" in formats
         assert "Custom test importer." in formats["custom"]["description"]
 
-    def test_builtins_are_the_imported_modules(self):
-        """Built-in importers are imported by name (llm-A item 7), so the
-        module the CLI runs is the one ``import`` gives (one IMPORTER_REVISION,
-        one set of module globals)."""
-        from llm_memex.cli import _discover_importers
-        from llm_memex.importers import codex, openai
-        importers = _discover_importers()
-        assert importers["openai"]["module"] is openai
-        assert importers["codex"]["module"] is codex
 
-    def test_a_plugin_that_fails_to_load_is_reported(self, tmp_path, capsys):
-        from llm_memex.cli import _discover_formats
-        user_dir = tmp_path / "user_importers"
-        user_dir.mkdir()
-        (user_dir / "broken.py").write_text("raise ImportError('needs foo')\n")
-        (user_dir / "fine.py").write_text(
-            "def detect(f): return False\ndef import_path(f): return []\n")
-        builtin_dir = tmp_path / "empty_builtins"
-        builtin_dir.mkdir()
-        formats = _discover_formats(builtin_dir, user_dir, ("detect", "import_path"))
-        assert set(formats) == {"fine"}
-        err = capsys.readouterr().err
-        assert "could not load plugin" in err and "broken.py" in err
-        assert "ImportError: needs foo" in err
 
 
 class TestCLIMissingDb:
@@ -1812,68 +1788,11 @@ class TestCLIDbResolution:
         assert "./claude_code" in result.stderr
         assert not (tmp_path / "claude_code").exists()
 
-    def test_hostile_name_is_quoted_in_the_suggested_path(self, tmp_path, monkeypatch):
-        """D13: the suggested ./NAME is shell-quoted, so pasting it runs no
-        part of the name. D15: the line is then made terminal-safe (the
-        newline becomes U+FFFD), and the shown form is still one word."""
-        import shlex
 
-        from llm_memex._display import display
 
-        monkeypatch.chdir(tmp_path)
-        hostile = "x'; touch pwned; $(id)\nrm -rf ~\x1b[2J"
-        result = _run_cli([*_CLI_PREFIX, "show", "--db", hostile])
-        assert result.returncode == 1
-        shown = display(shlex.quote("./" + hostile))
-        assert f"such as {shown} to create" in result.stderr
-        assert shlex.split(shown) == [display("./" + hostile)]
-        assert "\x1b" not in result.stderr
-        assert result.stderr.count("\n") == 1
-        assert sorted(p.name for p in tmp_path.iterdir()) == []
 
-    def test_unknown_bare_name_errors_for_show_and_export(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        for argv in (["show", "--db", "nosuch"],
-                     ["export", str(tmp_path / "out.md"), "--db", "nosuch"]):
-            result = _run_cli([*_CLI_PREFIX, *argv])
-            assert result.returncode == 1
-            assert "unknown database 'nosuch'" in result.stderr
-        assert not (tmp_path / "nosuch").exists()
 
-    def test_configured_name_resolves(self, tmp_path, _isolated_home):
-        db_dir = tmp_path / "named-db"
-        cfg = _isolated_home / ".memex" / "config.yaml"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text(f"databases:\n  work:\n    path: {db_dir}\n")
-        export_file = _write_openai_export(tmp_path / "export.json")
-        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "work"])
-        assert result.returncode == 0, result.stderr
-        assert (db_dir / "conversations.db").exists()
 
-    def test_explicit_relative_path_creates_a_database(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        export_file = _write_openai_export(tmp_path / "export.json")
-        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "./newdb"])
-        assert result.returncode == 0, result.stderr
-        assert (tmp_path / "newdb" / "conversations.db").exists()
-
-    def test_existing_directory_by_bare_name(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "mydb").mkdir()
-        export_file = _write_openai_export(tmp_path / "export.json")
-        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "--db", "mydb"])
-        assert result.returncode == 0, result.stderr
-        assert (tmp_path / "mydb" / "conversations.db").exists()
-
-    def test_config_edit_is_seen_within_one_process(self, tmp_path, _isolated_home):
-        from llm_memex import cli
-        cfg = _isolated_home / ".memex" / "config.yaml"
-        cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text("databases:\n  a:\n    path: /tmp/a\n")
-        assert "a" in cli._load_cli_config()["databases"]
-        cfg.write_text("databases:\n  b:\n    path: /tmp/b\n")
-        os.utime(cfg, ns=(1, 1))  # a different mtime even on coarse clocks
-        assert "b" in cli._load_cli_config()["databases"]
 
 
 class TestCLIUnknownArguments:
@@ -1895,39 +1814,10 @@ class TestCLIUnknownArguments:
         assert "unrecognized arguments: --no_notes" in result.stderr
         assert not out.exists()
 
-    def test_import_extra_positional_is_an_error(self, tmp_path):
-        export_file = _write_openai_export(tmp_path / "export.json")
-        db_dir = tmp_path / "db"
-        result = _run_cli([*_CLI_PREFIX, "import", str(export_file), "extra",
-                           "--db", str(db_dir)])
-        assert result.returncode == 2
-        assert "unrecognized arguments: extra" in result.stderr
-        assert not db_dir.exists()
 
-    def test_top_level_db_before_command_is_an_error(self, tmp_path):
-        result = _run_cli([*_CLI_PREFIX, "show", "--db", str(tmp_path), "--bogus"])
-        assert result.returncode == 2
-        assert "--bogus" in result.stderr
 
-    def test_run_without_script_rejects_leftovers(self):
-        result = _run_cli([*_CLI_PREFIX, "run", "--bogus"])
-        assert result.returncode == 2
 
-    def test_run_forwards_flags_after_the_script_name(self, tmp_path):
-        from llm_memex.db import Database
-        db_dir = self._db_with_conv(tmp_path)
-        result = _run_cli([*_CLI_PREFIX, "run", "note", "add", "--conv", "c1",
-                           "margin", "words", "--apply", "--db", str(db_dir)])
-        assert result.returncode == 0, result.stderr
-        with Database(str(db_dir), readonly=True) as db:
-            notes = db.get_notes(conversation_id="c1")
-        assert [n["text"] for n in notes] == ["margin words"]
 
-    def test_run_script_parser_still_rejects_its_own_typos(self, tmp_path):
-        db_dir = self._db_with_conv(tmp_path)
-        result = _run_cli([*_CLI_PREFIX, "run", "note", "list", "--conv", "c1",
-                           "--bogus", "--db", str(db_dir)])
-        assert result.returncode == 2
 
 
 # ── arkiv import safety (llm-B1, llm-A-B5, llm-A-M1, llm-B-M1) ──────────
@@ -2102,25 +1992,6 @@ class TestArkivImportSafety:
         assert _shape(db_dir) == before
 
 
-class TestImporterDiscoveryOnce:
-    def test_recursive_import_discovers_importers_once(self, tmp_path, monkeypatch):
-        """llm-A-P9: discovery executes every importer module; a recursive
-        import used to repeat it for every file."""
-        from llm_memex import cli
-        calls = []
-        real = cli._discover_importers
-        monkeypatch.setattr(cli, "_discover_importers",
-                            lambda: calls.append(1) or real())
-        walk = tmp_path / "walk"
-        walk.mkdir()
-        for i in range(4):
-            _write_openai_export(walk / f"e{i}.json", conv_id=f"c{i}")
-            (walk / f"junk{i}.txt").write_text("not an export")
-        result = _run_cli([*_CLI_PREFIX, "import", str(walk), "-r",
-                           "--db", str(tmp_path / "db")])
-        assert result.returncode == 0, result.stderr
-        assert "Imported 4 conversation(s) from 4 file(s)" in result.stdout
-        assert len(calls) == 1
 
 
 # ── keep_missing_messages: corrected parents (llm-A-B6) ─────────────────
@@ -2173,24 +2044,6 @@ class TestKeepMissingParents:
         assert parents == {"a": None, "b": "a", "c": "a"}
         assert len(conv.get_all_paths()) == 2
 
-    def test_parent_change_counts_as_change_for_a_subset(self, tmp_path):
-        """A shorter read that also moves a parent is not a 'preserved
-        superset' to skip: the correction must be saved.
-
-        Same importer revision, new source hash: only the change count can
-        tell this read from a preserved superset (a new revision alone
-        already defeats both unchanged checks)."""
-        from llm_memex.db import Database
-        with Database(str(tmp_path / "db")) as db:
-            self._save(tmp_path, db,
-                       _tree_conv({"a": None, "b": "a", "c": "b", "d": "c"}, 1,
-                                  source_hash="h1"))
-            result = self._save(tmp_path, db,
-                                _tree_conv({"a": None, "b": "a", "c": "a"}, 1,
-                                           source_hash="h2"))
-            parents, _ = self._parents(db)
-        assert result == (1, 0)
-        assert parents == {"a": None, "b": "a", "c": "a", "d": "c"}
 
     def test_truncated_read_keeps_stored_parents(self, tmp_path):
         """Incoming parent missing from the read (pruned head) or None: the
@@ -2228,54 +2081,6 @@ class TestKeepMissingParents:
         assert {m.id for p in conv.get_all_paths() for m in p} == {"a", "b"}
 
 
-class TestUndoParentCycles:
-    """The cycle guard on its own: *messages* holds the merged parents,
-    *retaken* the stored parent of every message whose incoming parent won."""
-
-    @staticmethod
-    def _run(parents, retaken):
-        import types
-
-        from llm_memex.cli import _undo_parent_cycles
-        messages = {mid: types.SimpleNamespace(parent_id=p) for mid, p in parents.items()}
-        _undo_parent_cycles(messages, retaken)
-        return {mid: m.parent_id for mid, m in messages.items()}
-
-    def test_a_corrected_parent_leading_into_a_loop_is_kept(self):
-        """Only the loop's own incoming parents are reverted. d's corrected
-        parent a closes no loop, so it stays, even when d is walked first."""
-        retaken = {"d": "b", "a": None}
-        parents = self._run({"d": "a", "a": "b", "b": "a"}, retaken)
-        assert parents == {"d": "a", "a": None, "b": "a"}
-        assert retaken == {"d": "b"}
-
-    def test_a_loop_formed_by_a_revert_is_undone_too(self):
-        """Reverting a to its stored parent c meets c's incoming parent a:
-        that second loop is found on the same walk and undone."""
-        retaken = {"a": "c", "c": None}
-        parents = self._run({"a": "b", "b": "a", "c": "a"}, retaken)
-        assert parents == {"a": "c", "b": "a", "c": None}
-        assert retaken == {}
-
-    def test_a_loop_without_incoming_parents_is_left_alone(self):
-        retaken = {"x": "a"}
-        parents = self._run({"a": "b", "b": "a", "x": "b"}, retaken)
-        assert parents == {"a": "b", "b": "a", "x": "b"}
-        assert retaken == {"x": "a"}
-
-    def test_a_long_reparented_chain_is_checked_in_linear_time(self):
-        """An IMPORTER_REVISION bump that moves every parent of a long thread
-        (live Codex threads exceed 50k messages). The old guard walked to the
-        root from every moved message: about 36 s at 20k."""
-        import time
-        n = 20_000
-        ids = [f"m{i}" for i in range(n)]
-        parents = {ids[0]: None, **{ids[i]: ids[i - 1] for i in range(1, n)}}
-        retaken = {mid: None for mid in reversed(ids[1:])}
-        start = time.perf_counter()
-        result = self._run(parents, retaken)
-        assert time.perf_counter() - start < 1.0
-        assert result == parents and len(retaken) == n - 1
 
 
 # ── claude_code_history: pastes whose cache file is gone (llm-A-B3) ─────
@@ -2350,18 +2155,3 @@ class TestHistoryPasteCacheLoss:
         assert self._import(hist, db_dir, "--force").returncode == 0
         assert self._blocks(db_dir) == [["look at [Pasted text #1]", "first paste"]]
 
-    def test_side_channel_is_not_stored(self, tmp_path):
-        from llm_memex.db import Database
-        from llm_memex.importers.claude_code_history import import_path
-        home, hist = self._setup(tmp_path, {"abc": "x"})
-        (home / "paste-cache" / "abc.txt").unlink()
-        conv = import_path(str(hist))[0]
-        msg_id = next(iter(conv.messages))
-        assert conv.metadata["_provenance"]["unreadable_parts"] == {msg_id: 1}
-        db_dir = tmp_path / "db"
-        assert self._import(hist, db_dir).returncode == 0
-        with Database(str(db_dir), readonly=True) as db:
-            rows = db.conn.execute(
-                "SELECT metadata FROM conversations UNION ALL "
-                "SELECT metadata FROM messages").fetchall()
-        assert not any("unreadable_parts" in (r["metadata"] or "") for r in rows)

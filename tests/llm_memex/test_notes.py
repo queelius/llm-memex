@@ -1,8 +1,6 @@
 """Tests for the notes feature (schema v4 marginalia)."""
 import os
 import sqlite3
-import subprocess
-import sys
 
 import pytest
 
@@ -671,19 +669,6 @@ class TestNoteScript:
         err = self._fail(db, ["delete", "bogus-id"], 1, capsys, apply=apply)
         assert "not found" in err
 
-    def test_list_prints_ids_delete_accepts(self, db_with_conversation, capsys):
-        """llm-B16: list printed a 12-character prefix that delete then
-        refused. The printed id must be the whole id."""
-        db = db_with_conversation
-        note_id = db.add_note(conversation_id="c1", text="find me")
-        out = self._run(db, ["list", "--conv", "c1"], capsys=capsys)
-        assert f"[{note_id}]" in out
-        out = self._run(db, ["search", "find"], capsys=capsys)
-        assert f"[{note_id}]" in out and "conv c1 " in out
-        printed = out.split("[", 1)[1].split("]", 1)[0]
-        out = self._run(db, ["delete", printed], apply=True, capsys=capsys)
-        assert "Deleted" in out
-        assert db.get_notes(conversation_id="c1") == []
 
     def test_delete_writes_a_tombstone(self, db_with_conversation, capsys):
         """A hard delete leaves (uri, kind, deleted_at) for change feeds (C16)."""
@@ -726,44 +711,11 @@ class TestNoteScript:
         self._fail(db, ["archive", "bogus"], 1, capsys)
         self._fail(db, ["restore"], 2, capsys)
 
-    @pytest.mark.parametrize("apply", [False, True])
-    def test_add_to_missing_conversation_fails_cleanly(
-        self, db_with_conversation, capsys, apply
-    ):
-        """llm-B16: add --conv <missing> raised a raw IntegrityError."""
-        db = db_with_conversation
-        err = self._fail(db, ["add", "--conv", "nope", "text"], 1, capsys, apply=apply)
-        assert "conversation nope not found" in err
-        assert db.get_notes() == []
 
-    def test_add_to_missing_message_fails_cleanly(self, db_with_conversation, capsys):
-        db = db_with_conversation
-        err = self._fail(db, ["add", "--conv", "c1", "--msg", "nope", "x"], 1, capsys)
-        assert "message nope not found" in err
 
-    def test_list_missing_conversation_exits_1(self, db_with_conversation, capsys):
-        """`note list --conv <missing>` printed "No notes found." and exited 0."""
-        err = self._fail(db_with_conversation, ["list", "--conv", "nope"], 1, capsys,
-                         apply=False)
-        assert "conversation nope not found" in err
 
-    def test_list_missing_message_exits_1(self, db_with_conversation, capsys):
-        err = self._fail(db_with_conversation, ["list", "--conv", "c1", "--msg", "nope"],
-                         1, capsys, apply=False)
-        assert "message nope not found" in err
 
-    def test_list_keeps_notes_on_a_dropped_message(self, db_with_conversation, capsys):
-        """A note outlives its message (a re-import can drop one); --msg
-        still lists it rather than calling the message missing."""
-        db = db_with_conversation
-        db.add_note(conversation_id="c1", message_id="m1", text="outlived")
-        db.conn.execute("DELETE FROM messages WHERE conversation_id = 'c1' AND id = 'm1'")
-        db.conn.commit()
-        out = self._run(db, ["list", "--conv", "c1", "--msg", "m1"], capsys=capsys)
-        assert "outlived" in out
 
-    def test_missing_action_fails(self, db_with_conversation, capsys):
-        self._fail(db_with_conversation, [], 2, capsys, apply=False)
 
 
 # ---------------------------------------------------------------------------

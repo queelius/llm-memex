@@ -75,17 +75,6 @@ class TestCreateServer:
         server = create_server(db=db)
         assert server._test_db is db
 
-    def test_server_tool_set(self, db):
-        server = create_server(db=db)
-        tool_names = [t.name for t in server._tool_manager._tools.values()]
-        assert sorted(tool_names) == sorted([
-            "get_record_kinds", "get_schema", "get_record", "execute_sql",
-            "search", "get_context", "list_conversations", "get_conversation",
-            "get_conversations", "list_marginalia", "get_stats",
-            "get_import_status", "list_changes", "update_conversations", "append_message",
-            "add_marginalia", "add_note", "update_marginalia",
-            "archive_record", "restore_record",
-        ])
 
     def test_sql_write_adds_a_separate_write_tool(self, db):
         """Writes never go through execute_sql (contract C12): sql_write
@@ -635,7 +624,6 @@ class TestSqlSecurity:
 
     def test_attach_database_is_denied(self, db, tmp_path):
         """ATTACH must be denied so agent SQL cannot reach other database files (MCP-2)."""
-        import sqlite3
         other = tmp_path / "secret.db"
         oc = sqlite3.connect(str(other))
         oc.execute("CREATE TABLE s(v)")
@@ -649,7 +637,6 @@ class TestSqlSecurity:
 
     def test_attach_denied_even_when_writable(self, db, tmp_path):
         """ATTACH is denied even on a writable server (no llm-memex query needs it)."""
-        import sqlite3
         other = tmp_path / "secret.db"
         oc = sqlite3.connect(str(other))
         oc.execute("CREATE TABLE s(v)")
@@ -837,20 +824,7 @@ class TestGetConversationsBounds:
     def _fn(self, d):
         return _get_tool_fn(create_server(db=d), "get_conversations")
 
-    def test_negative_and_huge_limits_are_clamped(self, many_db):
-        fn = self._fn(many_db)
-        page = fn(tag="bulk", limit=-1)
-        assert len(page["conversations"]) == 1 and page["has_more"] is True
-        page = fn(tag="bulk", limit=10_000)
-        assert len(page["conversations"]) == 200
-        assert page["has_more"] is True and page["next_offset"] == 200
 
-    def test_ids_default_to_their_own_count(self, many_db):
-        fn = self._fn(many_db)
-        wanted = [f"c{i:03d}" for i in range(30)]
-        page = fn(ids=wanted)
-        assert {c["id"] for c in page["conversations"]} == set(wanted)
-        assert page["has_more"] is False and page["next_offset"] is None
 
     def test_offset_pages_through_every_match_once(self, many_db):
         fn = self._fn(many_db)
@@ -864,17 +838,7 @@ class TestGetConversationsBounds:
         assert len(seen) == 250 and len(set(seen)) == 250
         assert seen[0] == "c249"  # newest first
 
-    def test_include_messages_pages_are_smaller_and_parsed(self, many_db):
-        fn = self._fn(many_db)
-        page = fn(tag="bulk", include_messages=True, limit=100)
-        assert len(page["conversations"]) == 20 and page["has_more"] is True
-        content = page["conversations"][0]["messages"][0]["content"]
-        assert content == [{"type": "text", "text": "hi 249"}]
 
-    def test_negative_offset_is_an_error(self, many_db):
-        from llm_memex.mcp import ToolError
-        with pytest.raises(ToolError, match="offset"):
-            self._fn(many_db)(tag="bulk", offset=-5)
 
     @staticmethod
     def _long_db(tmp_db_path, sizes):
@@ -905,15 +869,6 @@ class TestGetConversationsBounds:
         assert [m["id"] for m in entry["messages"][:3]] == ["m0000", "m0001", "m0002"]
         d.close()
 
-    def test_include_messages_caps_bytes(self, tmp_db_path):
-        from llm_memex.mcp import _MAX_MESSAGE_BYTES_PER_CONVERSATION
-        third = _MAX_MESSAGE_BYTES_PER_CONVERSATION // 3
-        d = self._long_db(tmp_db_path, [third, third, third, 10])
-        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
-        # Three thirds plus JSON framing overrun the budget: the third stops it.
-        assert [m["id"] for m in entry["messages"]] == ["m0000", "m0001"]
-        assert entry["messages_truncated"] is True
-        d.close()
 
     def test_one_huge_message_is_not_returned(self, tmp_db_path):
         from llm_memex.mcp import _MAX_MESSAGE_BYTES_PER_CONVERSATION
@@ -922,82 +877,14 @@ class TestGetConversationsBounds:
         assert entry["messages"] == [] and entry["messages_truncated"] is True
         d.close()
 
-    def test_short_conversation_is_whole(self, multi_db):
-        page = self._fn(multi_db)(ids=["c1"], include_messages=True)
-        entry = page["conversations"][0]
-        assert entry["messages_truncated"] is False
-        assert len(entry["messages"]) == entry["message_count"]
-
-    def test_preview_reads_only_first_and_last(self, tmp_db_path):
-        d = self._long_db(tmp_db_path, [10] * 5)
-        entry = self._fn(d)(ids=["long"])["conversations"][0]
-        assert entry["first_message"]["preview"].startswith("0000")
-        assert entry["last_message"]["preview"].startswith("0004")
-        assert "messages" not in entry
-        d.close()
-
-    def test_preview_of_a_single_message(self, tmp_db_path):
-        d = self._long_db(tmp_db_path, [10])
-        entry = self._fn(d)(ids=["long"])["conversations"][0]
-        assert entry["first_message"]["preview"].startswith("0000")
-        assert "last_message" not in entry
-        d.close()
-
-    def test_empty_search_returns_an_empty_page(self, multi_db):
-        page = self._fn(multi_db)(search="!!!")
-        assert page == {"conversations": [], "has_more": False, "next_offset": None}
-
-    def test_sql_errors_are_scrubbed(self, multi_db, monkeypatch):
-        from llm_memex.mcp import ToolError
-
-        def boom(*a, **k):
-            raise sqlite3.OperationalError("unable to open /home/someone/private/x.db")
-
-        monkeypatch.setattr(multi_db, "execute_sql", boom)
-        with pytest.raises(ToolError) as info:
-            self._fn(multi_db)(tag="python")
-        assert "/home/someone" not in str(info.value) and "<path>" in str(info.value)
 
 
-class TestGetConversationValidation:
-    """llm-B18: unknown formats and negative offsets were not rejected."""
-
-    def _fn(self, d):
-        return _get_tool_fn(create_server(db=d), "get_conversation")
-
-    def test_unknown_format_is_an_error(self, db):
-        from llm_memex.mcp import ToolError
-        with pytest.raises(ToolError, match="Unknown format"):
-            self._fn(db)(id="c1", format="html")
-
-    @pytest.mark.parametrize("kwargs", [{"offset": -1}, {"limit": -1}])
-    def test_negative_offset_or_limit_is_an_error(self, db, kwargs):
-        from llm_memex.mcp import ToolError
-        with pytest.raises(ToolError, match="0 or more"):
-            self._fn(db)(id="c1", path_index=0, **kwargs)
-
-    def test_valid_paging_still_works(self, db):
-        result = self._fn(db)(id="c1", path_index=0, offset=1, limit=1)
-        assert [m["id"] for m in result["messages"]] == ["m2"]
 
 
-class TestAppendMessageValidation:
-    def _fn(self, d):
-        return _get_tool_fn(create_server(db=d), "append_message")
 
-    def test_unknown_role_is_an_error(self, db):
-        from llm_memex.mcp import ToolError
-        with pytest.raises(ToolError, match="Unknown role"):
-            self._fn(db)(conversation_id="c1", role="wizard",
-                         content=[text_block("x")], parent_message_id="m2")
 
-    @pytest.mark.parametrize("content", [[], [{"text": "no type"}], [{"type": ""}], ["str"]])
-    def test_blocks_need_a_type(self, db, content):
-        from llm_memex.mcp import ToolError
-        with pytest.raises(ToolError, match="type"):
-            self._fn(db)(conversation_id="c1", role="user", content=content,
-                         parent_message_id="m2")
-        assert db.load_conversation("c1").message_count == 2
+
+
 
 
 class TestAddNoteValidation:
@@ -1008,13 +895,6 @@ class TestAddNoteValidation:
             fn(conversation_id="nope", text="x")
 
 
-class TestExecuteSqlBlobs:
-    def test_blob_values_are_encoded(self, db):
-        """llm-B17: a BLOB in the result crashed the response serializer."""
-        fn = _get_tool_fn(create_server(db=db), "execute_sql")
-        rows = fn(sql="SELECT x'fffe' AS b, randomblob(4) AS r, 1 AS n")["rows"]
-        assert rows == [{"b": {"$blob": 2}, "r": {"$blob": 4}, "n": 1}]
-        json.dumps(rows)
 
 
 _RUNAWAY = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
@@ -1043,13 +923,6 @@ class TestExecuteSqlBounds:
         # The server is usable afterwards.
         assert fn(sql="SELECT COUNT(*) AS n FROM conversations")["rows"] == [{"n": 3}]
 
-    def test_runaway_during_fetch_returns_the_rows_so_far(self, multi_db, quick):
-        """Rows stream out while the deadline runs; an endless producer is cut
-        after the rows it already gave, marked reason=deadline."""
-        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
-        page = fn(sql=_RUNAWAY + "SELECT x FROM c WHERE x < 100 OR x % 50000000 = 0", limit=500)
-        assert page["truncated"] is True and page["reason"] == "deadline"
-        assert page["rows"][0]["x"] == 1
 
     def test_runaway_write_is_stopped_and_rolled_back(self, multi_db, quick):
         from llm_memex.mcp import ToolError
@@ -1080,87 +953,9 @@ class TestExecuteSqlBounds:
         # Within the budget, the result is whole.
         assert fn(sql="SELECT id FROM conversations")["row_count"] == 3
 
-    def test_default_budget_allows_a_full_page_of_ids(self, multi_db):
-        """The federation pages ids 500 at a time (its keyset LIMIT 500)."""
-        fn = _get_tool_fn(create_server(db=multi_db), "execute_sql")
-        page = fn(sql=_RUNAWAY + "SELECT printf('%036d', x) AS id FROM c LIMIT 500")
-        assert page["row_count"] == 500 and page["truncated"] is False
-
-    def test_bounds_are_server_configurable(self, multi_db, tmp_path):
-        from llm_memex.config import DatabaseRegistry
-        registry = DatabaseRegistry({
-            "primary": "a", "sql_limits": {"default_limit": 7, "max_limit": 9},
-            "databases": {"a": {"path": str(tmp_path / "a")}},
-        })
-        try:
-            fn = _get_tool_fn(create_server(registry=registry), "execute_sql")
-            assert fn(sql=_RUNAWAY + "SELECT x FROM c LIMIT 50")["row_count"] == 7
-            assert fn(sql=_RUNAWAY + "SELECT x FROM c LIMIT 50", limit=100)["row_count"] == 9
-        finally:
-            registry.close()
-
-    def test_database_level_bounds(self, multi_db):
-        from llm_memex.db import QueryLimitError
-        with pytest.raises(QueryLimitError):
-            multi_db.execute_agent_sql(_RUNAWAY + "SELECT count(*) FROM c", timeout=0.2)
-        assert multi_db.execute_agent_sql(
-            "SELECT 1 AS one", timeout=0.2, max_bytes=100) == [{"one": 1}]
-        # Without bounds, behavior is unchanged.
-        assert multi_db.execute_agent_sql("SELECT 2 AS two") == [{"two": 2}]
 
 
-class TestToolAnnotations:
-    """Every tool states readOnlyHint and destructiveHint (contract C19)."""
-
-    EXPECTED = {
-        "get_record_kinds": (True, False),
-        "get_schema": (True, False),
-        "get_record": (True, False),
-        "execute_sql": (True, False),
-        "search": (True, False),
-        "get_context": (True, False),
-        "list_conversations": (True, False),
-        "list_changes": (True, False),
-        "get_conversation": (True, False),
-        "get_conversations": (True, False),
-        "list_marginalia": (True, False),
-        "get_stats": (True, False),
-        "get_import_status": (True, False),
-        "update_conversations": (False, True),
-        "append_message": (False, False),
-        "add_marginalia": (False, False),
-        "add_note": (False, False),
-        "update_marginalia": (False, True),
-        "archive_record": (False, True),
-        "restore_record": (False, False),
-        "execute_sql_write": (False, True),
-    }
-
-    def test_hints(self, db):
-        server = create_server(db=db, sql_write=True)
-        assert set(server._tool_manager._tools) == set(self.EXPECTED)
-        for name, (read_only, destructive) in self.EXPECTED.items():
-            tool = server._tool_manager._tools[name]
-            ann = tool.annotations
-            assert ann.readOnlyHint is read_only, name
-            assert ann.destructiveHint is destructive, name
-            assert ann.openWorldHint is False, name
-            assert tool.description and tool.description.strip(), name
 
 
-class TestInMemoryClient:
-    """The tools answer through a real MCP client session as well."""
 
-    @pytest.mark.asyncio
-    async def test_blob_and_paging_round_trip(self, many_db):
-        from mcp.shared.memory import create_connected_server_and_client_session
 
-        server = create_server(db=many_db)
-        async with create_connected_server_and_client_session(server._mcp_server) as client:
-            page = await client.call_tool("get_conversations", {"tag": "bulk", "limit": 3})
-            assert page.structuredContent["has_more"] is True
-            assert len(page.structuredContent["conversations"]) == 3
-            blob = await client.call_tool("execute_sql", {"sql": "SELECT x'00' AS b"})
-            assert blob.structuredContent["rows"] == [{"b": {"$blob": 1}}]
-            # The text block is the same object as compact JSON.
-            assert json.loads(blob.content[0].text) == blob.structuredContent

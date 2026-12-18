@@ -1,7 +1,6 @@
 """Tests for media rendering, asset resolution, and asset copying."""
 import base64
 from datetime import datetime
-from pathlib import Path
 
 from llm_memex.assets import (
     copy_assets,

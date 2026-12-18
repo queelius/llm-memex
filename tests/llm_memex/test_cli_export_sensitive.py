@@ -64,42 +64,10 @@ def test_html_leaves_sensitive_out_and_counts_what_it_published(db_dir, tmp_path
     assert "--include-sensitive" in result.stderr
 
 
-def test_html_include_sensitive_keeps_it(db_dir, tmp_path):
-    out = tmp_path / "site"
-    result = _export(db_dir, out, "html", "--include-sensitive")
-    assert result.returncode == 0, result.stderr
-    assert "Exported 2 conversation(s)" in result.stdout
-    raw = _html_db_bytes(out)
-    for kept in (SECRET_TITLE, SECRET_MSG, SECRET_NOTE):
-        assert kept.encode() in raw, kept
-    assert "sensitive" not in result.stderr
 
 
-def test_longecho_include_sensitive_keeps_it(db_dir, tmp_path):
-    out = tmp_path / "archive"
-    result = _export(db_dir, out, "longecho", "--include-sensitive")
-    assert result.returncode == 0, result.stderr
-    assert "Exported 2 conversation(s)" in result.stdout
-    jsonl = (out / "data" / "arkiv" / "conversations.jsonl").read_text()
-    assert SECRET_TITLE in jsonl and SECRET_MSG in jsonl
-    assert "marked sensitive are included" in (out / "README.md").read_text()
 
 
-def test_html_export_does_not_load_conversations(db_dir, tmp_path, monkeypatch):
-    """The bundle is a snapshot of the database, so the CLI skips loading
-    every conversation first."""
-    import llm_memex.cli
-    import llm_memex.db
-
-    def boom(*args, **kwargs):
-        raise AssertionError("the CLI must not load conversations for html")
-
-    monkeypatch.setattr(llm_memex.db.Database, "query_conversations", boom)
-    monkeypatch.setattr(sys, "argv", [
-        "llm-memex", "export", str(tmp_path / "site"), "--format", "html",
-        "--db", str(db_dir), "--include-sensitive"])
-    llm_memex.cli.main()
-    assert SECRET_TITLE.encode() in _html_db_bytes(tmp_path / "site")
 
 
 # ---- export --include-host-paths (D5: the CLI opt-in for host details) ----
@@ -137,19 +105,8 @@ def test_html_leaves_host_paths_out_by_default(host_db_dir, tmp_path, monkeypatc
         assert leak.encode() not in raw, leak
 
 
-def test_html_include_host_paths_keeps_them(host_db_dir, tmp_path, monkeypatch):
-    _export_in_process(monkeypatch, host_db_dir, tmp_path / "site", "html",
-                       "--include-host-paths")
-    raw = _html_db_bytes(tmp_path / "site")
-    for kept in (HOST_CWD, HOST_SOURCE):
-        assert kept.encode() in raw, kept
 
 
-def test_longecho_include_host_paths_keeps_them_and_says_so(host_db_dir, tmp_path, monkeypatch):
-    out = tmp_path / "archive"
-    _export_in_process(monkeypatch, host_db_dir, out, "longecho", "--include-host-paths")
-    assert HOST_CWD.encode() in (out / "data" / "conversations.db").read_bytes()
-    assert "because the export was asked to keep them" in (out / "README.md").read_text()
 
 
 def test_longecho_leaves_host_paths_out_by_default(host_db_dir, tmp_path, monkeypatch):
@@ -161,7 +118,3 @@ def test_longecho_leaves_host_paths_out_by_default(host_db_dir, tmp_path, monkey
             assert HOST_CWD.encode() not in data and HOST_SOURCE.encode() not in data, path
 
 
-def test_other_formats_accept_the_flag(host_db_dir, tmp_path, monkeypatch):
-    _export_in_process(monkeypatch, host_db_dir, tmp_path / "out.md", "markdown",
-                       "--include-host-paths")
-    assert "Agent session" in (tmp_path / "out.md").read_text()

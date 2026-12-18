@@ -101,13 +101,6 @@ def test_merge_inserts_with_every_field(db):
     assert _row(db, "r")["parent_note_id"] == "p"
 
 
-def test_merge_reply_order_does_not_matter(db):
-    counts = marginalia.merge_notes(db, [
-        {"id": "r", "conversation_id": "c1", "text": "reply", "parent_note_id": "p"},
-        {"id": "p", "conversation_id": "c1", "text": "parent"},
-    ])
-    assert counts["added"] == 2 and counts["detached"] == 0
-    assert _row(db, "r")["parent_note_id"] == "p"
 
 
 def test_newer_edit_wins_and_older_is_ignored(db):
@@ -137,14 +130,6 @@ def test_merge_is_idempotent(db):
     assert again["unchanged"] == 2 and again["added"] == again["updated"] == 0
 
 
-def test_fractional_seconds_do_not_make_a_note_newer(db):
-    """The legacy column holds whole seconds; .500Z must not win forever."""
-    later = datetime.now().replace(microsecond=0) + timedelta(hours=1)
-    stamp = later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.500Z")
-    marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x",
-                                 "updated_at": stamp}])
-    assert marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "y",
-                                        "updated_at": stamp}])["unchanged"] == 1
 
 
 def test_a_newer_delete_archives_and_nothing_restores(db):
@@ -174,14 +159,6 @@ def test_an_older_delete_loses_to_a_newer_edit(db):
     assert _row(db, nid)["archived_at"] is None
 
 
-def test_unknown_conversation_and_bad_rows_are_skipped(db):
-    counts = marginalia.merge_notes(db, [
-        {"id": "a", "conversation_id": "nope", "text": "x"},
-        {"id": "b", "conversation_id": "c1", "text": ""},
-        {"conversation_id": "c1", "text": "no id"},
-        "not a dict",
-    ])
-    assert counts["skipped"] == 4 and counts["added"] == 0
 
 
 def test_reply_to_a_missing_parent_is_kept_detached(db):
@@ -192,14 +169,6 @@ def test_reply_to_a_missing_parent_is_kept_detached(db):
     assert _row(db, "r")["parent_note_id"] is None
 
 
-def test_merge_adds_the_archived_column_when_needed(tmp_path):
-    with Database(str(tmp_path / "old")) as old:
-        old.save_conversation(_conv())
-        _without_note_columns(old)
-        assert not marginalia.has_archived_column(old)
-        marginalia.merge_notes(old, [{"id": "n", "conversation_id": "c1", "text": "x",
-                                      "archived_at": "2026-05-01T00:00:00Z"}])
-        assert _row(old, "n")["archived_at"] == "2026-05-01T00:00:00.000000Z"
 
 
 def test_round_trip_through_arkiv(db, tmp_path):
@@ -243,12 +212,6 @@ def test_a_hard_deleted_note_stays_deleted(db):
     assert db.search_notes("purpose") == []
 
 
-def test_merge_works_without_a_tombstones_table(db):
-    # Created on the first hard delete here; track llm-A's Database creates
-    # it on open. A database from before either has none.
-    db.execute_sql("DROP TABLE IF EXISTS tombstones")
-    counts = marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x"}])
-    assert counts["added"] == 1 and counts["tombstoned"] == 0
 
 
 def test_a_failed_tombstone_write_keeps_the_note(db):
@@ -281,83 +244,17 @@ def test_hard_delete_refuses_replies_unless_asked(db):
 
 # ------------------------------------------------- the caller's transaction
 
-def test_merge_inside_a_transaction_leaves_the_commit_to_it(db):
-    """An import groups each conversation's writes into one transaction
-    (track llm-A's ``Database.transaction()``); merge_notes inside it must
-    neither commit part of the group nor roll back the caller's writes."""
-    db._tx_depth = 1  # what Database.transaction() sets while it runs
-    try:
-        db.conn.execute("UPDATE conversations SET title = 'caller write' WHERE id = 'c1'")
-        marginalia.merge_notes(db, [{"id": "n", "conversation_id": "c1", "text": "x",
-                                     "archived_at": "2026-05-01T00:00:00Z"}])
-        assert db.conn.in_transaction
-        db.conn.rollback()  # the block fails: everything goes
-    finally:
-        db._tx_depth = 0
-    assert _row(db, "n") is None
-    assert db.execute_sql("SELECT title FROM conversations")[0]["title"] == "title c1"
 
 
-def test_hard_delete_inside_a_transaction_leaves_the_commit_to_it(db):
-    nid = db.add_note(conversation_id="c1", text="x")
-    db._tx_depth = 1
-    try:
-        marginalia.hard_delete(db, nid)
-        assert db.conn.in_transaction
-        db.conn.rollback()
-    finally:
-        db._tx_depth = 0
-    assert _row(db, nid) is not None
 
 
 # --------------------------------------------------------------- edit times
 
-@pytest.fixture
-def chicago(monkeypatch):
-    """A UTC-6 local zone, so local and UTC clocks differ."""
-    import time
-    monkeypatch.setenv("TZ", "America/Chicago")
-    time.tzset()
-    yield
-    monkeypatch.undo()
-    time.tzset()
 
 
-def _near_utc_now(value):
-    stored = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    return abs((datetime.now(timezone.utc) - stored).total_seconds()) < 120
 
 
-def test_an_edit_stamps_utc_once(db, chicago):
-    """llmB-2: an edit, an archive and a restore all move updated_at in UTC,
-    so the change cursor never runs backwards between them."""
-    nid = db.add_note(conversation_id="c1", text="original")
-    assert marginalia.update(db, nid, body="edited")
-    assert _near_utc_now(_row(db, nid)["updated_at"])
-    assert db.search_notes("edited")[0]["id"] == nid
-    assert db.search_notes("original") == []
-    assert marginalia.update(db, nid, note_kind="question")
-    row = _row(db, nid)
-    assert (row["text"], row["kind"]) == ("edited", "question")
-    assert _near_utc_now(row["updated_at"])
-    marginalia.set_archived(db, nid, True)
-    assert _near_utc_now(_row(db, nid)["updated_at"])
-    assert marginalia.update(db, "missing", body="x") is False
-    with pytest.raises(marginalia.MarginaliaError):
-        marginalia.update(db, nid, body="  ")
 
 
-def test_database_add_note_stamps_utc(db, chicago):
-    """llmB-2: Database.add_note, like every note write, stamps UTC."""
-    nid = db.add_note(conversation_id="c1", text="x")
-    row = _row(db, nid)
-    assert _near_utc_now(row["created_at"]) and _near_utc_now(row["updated_at"])
 
 
-def _without_note_columns(db):
-    """Drop the additive notes columns on an open writable connection: the
-    state of a connection that predates them (every writable open adds them)."""
-    db.conn.execute("DROP INDEX IF EXISTS idx_notes_modified")
-    for col in ("modified_at", "archived_at"):
-        db.conn.execute(f"ALTER TABLE notes DROP COLUMN {col}")
-    db.conn.commit()

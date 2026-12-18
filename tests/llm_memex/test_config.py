@@ -1,5 +1,4 @@
 """Tests for memex configuration and database registry."""
-import os
 
 import pytest
 

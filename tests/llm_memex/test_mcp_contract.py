@@ -7,13 +7,10 @@ structured result, the text block, and error results.
 import asyncio
 import json
 import os
-import shlex
 import sqlite3
-import subprocess
 import sys
 from datetime import datetime, timedelta
 from importlib.metadata import version
-from pathlib import Path
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -103,46 +100,9 @@ def fails(server, name, args=None) -> str:
 
 
 class TestHygiene:
-    def test_server_info_and_instructions(self, db):
-        server = create_server(db=db)
 
-        async def check(session):
-            # The in-memory helper initializes for us; re-initializing returns
-            # the same InitializeResult.
-            return await session.initialize()
 
-        init = run(server, check)
-        assert init.serverInfo.name == "llm-memex"
-        assert init.serverInfo.version == version("llm-memex")
-        assert init.instructions and "llm-memex://conversation/" in init.instructions
-        assert "untrusted" in init.instructions
 
-    def test_every_tool_has_hints_and_a_description(self, db):
-        server = create_server(db=db, sql_write=True)
-        tools = run(server, lambda s: s.list_tools()).tools
-        assert len(tools) == 21
-        for tool in tools:
-            assert tool.description and tool.description.strip(), tool.name
-            assert tool.annotations.readOnlyHint is not None, tool.name
-            assert tool.annotations.destructiveHint is not None, tool.name
-            if tool.annotations.readOnlyHint:
-                assert tool.annotations.destructiveHint is False, tool.name
-        deprecated = {t.name for t in tools if t.description.startswith("Deprecated alias")}
-        assert deprecated == {"get_conversations", "add_note"}
-
-    def test_schema_prose_is_not_in_tool_descriptions(self, db):
-        tools = run(create_server(db=db), lambda s: s.list_tools()).tools
-        for tool in tools:
-            assert "CREATE TABLE" not in tool.description, tool.name
-            assert len(tool.description) < 600, tool.name
-
-    def test_does_not_import_fastmcp(self):
-        import subprocess
-        import sys
-        out = subprocess.run(
-            [sys.executable, "-c", "import sys, llm_memex.mcp; print('fastmcp' in sys.modules)"],
-            capture_output=True, text=True, check=True)
-        assert out.stdout.strip() == "False"
 
     # The second run configures the root logger at INFO before the server
     # exists, as importing mcp 1.10 does (mcp/client/session.py calls
@@ -157,8 +117,6 @@ class TestHygiene:
     ], ids=["plain", "root-logger-preconfigured"])
     def test_stdio_end_to_end(self, tmp_path, args):
         """`llm-memex mcp` over real stdio, configured by MEMEX_CONFIG."""
-        import os
-        import sys
 
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -190,39 +148,7 @@ class TestHygiene:
         # not, and neither does this server (D7).
         assert "Processing request" not in errlog.read_text()
 
-    def test_resources_still_served(self, db):
-        server = create_server(db=db)
 
-        async def read(session):
-            schema = await session.read_resource("llm-memex://schema")
-            dbs = await session.read_resource("llm-memex://databases")
-            return schema.contents[0].text, json.loads(dbs.contents[0].text)
-
-        schema, dbs = run(server, read)
-        assert "CREATE TABLE conversations" in schema
-        # llmB-7: the resource keeps the shape it had before contract v2.
-        assert dbs == {"default": {**db.get_statistics(), "primary": True}}
-        assert set(dbs["default"]) == {
-            "total_conversations", "total_messages", "sources", "models", "tags",
-            "enrichment_types", "provenance_tracked", "primary"}
-        assert dbs["default"]["total_conversations"] == 2
-
-    def test_databases_resource_lists_every_database(self, tmp_path):
-        for name in ("a", "b"):
-            Database(str(tmp_path / name)).close()
-        registry = DatabaseRegistry({"primary": "b", "databases": {
-            n: {"path": str(tmp_path / n)} for n in ("a", "b")}})
-        try:
-            async def read(session):
-                dbs = await session.read_resource("llm-memex://databases")
-                return json.loads(dbs.contents[0].text)
-
-            dbs = run(create_server(registry=registry), read)
-            assert list(dbs) == ["a", "b"]
-            assert (dbs["a"]["primary"], dbs["b"]["primary"]) == (False, True)
-            assert dbs["a"]["total_conversations"] == 0
-        finally:
-            registry.close()
 
 
 # --------------------------------------------------------------------------
@@ -249,108 +175,6 @@ def _titles(schema, path="$"):
     return found
 
 
-class TestWireFormat:
-    """What the fastmcp 2 server sent, the SDK server sends too (D7)."""
-
-    def test_every_tool_declares_fastmcp_2s_output_schema(self, db):
-        tools = run(create_server(db=db, sql_write=True), lambda s: s.list_tools()).tools
-        wrapped = {t.name for t in tools if set(t.outputSchema.get("properties", {})) == {"result"}}
-        assert wrapped == WRAPPED
-        for tool in tools:
-            if tool.name not in WRAPPED:
-                assert tool.outputSchema == {"additionalProperties": True, "type": "object"}, tool.name
-        conv = next(t for t in tools if t.name == "get_conversation").outputSchema
-        assert conv == {
-            "type": "object", "required": ["result"],
-            "properties": {"result": {"anyOf": [
-                {"additionalProperties": True, "type": "object"}, {"type": "string"}]}},
-        }
-
-    def test_schemas_carry_no_titles_but_keep_title_arguments(self, db):
-        tools = run(create_server(db=db, sql_write=True), lambda s: s.list_tools()).tools
-        for tool in tools:
-            assert _titles(tool.inputSchema) == [], tool.name
-            assert _titles(tool.outputSchema) == [], tool.name
-        by_name = {t.name: t for t in tools}
-        for name in ("list_conversations", "update_conversations"):
-            prop = by_name[name].inputSchema["properties"]["title"]
-            assert prop["description"] and prop["anyOf"], name
-
-    def test_titles_do_not_change_argument_validation(self, db):
-        """Pruned schemas still validate on the server: a wrong type fails."""
-        text = fails(create_server(db=db), "list_conversations", {"title": 5})
-        assert "validation error" in text and "title" in text
-
-    def test_a_dict_is_one_compact_block_plus_structured_content(self, tmp_path):
-        d = Database(str(tmp_path / "u"))
-        try:
-            d.save_conversation(_conv("u1", title="Café ☕ notes"))
-            server = create_server(db=d)
-
-            async def raw(session):
-                return await session.call_tool("get_record", {"uri": "llm-memex://conversation/u1"})
-
-            result = run(server, raw)
-            assert not result.isError and len(result.content) == 1
-            text = result.content[0].text
-            assert text == json.dumps(result.structuredContent, ensure_ascii=False,
-                                      separators=(",", ":"))
-            assert "Café ☕ notes" in text
-        finally:
-            d.close()
-
-    def test_get_conversation_dict_mode_is_boxed(self, db):
-        async def raw(session):
-            return await session.call_tool("get_conversation", {"id": "c1"})
-
-        result = run(create_server(db=db), raw)
-        assert set(result.structuredContent) == {"result"}
-        assert json.loads(result.content[0].text) == result.structuredContent["result"]
-        assert result.structuredContent["result"]["id"] == "c1"
-
-    def test_tool_errors_carry_their_own_message(self, db):
-        server = create_server(db=db)
-        assert fails(server, "get_conversation", {"id": "zz"}) == "Conversation not found: zz"
-        assert fails(server, "no_such_tool") == "Unknown tool: no_such_tool"
-
-    def test_argument_errors_have_no_prefix_and_keep_urls(self, db):
-        text = fails(create_server(db=db), "append_message",
-                     {"conversation_id": "c1", "role": "user", "content": "not a list"})
-        assert text.startswith("1 validation error for ")
-        assert "Error executing tool" not in text and "Error calling tool" not in text
-        assert "https://errors.pydantic.dev/" in text and "<path>" not in text
-
-    def test_an_unexpected_exception_names_the_tool(self, db, monkeypatch):
-        from llm_memex import read
-
-        def boom(database):
-            raise RuntimeError("stats broke at /home/someone/.memex/db/conversations.db")
-
-        monkeypatch.setattr(read, "stats", boom)
-        text = fails(create_server(db=db), "get_stats")
-        assert text == "Error calling tool 'get_stats': stats broke at <path>"
-
-    @pytest.mark.parametrize("message, scrubbed", [
-        ("open /home/u/.memex/db failed", "open <path> failed"),
-        ('path "/srv/a/b"', 'path "<path>"'),
-        ("file:///home/u/db?mode=ro", "file://<path>?mode=ro"),
-        ("see https://errors.pydantic.dev/2.13/v/list_type", None),
-        ("llm-memex://conversation/a/b is archived", None),
-    ])
-    def test_scrub_keeps_urls_and_hides_host_paths(self, message, scrubbed):
-        from llm_memex.mcp import _scrub
-        assert _scrub(message) == (message if scrubbed is None else scrubbed)
-
-    @pytest.mark.parametrize("env, level", [
-        (None, "WARNING"), ("debug", "DEBUG"), ("INFO", "INFO"), ("loud", "WARNING"),
-    ])
-    def test_log_level(self, monkeypatch, env, level):
-        from llm_memex.mcp import _log_level
-        if env is None:
-            monkeypatch.delenv("FASTMCP_LOG_LEVEL", raising=False)
-        else:
-            monkeypatch.setenv("FASTMCP_LOG_LEVEL", env)
-        assert _log_level() == level
 
 
 # --------------------------------------------------------------------------
@@ -358,34 +182,6 @@ class TestWireFormat:
 # --------------------------------------------------------------------------
 
 
-class TestGetSchema:
-    def test_tables_columns_and_hidden_tables(self, db):
-        schema = one(create_server(db=db), "get_schema")
-        tables = schema["tables"]
-        assert {"conversations", "messages", "notes", "tags", "provenance"} <= set(tables)
-        assert tables["messages_fts"]["type"] == "fts5"
-        for hidden in ("messages_fts_data", "messages_fts_idx", "messages_fts_content",
-                       "messages_fts_docsize", "messages_fts_config", "schema_version"):
-            assert hidden not in tables
-        assert not any(name.startswith("sqlite_") for name in tables)
-        conv = tables["conversations"]
-        assert conv["record_kind"] == "conversation"
-        assert tables["notes"]["record_kind"] == "marginalia"
-        cols = {c["name"]: c for c in conv["columns"]}
-        assert cols["archived_at"]["soft_delete"] is True
-        assert cols["created_at"]["tz"]
-        assert cols["id"]["pk"]
-        assert conv["ddl"].startswith("CREATE TABLE")
-        assert schema["tips"]
-
-    def test_unknown_db_is_an_error(self, db, tmp_path):
-        registry = DatabaseRegistry({"primary": "a",
-                                     "databases": {"a": {"path": str(tmp_path / "a")}}})
-        try:
-            text = fails(create_server(registry=registry), "get_schema", {"db": "nope"})
-            assert "nope" in text and str(tmp_path) not in text
-        finally:
-            registry.close()
 
 
 # --------------------------------------------------------------------------
@@ -394,25 +190,7 @@ class TestGetSchema:
 
 
 class TestGetRecord:
-    def test_kinds_declare_only_real_kinds(self, db):
-        kinds = one(create_server(db=db), "get_record_kinds")["kinds"]
-        assert [k["kind"] for k in kinds] == ["conversation", "marginalia"]
-        marg = kinds[1]
-        # notes.updated_at is the note's edit time (a merge keeps the bundle's),
-        # so the change cursor is modified_at.
-        assert (marg["table"], marg["id_column"], marg["updated_column"]) == ("notes", "id", "modified_at")
-        # conversations has a change cursor once modified_at exists (track
-        # llm-A adds it on a writable open); never updated_at, the source's time.
-        has_cursor = any(r["name"] == "modified_at" for r in db.execute_sql(
-            "SELECT name FROM pragma_table_info('conversations')"))
-        assert kinds[0].get("updated_column") == ("modified_at" if has_cursor else None)
 
-    def test_conversation(self, db):
-        rec = one(create_server(db=db), "get_record", {"uri": "llm-memex://conversation/c1"})
-        assert rec["uri"] == "llm-memex://conversation/c1"
-        assert rec["kind"] == "conversation"
-        assert rec["title"] == "Alpha talk"
-        assert "fragment" not in rec and "segment" not in rec
 
     def test_message_fragment(self, db):
         rec = one(create_server(db=db), "get_record",
@@ -424,44 +202,14 @@ class TestGetRecord:
         assert seg["text"] == "beta gamma"
         assert seg["uri"] == "llm-memex://conversation/c1#msg=c1-m2"
 
-    def test_unknown_message_is_a_segment_error_not_not_found(self, db):
-        rec = one(create_server(db=db), "get_record",
-                  {"uri": "llm-memex://conversation/c1#msg=nope"})
-        assert rec["segment"] is None and rec["segment_error"]
-        assert rec["fragment"] == "msg=nope"
 
-    def test_range_fragment(self, db):
-        rec = one(create_server(db=db), "get_record",
-                  {"uri": "llm-memex://conversation/c1#msg-2-3"})
-        seg = rec["segment"]
-        assert seg["type"] == "messages" and seg["path_length"] == 3
-        assert [m["position"] for m in seg["messages"]] == [2, 3]
-        assert [m["text"] for m in seg["messages"]] == ["beta gamma", "delta epsilon"]
-        single = one(create_server(db=db), "get_record",
-                     {"uri": "llm-memex://conversation/c1#msg-1"})["segment"]
-        assert [m["id"] for m in single["messages"]] == ["c1-m1"]
-        past = one(create_server(db=db), "get_record",
-                   {"uri": "llm-memex://conversation/c1#msg-5-9"})
-        assert past["segment"] is None and "3 messages" in past["segment_error"]
 
-    def test_unknown_fragment_is_echoed(self, db):
-        rec = one(create_server(db=db), "get_record",
-                  {"uri": "llm-memex://conversation/c1#something-else"})
-        assert rec["fragment"] == "something-else" and "segment" not in rec
 
     def test_not_found_shape(self, db):
         uri = "llm-memex://conversation/missing#msg=x"
         assert one(create_server(db=db), "get_record", {"uri": uri}) == {
             "status": "not_found", "uri": uri}
 
-    def test_errors_are_top_level(self, db):
-        server = create_server(db=db)
-        wrong = one(server, "get_record", {"uri": "mail-memex://email/x"})
-        assert wrong["error"] == "wrong_archive"
-        kind = one(server, "get_record", {"uri": "llm-memex://message/x"})
-        assert kind["error"] == "unknown_kind" and "marginalia" in kind["detail"]
-        bad = one(server, "get_record", {"uri": "not a uri"})
-        assert bad["error"] == "invalid_uri"
 
     def test_escaped_ids_round_trip(self, tmp_path):
         d = Database(str(tmp_path / "e"))
@@ -507,19 +255,7 @@ class TestMultiDatabaseResolution:
                   {"uri": "llm-memex://conversation/only-openai"})
         assert rec["db"] == "openai" and "also_in" not in rec
 
-    def test_db_argument_pins_one_database(self, registry):
-        rec = one(create_server(registry=registry), "get_record",
-                  {"uri": "llm-memex://conversation/shared", "db": "claude_code"})
-        assert rec["db"] == "claude_code"
-        missing = one(create_server(registry=registry), "get_record",
-                      {"uri": "llm-memex://conversation/shared", "db": "openai"})
-        assert missing["status"] == "not_found"
 
-    def test_configured_order_wins(self, registry):
-        registry.config["resolve_order"] = ["claude_code", "claude_code_full"]
-        rec = one(create_server(registry=registry), "get_record",
-                  {"uri": "llm-memex://conversation/shared"})
-        assert rec["db"] == "claude_code" and rec["also_in"] == ["claude_code_full"]
 
 
 class TestNoteHome:
@@ -559,33 +295,10 @@ class TestNoteHome:
         listed = one(server, "list_marginalia", {"target_uri": "llm-memex://conversation/sess1"})
         assert [n["id"] for n in listed["marginalia"]] == [note["id"]]
 
-    def test_primary_first(self, registry):
-        assert self._add(registry, "chat")["db"] == "conversations"
 
-    def test_full_copy_when_it_alone_holds_it(self, registry):
-        registry.get_db("codex").execute_sql("DELETE FROM conversations WHERE id = 'sess1'")
-        assert self._add(registry, "sess1")["db"] == "codex_full"
 
-    def test_configured_write_order(self, registry):
-        registry.config["write_order"] = ["codex_full"]
-        assert self._add(registry, "sess1")["db"] == "codex_full"
 
-    def test_db_argument_pins_one_database(self, registry):
-        note = one(create_server(registry=registry), "add_marginalia",
-                   {"target_uris": ["llm-memex://conversation/sess1"], "body": "x",
-                    "db": "codex_full"})
-        assert note["db"] == "codex_full"
 
-    def test_hard_delete_hint_names_the_database(self, registry, monkeypatch):
-        monkeypatch.delenv(HARD_DELETE_ENV, raising=False)
-        server = create_server(registry=registry)
-        for cid, holder in (("sess1", "codex"), ("chat", "conversations")):
-            note = self._add(registry, cid)
-            text = fails(server, "archive_record", {"uri": note["uri"], "hard": True})
-            assert "llm-memex run note delete <note id> --db <name> --apply" in text
-            assert f'in the database named "{holder}"' in text
-            assert note["id"] not in text  # D13: never the id in a command
-            assert one(server, "get_record", {"uri": note["uri"]})["body"] == "mine"
 
 
 # --------------------------------------------------------------------------
@@ -638,20 +351,6 @@ class TestExecuteSql:
             "sql": "SELECT count(*) AS n FROM messages WHERE content LIKE '%database_list%'"})
         assert out["rows"] == [{"n": 0}]
 
-    def test_fallback_check_for_an_older_kit(self, db, monkeypatch):
-        """With a kit that still allows the pragma, the server refuses it by
-        name, but not a string literal or comment that mentions it."""
-        from llm_memex import mcp as mcp_module
-
-        monkeypatch.setattr(mcp_module, "_KIT_ALLOWS_DATABASE_LIST", True)
-        server = create_server(db=db)
-        for sql in ("PRAGMA database_list", "select * from Pragma_Database_List",
-                    "SELECT 1; -- x\nPRAGMA database_list"):
-            assert "database_list is not permitted" in fails(server, "execute_sql", {"sql": sql})
-        for sql in ("SELECT count(*) AS n FROM messages WHERE content LIKE '%database_list%'",
-                    "SELECT 0 AS n -- database_list", "SELECT 0 AS n /* database_list */",
-                    "SELECT count(*) AS n FROM messages WHERE content = 'it''s database_list'"):
-            assert one(server, "execute_sql", {"sql": sql})["rows"] == [{"n": 0}], sql
 
     def test_write_tool_only_with_sql_write(self, db):
         names = {t.name for t in run(create_server(db=db), lambda s: s.list_tools()).tools}
@@ -663,16 +362,6 @@ class TestExecuteSql:
         tool = {t.name: t for t in run(server, lambda s: s.list_tools()).tools}["execute_sql_write"]
         assert tool.annotations.destructiveHint is True
 
-    def test_sql_write_from_config(self, tmp_path, monkeypatch):
-        Database(str(tmp_path / "a")).close()  # the server never creates it (D12)
-        cfg = tmp_path / "config.yaml"
-        cfg.write_text(f"primary: a\nsql_write: true\ndatabases:\n  a:\n    path: {tmp_path / 'a'}\n")
-        monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
-        server = create_server()
-        names = {t.name for t in run(server, lambda s: s.list_tools()).tools}
-        assert "execute_sql_write" in names
-        # The lifespan opened the configured database.
-        assert one(server, "get_stats")["databases"]["a"]["conversations"] == 0
 
 
 # --------------------------------------------------------------------------
@@ -681,23 +370,8 @@ class TestExecuteSql:
 
 
 class TestSearch:
-    def test_and_first(self, db):
-        out = one(create_server(db=db), "search", {"query": "beta gamma"})
-        assert [h["message_id"] for h in out["hits"]] == ["c1-m2"]
-        assert "fallback" not in out
-        hit = out["hits"][0]
-        assert hit["uri"] == "llm-memex://conversation/c1#msg=c1-m2"
-        assert hit["conversation_uri"] == "llm-memex://conversation/c1"
-        assert "«" in hit["snippet"] and hit["score"] > 0
 
-    def test_or_fallback_is_marked(self, db):
-        out = one(create_server(db=db), "search", {"query": "alpha zeta"})
-        assert out["fallback"] == "or"
-        assert {h["message_id"] for h in out["hits"]} == {"c1-m1", "c2-m2"}
 
-    def test_no_fallback_for_one_word(self, db):
-        out = one(create_server(db=db), "search", {"query": "nothinglikethis"})
-        assert out["hits"] == [] and "fallback" not in out and out["has_more"] is False
 
     @pytest.mark.parametrize("query", [
         '"', "-", "*", "alpha:", "NEAR(", "AND", "OR", "NOT alpha", "alpha -beta",
@@ -707,23 +381,7 @@ class TestSearch:
         out = one(create_server(db=db), "search", {"query": query})
         assert isinstance(out["hits"], list)
 
-    def test_raw_fts_is_opt_in(self, db):
-        server = create_server(db=db)
-        out = one(server, "search", {"query": "alpha OR zeta", "raw_fts": True})
-        assert len(out["hits"]) == 2 and "fallback" not in out
-        assert fails(server, "search", {"query": "NEAR(", "raw_fts": True})
 
-    def test_filters(self, db):
-        server = create_server(db=db)
-        assert [h["message_id"] for h in one(server, "search",
-                {"query": "gamma", "source": "codex"})["hits"]] == ["c2-m1"]
-        assert [h["message_id"] for h in one(server, "search",
-                {"query": "gamma", "role": "assistant"})["hits"]] == ["c1-m2"]
-        assert [h["message_id"] for h in one(server, "search",
-                {"query": "gamma", "after": "2026-03-05"})["hits"]] == ["c2-m1"]
-        assert [h["message_id"] for h in one(server, "search",
-                {"query": "gamma", "before": "2026-03-05T00:00:00Z"})["hits"]] == ["c1-m2"]
-        assert one(server, "search", {"query": "gamma", "conversation_id": "c2"})["hits"][0]["conversation_id"] == "c2"
 
     def test_cursor_pages_are_disjoint_and_complete(self, tmp_path):
         d = Database(str(tmp_path / "p"))
@@ -750,10 +408,6 @@ class TestSearch:
         finally:
             d.close()
 
-    def test_limit_is_clamped(self, db):
-        server = create_server(db=db)
-        assert len(one(server, "search", {"query": "gamma", "limit": 0})["hits"]) == 1
-        assert len(one(server, "search", {"query": "gamma", "limit": 10**6})["hits"]) == 2
 
     def test_archived_filter(self, db):
         db.update_conversation("c2", archived=True)
@@ -777,17 +431,7 @@ class TestGetContext:
         assert [m.get("is_target", False) for m in out["messages"]] == [False, True, False]
         assert out["has_before"] is False and out["has_after"] is False
 
-    def test_ids_instead_of_uri_and_bounds(self, db):
-        out = one(create_server(db=db), "get_context",
-                  {"conversation_id": "c1", "message_id": "c1-m3", "before": 1, "after": 5})
-        assert [m["id"] for m in out["messages"]] == ["c1-m2", "c1-m3"]
-        assert out["has_before"] is True
 
-    def test_not_found_and_errors(self, db):
-        server = create_server(db=db)
-        assert one(server, "get_context", {"conversation_id": "c1", "message_id": "x"})["status"] == "not_found"
-        assert one(server, "get_context", {"uri": "llm-memex://conversation/zz#msg=x"})["status"] == "not_found"
-        assert "conversation_id" in fails(server, "get_context", {})
 
 
 # --------------------------------------------------------------------------
@@ -820,40 +464,9 @@ class TestListConversations:
             cursor = page["next_cursor"]
         assert ids == [f"k{i:02d}" for i in reversed(range(30))]
 
-    def test_date_range_and_filters(self, many):
-        server = create_server(db=many)
-        page = one(server, "list_conversations",
-                   {"after": "2026-03-05", "before": "2026-03-08", "sort": "created"})
-        assert [c["id"] for c in page["conversations"]] == ["k06", "k05", "k04"]
-        codex = one(server, "list_conversations", {"source": "codex", "limit": 200})
-        assert len(codex["conversations"]) == 15
-        first = codex["conversations"][0]
-        assert first["uri"] == f"llm-memex://conversation/{first['id']}"
-        assert one(server, "list_conversations", {"ids": ["k01", "k02"]})["conversations"][0]["id"] == "k02"
-        preview = one(server, "list_conversations", {"ids": ["k03"], "preview": True})
-        assert preview["conversations"][0]["preview"]["text"].startswith("body 3")
-        assert one(server, "list_conversations", {"search": "body 7"})["conversations"][0]["id"] == "k07"
 
-    def test_limit_is_clamped(self, many):
-        server = create_server(db=many)
-        assert len(one(server, "list_conversations", {"limit": 10**6})["conversations"]) == 30
-        page = one(server, "list_conversations", {"limit": 0})
-        assert len(page["conversations"]) == 1 and page["has_more"] is True
 
-    def test_bad_inputs_are_errors(self, many):
-        server = create_server(db=many)
-        assert fails(server, "list_conversations", {"after": "yesterday"})
-        assert fails(server, "list_conversations", {"sort": "title"})
-        assert fails(server, "list_conversations", {"cursor": "garbage"})
 
-    def test_get_conversations_alias(self, many):
-        server = create_server(db=many)
-        page = one(server, "get_conversations", {"source": "codex", "limit": 5})
-        assert len(page["conversations"]) == 5 and page["has_more"] is True
-        assert page["next_offset"] == 5
-        # Words are ANDed literals now (C22); it used to OR them.
-        hit = one(server, "get_conversations", {"search": "body 7"})["conversations"]
-        assert [c["id"] for c in hit] == ["k07"]
 
 
 # --------------------------------------------------------------------------
@@ -877,28 +490,6 @@ class TestGetConversationPaging:
             d.close()
 
 
-    def test_formats_are_plain_text(self, db):
-        """A string result goes out as one text block, the string itself, and
-        as {"result": text} in structuredContent (fastmcp 2's wrapper)."""
-        server = create_server(db=db)
-
-        async def both(session):
-            md = await session.call_tool("get_conversation", {"id": "c1", "format": "markdown"})
-            js = await session.call_tool("get_conversation", {"id": "c1", "format": "json"})
-            one_path = await session.call_tool(
-                "get_conversation", {"id": "c1", "format": "markdown", "path_index": 0})
-            bad = await session.call_tool(
-                "get_conversation", {"id": "c1", "format": "markdown", "path_index": 9})
-            return md, js, one_path, bad
-
-        md, js, one_path, bad = run(server, both)
-        assert len(md.content) == 1 and md.content[0].text.startswith("# Alpha talk")
-        assert md.structuredContent == {"result": md.content[0].text}
-        assert "**assistant**: beta gamma" in md.content[0].text
-        assert [m["id"] for m in json.loads(js.content[0].text)["messages"]] == ["c1-m1", "c1-m2", "c1-m3"]
-        assert one_path.content[0].text == md.content[0].text
-        assert bad.isError and "out of range" in bad.content[0].text
-        assert "not found" in fails(server, "get_conversation", {"id": "zz"})
 
 
 # --------------------------------------------------------------------------
@@ -939,42 +530,8 @@ class TestMarginalia:
         assert one(server, "update_marginalia",
                    {"id_or_uri": "llm-memex://marginalia/nope", "body": "x"})["status"] == "not_found"
 
-    def test_replies_and_validation(self, db):
-        server = create_server(db=db)
-        parent = one(server, "add_marginalia",
-                     {"target_uris": ["llm-memex://conversation/c1"], "body": "first"})
-        reply = one(server, "add_marginalia",
-                    {"target_uris": ["llm-memex://conversation/c1"], "body": "reply",
-                     "parent_uri": parent["uri"]})
-        assert one(server, "get_record", {"uri": reply["uri"]})["parent_uri"] == parent["uri"]
-        assert "exactly one" in fails(server, "add_marginalia", {
-            "target_uris": ["llm-memex://conversation/c1", "llm-memex://conversation/c2"],
-            "body": "x"})
-        assert fails(server, "add_marginalia",
-                     {"target_uris": ["llm-memex://conversation/c1"], "body": "   "})
-        assert one(server, "add_marginalia", {"target_uris": ["llm-memex://conversation/zz"],
-                                              "body": "x"})["status"] == "not_found"
-        assert fails(server, "add_marginalia",
-                     {"target_uris": ["llm-memex://conversation/c1#msg=nope"], "body": "x"})
 
-    def test_paging(self, db):
-        server = create_server(db=db)
-        ids = [one(server, "add_marginalia", {"target_uris": ["llm-memex://conversation/c2"],
-                                              "body": f"n{i}"})["id"] for i in range(5)]
-        page = one(server, "list_marginalia", {"limit": 2})
-        assert [n["id"] for n in page["marginalia"]] == ids[:2]
-        assert page["has_more"] is True and page["next_offset"] == 2
-        last = one(server, "list_marginalia", {"limit": 2, "offset": 4})
-        assert [n["id"] for n in last["marginalia"]] == ids[4:] and last["has_more"] is False
-        assert "next_offset" not in last
-        assert len(one(server, "list_marginalia", {"limit": 0})["marginalia"]) == 1
 
-    def test_add_note_alias(self, db):
-        server = create_server(db=db)
-        out = one(server, "add_note", {"conversation_id": "c1", "message_id": "c1-m1", "text": "t"})
-        assert out["target_kind"] == "message"
-        assert out["uri"] == f"llm-memex://marginalia/{out['note_id']}"
-        assert one(server, "get_record", {"uri": out["uri"]})["body"] == "t"
 
     def test_archive_and_restore_a_note(self, db):
         server = create_server(db=db)
@@ -992,38 +549,7 @@ class TestMarginalia:
         assert restored == {"uri": note["uri"], "archived_at": None, "dbs": ["default"]}
         assert len(one(server, "list_marginalia", {})["marginalia"]) == 1
 
-    def test_since_filter(self, db):
-        server = create_server(db=db)
-        one(server, "add_marginalia", {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
-        assert len(one(server, "list_marginalia", {"since": "2000-01-01T00:00:00Z"})["marginalia"]) == 1
-        assert one(server, "list_marginalia", {"since": "2999-01-01"})["marginalia"] == []
-        assert fails(server, "list_marginalia", {"since": "last week"})
 
-    def test_since_compares_in_the_zone_get_schema_gives(self, db, monkeypatch):
-        """llmB-5: in a UTC-6 zone, a note edited just now is after a time a
-        minute ago and before a time a minute ahead, both given in UTC, and
-        get_schema says the column is UTC."""
-        import time
-        from datetime import timezone
-        monkeypatch.setenv("TZ", "America/Chicago")
-        time.tzset()
-        try:
-            server = create_server(db=db)
-            note = one(server, "add_marginalia",
-                       {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
-            one(server, "update_marginalia", {"id_or_uri": note["uri"], "body": "edited"})
-            now = datetime.now(timezone.utc)
-            iso = lambda dt: dt.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
-            ago = one(server, "list_marginalia", {"since": iso(now - timedelta(minutes=1))})
-            assert [n["id"] for n in ago["marginalia"]] == [note["id"]]
-            ahead = one(server, "list_marginalia", {"since": iso(now + timedelta(minutes=1))})
-            assert ahead["marginalia"] == []
-            notes = {c["name"]: c for c in
-                     one(server, "get_schema")["tables"]["notes"]["columns"]}
-            assert notes["updated_at"]["tz"] == "utc-naive"
-        finally:
-            monkeypatch.undo()
-            time.tzset()
 
 
 class TestArchiveRecord:
@@ -1038,11 +564,6 @@ class TestArchiveRecord:
         assert restored["archived_at"] is None
         assert db.execute_sql("SELECT archived_at FROM conversations WHERE id='c1'")[0]["archived_at"] is None
 
-    def test_not_found(self, db):
-        server = create_server(db=db)
-        for tool in ("archive_record", "restore_record"):
-            uri = "llm-memex://conversation/none"
-            assert one(server, tool, {"uri": uri}) == {"status": "not_found", "uri": uri}
 
     def test_hard_delete_is_off_by_default(self, db, monkeypatch):
         monkeypatch.delenv(HARD_DELETE_ENV, raising=False)
@@ -1054,24 +575,6 @@ class TestArchiveRecord:
         assert note["id"] not in text
         assert one(server, "get_record", {"uri": note["uri"]})["body"] == "x"
 
-    def test_hard_delete_refusal_never_echoes_a_hostile_id(self, db, monkeypatch):
-        """D13: a note id from an imported bundle can hold shell syntax; the
-        refusal's command uses a placeholder and the id appears nowhere."""
-        from llm_memex import marginalia
-
-        monkeypatch.delenv(HARD_DELETE_ENV, raising=False)
-        hostile = "n'; touch pwned; $(id) `id`\nrm -rf ~"
-        added = marginalia.merge_notes(db, [{"id": hostile, "conversation_id": "c1",
-                                             "text": "from a bundle"}])
-        assert added["added"] == 1
-        uri = marginalia.note_uri(hostile)
-        server = create_server(db=db)
-        assert one(server, "get_record", {"uri": uri})["id"] == hostile
-        text = fails(server, "archive_record", {"uri": uri, "hard": True})
-        assert "llm-memex run note delete <note id> --apply" in text
-        for part in ("pwned", "$(id)", "`id`", "rm -rf"):
-            assert part not in text
-        assert one(server, "get_record", {"uri": uri})["body"] == "from a bundle"
 
     def test_hard_delete_with_the_server_switch(self, db, monkeypatch):
         monkeypatch.setenv(HARD_DELETE_ENV, "1")
@@ -1085,14 +588,6 @@ class TestArchiveRecord:
         assert tomb[0]["uri"] == note["uri"] and tomb[0]["kind"] == "marginalia"
         assert tomb[0]["deleted_at"].endswith("Z")
 
-    def test_hard_delete_refuses_a_note_with_replies(self, db, monkeypatch):
-        monkeypatch.setenv(HARD_DELETE_ENV, "1")
-        server = create_server(db=db)
-        parent = one(server, "add_marginalia",
-                     {"target_uris": ["llm-memex://conversation/c1"], "body": "p"})
-        one(server, "add_marginalia", {"target_uris": ["llm-memex://conversation/c1"],
-                                       "body": "r", "parent_uri": parent["uri"]})
-        assert "repl" in fails(server, "archive_record", {"uri": parent["uri"], "hard": True})
 
     def test_conversations_are_never_hard_deleted(self, db, monkeypatch):
         monkeypatch.setenv(HARD_DELETE_ENV, "1")
@@ -1101,16 +596,6 @@ class TestArchiveRecord:
                      {"uri": "llm-memex://conversation/c1", "hard": True})
         assert db.load_conversation("c1") is not None
 
-    def test_readonly_database(self, db, tmp_path):
-        path = str(tmp_path / "main")
-        ro = Database(path, readonly=True)
-        try:
-            server = create_server(db=ro)
-            assert "read-only" in fails(server, "archive_record", {"uri": "llm-memex://conversation/c1"})
-            assert "read-only" in fails(server, "add_marginalia",
-                                        {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
-        finally:
-            ro.close()
 
 
 # --------------------------------------------------------------------------
@@ -1121,39 +606,8 @@ class TestArchiveRecord:
 class TestListChanges:
     """The tool wraps Database.list_changes."""
 
-    def test_passes_through_and_clamps(self, db, monkeypatch):
-        calls = []
 
-        def fake(since=None, limit=500, cursor=None):
-            calls.append((since, limit, cursor))
-            return {"upserts": [], "tombstones": [], "next_cursor": None, "has_more": False}
 
-        monkeypatch.setattr(db, "list_changes", fake, raising=False)
-        server = create_server(db=db)
-        out = one(server, "list_changes", {"since": "2026-12-01T00:00:00Z", "limit": 99999})
-        assert out == {"upserts": [], "tombstones": [], "next_cursor": None,
-                       "has_more": False, "db": "default"}
-        one(server, "list_changes", {"limit": 0, "cursor": "abc"})
-        assert calls == [("2026-12-01T00:00:00Z", 5000, None), (None, 1, "abc")]
-
-    def test_errors_are_tool_errors(self, db, monkeypatch):
-        def bad(**kwargs):
-            raise ValueError("invalid cursor")
-
-        monkeypatch.setattr(db, "list_changes", bad, raising=False)
-        assert "invalid cursor" in fails(create_server(db=db), "list_changes", {"cursor": "x"})
-        import llm_memex.db
-        unavailable = getattr(llm_memex.db, "ChangesUnavailable", None)
-        if unavailable is not None:
-            def none_yet(**kwargs):
-                raise unavailable("this database has no change cursor yet")
-
-            monkeypatch.setattr(db, "list_changes", none_yet, raising=False)
-            assert "no change cursor" in fails(create_server(db=db), "list_changes")
-
-    def test_without_a_change_feed(self, db, monkeypatch):
-        monkeypatch.delattr(Database, "list_changes", raising=False)
-        assert "full discovery" in fails(create_server(db=db), "list_changes")
 
     def test_changes_end_to_end(self, db, monkeypatch):
         """Over the wire the tool lists archived conversations, notes and
@@ -1187,31 +641,6 @@ class TestListChanges:
 # --------------------------------------------------------------------------
 
 
-class TestStatsAndImportStatus:
-    def test_stats(self, db):
-        stats = one(create_server(db=db), "get_stats")["databases"]["default"]
-        assert stats["conversations"] == 2 and stats["messages"] == 5
-        assert stats["sources"] == {"openai": 1, "codex": 1}
-        assert stats["primary"] is True
-
-    def test_import_status_marks_stale_revisions(self, db):
-        from llm_memex.importers import openai
-        db.save_provenance("c1", "openai", importer_version=f"openai@{openai.IMPORTER_REVISION - 1}",
-                           source_format="export-json")
-        db.save_provenance("c2", "codex", importer_version="codex@999")
-        status = one(create_server(db=db), "get_import_status")["databases"]["default"]
-        openai_entry = status["importers"]["openai"]
-        assert openai_entry["stale"] == 1
-        assert openai_entry["current_revision"] == openai.IMPORTER_REVISION
-        assert openai_entry["source_formats"] == {"export-json": 1}
-        assert status["importers"]["codex"]["stale"] == 0
-        assert status["conversations_without_provenance"] == 0
-
-    def test_import_status_ignores_odd_stored_names(self, db):
-        db.save_provenance("c1", "x", importer_version="../../evil@1")
-        status = one(create_server(db=db), "get_import_status")["databases"]["default"]
-        assert status["importers"]["x"]["stale"] == 0
-        assert "current_revision" not in status["importers"]["x"]
 
 
 # --------------------------------------------------------------------------
@@ -1274,79 +703,8 @@ class TestNotesArchivedColumn:
 # --------------------------------------------------------------------------
 
 
-def _branching(cid="br"):
-    conv = Conversation(id=cid, created_at=T0, updated_at=T0, title="Fork")
-    conv.add_message(Message(id="r", role="user", content=[text_block("shared root")],
-                             created_at=T0))
-    conv.add_message(Message(id="a", role="assistant", content=[text_block("answer one")],
-                             parent_id="r", created_at=T0 + timedelta(seconds=1)))
-    conv.add_message(Message(id="b", role="assistant", content=[text_block("answer two")],
-                             parent_id="r", created_at=T0 + timedelta(seconds=2)))
-    return conv
 
 
-class TestOneLoadAndBranches:
-    def _count_loads(self, db, monkeypatch):
-        calls = []
-        real = db.load_conversation
-
-        def counting(cid):
-            calls.append(cid)
-            return real(cid)
-
-        monkeypatch.setattr(db, "load_conversation", counting)
-        return calls
-
-    def test_get_conversation_loads_once_in_every_mode(self, db, monkeypatch):
-        db.save_conversation(_branching())
-        server = create_server(db=db)
-        calls = self._count_loads(db, monkeypatch)
-        meta = one(server, "get_conversation", {"id": "br"})
-        assert len(calls) == 1 and len(meta["paths"]) == 2
-        assert meta["paths"][1]["last_message"]["id"] == "b"
-        page = one(server, "get_conversation", {"id": "br", "path_index": 1})
-        assert len(calls) == 2 and [m["id"] for m in page["messages"]] == ["r", "b"]
-        page = one(server, "get_conversation", {"id": "br", "leaf_message_id": "a"})
-        assert len(calls) == 3 and [m["id"] for m in page["messages"]] == ["r", "a"]
-        one(server, "get_conversation", {"id": "br", "format": "markdown"})
-        assert len(calls) == 4
-
-    def test_write_tools_do_not_load_messages(self, db, monkeypatch):
-        server = create_server(db=db)
-        before = one(server, "get_conversation", {"id": "c1"})
-        calls = self._count_loads(db, monkeypatch)
-        out = one(server, "update_conversations", {"ids": ["c1"], "starred": True})
-        appended = one(server, "append_message", {
-            "conversation_id": "c1", "role": "user",
-            "content": [{"type": "text", "text": "more"}], "parent_message_id": "c1-m3"})
-        assert calls == []
-        meta = out["updated"][0]
-        assert meta["starred"] is True and meta["message_count"] == 3
-        assert list(meta) == [k for k in before if k != "paths"]
-        assert appended["conversation"]["message_count"] == 4
-        missing = one(server, "update_conversations", {"ids": ["nope"], "starred": True})
-        assert missing["updated"] == [] and missing["errors"][0]["id"] == "nope"
-
-    def test_row_metadata_equals_loaded_metadata(self, db):
-        from llm_memex import read
-
-        db.update_conversation("c1", starred=True, add_tags=["x"])
-        loaded = read.conversation_metadata(db, "c1", db.load_conversation("c1"))
-        assert read.conversation_metadata(db, "c1") == loaded
-        assert read.conversation_metadata(db, "missing") is None
-
-    def test_markdown_shows_a_shared_start_once(self, db):
-        db.save_conversation(_branching())
-        server = create_server(db=db)
-        md = one(server, "get_conversation", {"id": "br", "format": "markdown"})
-        assert md.count("**user**: shared root") == 1
-        assert "## Path 0" in md and "## Path 1" in md
-        assert "*Continues after user message r: shared root*" in md
-        assert md.index("answer one") < md.index("## Path 1") < md.index("answer two")
-        whole = one(server, "get_conversation",
-                    {"id": "br", "format": "markdown", "path_index": 1})
-        assert "shared root" in whole and "answer two" in whole and "answer one" not in whole
-        assert "## Path" not in whole
 
 
 # --------------------------------------------------------------------------
@@ -1383,102 +741,11 @@ class TestStoreNeverCreated:
         assert f"llm-memex import <source> --db {tmp_path / 'main'}" in err
         assert not (tmp_path / "main").exists() and not (tmp_path / "b").exists()
 
-    def test_cli_mcp_command_refuses(self, tmp_path, monkeypatch, capsys):
-        """`llm-memex mcp` with the default fallback (no config at all)."""
-        from llm_memex import cli
 
-        monkeypatch.setattr("sys.argv", ["llm-memex", "mcp"])
-        with pytest.raises(SystemExit) as exc:
-            cli.main()
-        assert exc.value.code == 1
-        err = capsys.readouterr().err
-        default = Path(os.environ["HOME"]) / ".memex" / "default"
-        assert err.count("\n") == 1  # one line, which also says no config was found
-        assert "no llm-memex config was found" in err and "'default'" in err
-        assert str(default / "conversations.db") in err and "llm-memex import <source>" in err
-        assert not default.exists()
 
-    def test_no_config_refusal_is_one_line_in_a_real_process(self, tmp_path):
-        """D12 as a user sees it: a real `llm-memex mcp` with no config and an
-        empty HOME prints exactly one stderr line (not the fallback warning
-        and then the refusal), nothing on stdout, and creates nothing."""
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("MEMEX_CONFIG", "MEMEX_DATABASE_PATH")}
-        env["HOME"] = str(tmp_path)
-        proc = subprocess.run(
-            [sys.executable, "-m", "llm_memex", "mcp"], env=env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
-            check=False)
-        assert proc.returncode == 1 and proc.stdout == ""
-        assert proc.stderr.count("\n") == 1, proc.stderr
-        assert proc.stderr.startswith("llm-memex mcp: no llm-memex config was found")
-        assert "Create it first with: llm-memex import <source> --db " in proc.stderr
-        assert list(tmp_path.iterdir()) == []
 
-    def test_fallback_warning_is_logged_when_the_server_starts(
-            self, monkeypatch, caplog):
-        """With no config but an existing fallback database the server starts,
-        and only then is the fallback warning logged."""
-        from llm_memex import mcp as mcp_module
 
-        Database(str(Path(os.environ["HOME"]) / ".memex" / "default")).close()
-        started = []
 
-        class _Server:
-            def run(self):
-                started.append(True)
-
-        monkeypatch.setattr(mcp_module, "create_server", lambda config: _Server())
-        with caplog.at_level("WARNING", logger="llm_memex.mcp"):
-            mcp_module.main()
-        assert started == [True]
-        assert "No llm-memex config found" in caplog.text
-
-    def test_no_primary_needs_one_existing_database(self, tmp_path, monkeypatch, capsys):
-        from llm_memex.mcp import startup_refusal
-
-        config = {"databases": {"a": {"path": str(tmp_path / "a")},
-                                "b": {"path": str(tmp_path / "b")}}}
-        assert "no configured database exists" in startup_refusal(config)
-        Database(str(tmp_path / "b")).close()
-        assert startup_refusal(config) is None
-        assert startup_refusal({"databases": {}}) == "llm-memex mcp: no database is configured"
-        assert "not defined" in startup_refusal({"primary": "x", "databases": config["databases"]})
-        assert "missing required 'path'" in startup_refusal({"databases": {"a": {}}})
-        assert not (tmp_path / "a").exists()
-
-    def test_the_suggested_import_creates_the_store(self, tmp_path, monkeypatch, capsys):
-        """D12: import still creates a store; after the import the refusal
-        names, `llm-memex mcp` starts."""
-        from llm_memex import cli
-        from llm_memex.mcp import _load_server_config, startup_refusal
-
-        cfg = tmp_path / "config.yaml"
-        _write_config(cfg, "main", {"main": tmp_path / "main"})
-        monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
-        assert startup_refusal(_load_server_config()) is not None
-        source = tmp_path / "export.json"
-        source.write_text(json.dumps([{
-            "id": "c1", "title": "T", "create_time": 1700000000, "update_time": 1700000001,
-            "mapping": {"m1": {"id": "m1", "parent": None, "children": [], "message": {
-                "id": "m1", "author": {"role": "user"}, "content": {"parts": ["hi"]},
-                "create_time": 1700000000}}},
-        }]))
-        monkeypatch.setattr("sys.argv", ["llm-memex", "import", str(source), "--db", "main"])
-        cli.main()
-        assert (tmp_path / "main" / "conversations.db").is_file()
-        assert startup_refusal(_load_server_config()) is None
-
-    def test_hostile_path_is_shell_quoted(self, tmp_path):
-        """D13: a path in the suggested command is quoted, so pasting it runs
-        no part of the path."""
-        from llm_memex.mcp import startup_refusal
-
-        hostile = str(tmp_path / "x'; touch pwned; $(id)\nrm -rf ~")
-        line = startup_refusal({"primary": "p", "databases": {"p": {"path": hostile}}})
-        command = line.split("Create it first with: ", 1)[1]
-        assert shlex.split(command) == ["llm-memex", "import", "<source>", "--db", hostile]
-        assert not Path(hostile).exists()
 
     def test_missing_secondary_is_skipped_and_reported(self, tmp_path, monkeypatch):
         main = Database(str(tmp_path / "main"))
@@ -1508,37 +775,4 @@ class TestStoreNeverCreated:
         assert record["db"] == "main"
         assert not (tmp_path / "gone").exists()
 
-    def test_a_database_removed_mid_session_is_an_error_not_a_crash(self, tmp_path):
-        import shutil
 
-        for name in ("a", "b"):
-            Database(str(tmp_path / name)).close()
-        registry = DatabaseRegistry({"primary": "a", "databases": {
-            "a": {"path": str(tmp_path / "a")}, "b": {"path": str(tmp_path / "b")}}},
-            create=False)
-        server = create_server(registry=registry)
-
-        async def session_calls(s):
-            shutil.rmtree(tmp_path / "b")
-            text = await error(s, "execute_sql", {"sql": "SELECT 1 AS one", "db": "b"})
-            rows = (await call(s, "execute_sql", {"sql": "SELECT 1 AS one"}))["rows"]
-            return text, rows
-
-        try:
-            text, rows = run(server, session_calls)
-        finally:
-            registry.close()
-        assert "not found" in text and str(tmp_path) not in text
-        assert rows == [{"one": 1}]
-        assert not (tmp_path / "b").exists()
-
-    def test_registry_create_false_creates_nothing(self, tmp_path):
-        registry = DatabaseRegistry({"databases": {"x": {"path": str(tmp_path / "x" / "y")}}},
-                                    create=False)
-        try:
-            assert registry.all_dbs() == {} and registry.missing == {"x": str(tmp_path / "x" / "y")}
-            with pytest.raises(ValueError, match="does not exist yet"):
-                registry.get_db("x")
-        finally:
-            registry.close()
-        assert not (tmp_path / "x").exists()

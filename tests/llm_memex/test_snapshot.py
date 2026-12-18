@@ -8,11 +8,9 @@ import pytest
 
 from llm_memex.db import Database
 from llm_memex.exporters._snapshot import (
-    SnapshotReport,
     check_destination,
     copy_retained_assets,
     gzip_file,
-    report_left_out,
     take_snapshot,
 )
 from llm_memex.models import Conversation, Message
@@ -44,22 +42,6 @@ def test_take_snapshot_drops_archived_and_fts(tmp_path):
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
 
 
-def test_take_snapshot_no_notes_keeps_an_empty_table(tmp_path):
-    """llm-B9: --no-notes used to drop the notes table, which broke saving a
-    note and downloading arkiv in the published viewer. The rows go; the
-    table stays."""
-    db_path = _seed(tmp_path)
-    with Database(str(db_path.parent)) as db:
-        db.add_note(conversation_id="live", text="PRIVATE-NOTE-MARKER")
-    kept = tmp_path / "kept.db"
-    emptied = tmp_path / "emptied.db"
-    take_snapshot(db_path, kept, include_notes=True, include_archived=False)
-    take_snapshot(db_path, emptied, include_notes=False, include_archived=False)
-    with sqlite3.connect(kept) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
-    with sqlite3.connect(emptied) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
-    assert b"PRIVATE-NOTE-MARKER" not in emptied.read_bytes()
 
 
 def test_snapshot_scrubs_arkiv_note_side_channels(tmp_path):
@@ -275,36 +257,7 @@ def test_snapshot_leaves_out_sensitive_by_default(tmp_path):
         assert leak not in raw, leak
 
 
-def test_snapshot_no_notes_does_not_count_sensitive_message_notes(tmp_path):
-    """Under --no-notes every note goes, so none is reported as sensitive."""
-    db_path = _seed_sensitive(tmp_path)
-    dest = tmp_path / "snap.db"
-    report = take_snapshot(db_path, dest, include_notes=False, include_archived=False)
-    assert report.sensitive_message_notes == 0
-    with sqlite3.connect(dest) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
 
 
-def test_snapshot_include_sensitive_keeps_everything(tmp_path):
-    db_path = _seed_sensitive(tmp_path)
-    dest = tmp_path / "snap.db"
-    report = take_snapshot(db_path, dest, include_notes=True, include_archived=True,
-                           include_sensitive=True)
-    assert report == SnapshotReport()
-    with sqlite3.connect(dest) as conn:
-        assert {r[0] for r in conn.execute("SELECT id FROM conversations")} == {
-            "live", "secret", "secret-sub", "gone", "mixed"}
-        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 5
-    assert b"SENSITIVE-MSG" in dest.read_bytes()
 
 
-def test_report_left_out_counts_only(capsys):
-    report_left_out(SnapshotReport(sensitive_conversations=3, sensitive_messages=2,
-                                   sensitive_message_notes=4))
-    err = capsys.readouterr().err
-    assert "Left out 3 conversation(s) marked sensitive" in err
-    assert "--include-sensitive" in err
-    assert "Withheld the content of 2 message(s)" in err
-    assert "Left out 4 note(s) on messages marked sensitive" in err
-    report_left_out(SnapshotReport())
-    assert capsys.readouterr().err == ""

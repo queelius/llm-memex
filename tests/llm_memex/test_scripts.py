@@ -1,9 +1,7 @@
 """Tests for scripts framework discovery and CLI integration."""
 import argparse
 import json
-import types
 from datetime import datetime
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest

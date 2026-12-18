@@ -254,7 +254,6 @@ class TestRunApplyBatch:
 
 class TestInteractiveMode:
     def _setup_conv(self, tmp_db_path, text="what the fuck"):
-        from llm_memex.scripts.redact import compile_matchers, scan_message, ScanResult
         db = Database(tmp_db_path)
         conv = _make_conv_with_text(text)
         db.save_conversation(conv)
@@ -660,7 +659,7 @@ class TestInteractiveReviewEdgeCases:
 
     def test_conversation_level_interactive_redact(self, tmp_db_path):
         """Interactive conversation-level 'r' deletes the conversation."""
-        from llm_memex.scripts.redact import interactive_review, compile_matchers, scan_message, ScanResult, Match
+        from llm_memex.scripts.redact import interactive_review, ScanResult, Match
         db = Database(tmp_db_path)
         conv = _make_conv_with_text("what the fuck")
         db.save_conversation(conv)

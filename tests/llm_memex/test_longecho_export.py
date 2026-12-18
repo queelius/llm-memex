@@ -431,7 +431,7 @@ def _plant(out, tmp_path, kind):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "victim.txt").write_text("precious")
-    year = next((out / "text").iterdir())
+    year = next(p for p in (out / "text").iterdir() if p.is_dir())
     if kind == "site-index":
         (outside / "index.html").write_text("outside page")
         (out / "site" / "index.html").unlink()

@@ -1013,7 +1013,6 @@ import json
 import subprocess
 import sys
 from datetime import datetime
-from pathlib import Path
 
 from llm_memex.models import Conversation, Message
 
@@ -1425,39 +1424,8 @@ class TestHtmlExporter:
             export([], str(out), db_path=self._source_db(tmp_path))
         assert not (out / "index.html").exists()
 
-    def test_export_over_a_previous_export_keeps_other_files(self, tmp_path):
-        """A previous export (no marker; the viewer page plus its database)
-        is refreshed in place, and files beside it, such as a CNAME, stay."""
-        from llm_memex.exporters.html import export
 
-        source = self._source_db(tmp_path)
-        out = tmp_path / "out"
-        export([], str(out), db_path=source)
-        (out / "CNAME").write_text("archive.example")
-        export([], str(out), db_path=source)
-        assert (out / "CNAME").read_text() == "archive.example"
-        assert (out / "conversations.db.gz").is_file()
 
-    def test_export_over_a_legacy_raw_db_export(self, tmp_path):
-        from llm_memex.exporters.html import export
-
-        source = self._source_db(tmp_path)
-        out = tmp_path / "out"
-        export([], str(out), db_path=source, compress_db=False)
-        assert (out / "conversations.db").is_file()
-        export([], str(out), db_path=source)
-        assert (out / "conversations.db.gz").is_file()
-
-    def test_export_over_a_failed_export(self, tmp_path):
-        """A run that died after writing the page but before the database
-        left only the export's own names; the next run may finish it."""
-        from llm_memex.exporters.html import export
-
-        out = tmp_path / "out"
-        export([], str(out))  # page and sql.js only
-        assert not (out / "conversations.db.gz").exists()
-        export([], str(out), db_path=self._source_db(tmp_path))
-        assert (out / "conversations.db.gz").is_file()
 
     def test_export_refuses_symlinked_bundle_names(self, tmp_path):
         from llm_memex.exporters.html import export

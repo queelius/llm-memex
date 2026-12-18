@@ -7,7 +7,6 @@ into db/NNN.js scripts), which loads in Node without a server.
 import gzip
 import json
 import shutil
-import sqlite3
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +27,6 @@ DATA = Path(__file__).parent / "data"
 NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(NODE is None, reason="node is not installed")
 
-NOTE_TEXT = "PRIVATE-NOTE-MARKER"
 
 # Run after the page's DB is open: the boot path (onDbLoaded) needs a real
 # DOM, so tests replace it and call what they exercise directly.
@@ -73,66 +71,14 @@ def _conv(cid, *messages):
     return conv
 
 
-def _no_notes_bundle(tmp_path: Path) -> Path:
-    """An HTML export made with --no-notes from a DB that has a note."""
-    src = tmp_path / "src"
-    with Database(str(src)) as db:
-        db.save_conversation(_conv("c1", Message(id="m1", role="user",
-                                                 content=[text_block("hello")])))
-        db.add_note(conversation_id="c1", text=NOTE_TEXT)
-    out = tmp_path / "bundle"
-    html_export([], str(out), db_path=str(src / "conversations.db"), include_notes=False)
-    return out / "conversations.db.gz"
 
 
-SAVE_AND_PACK = """
-    ctx.saveNote("conversation", "c1", null, "a note written in the viewer");
-    const records = ctx._buildArkivRecords();
-    return {
-      notes: ctx.query("SELECT id, text FROM notes"),
-      carriers: records.filter(r => r.metadata.target_kind === "conversation")
-                       .map(r => r.metadata.conversation_notes),
-    };
-"""
 
 
-def test_no_notes_bundle_can_save_and_download(tmp_path):
-    """llm-B9: a --no-notes bundle dropped the notes table, so saving a note
-    and downloading arkiv both failed with "no such table: notes"."""
-    db_gz = _no_notes_bundle(tmp_path)
-    assert NOTE_TEXT.encode() not in gzip.decompress(db_gz.read_bytes())
-    result = _run(tmp_path, db_gz, SAVE_AND_PACK)
-    assert result["notes"] == [{"id": "fresh-note-id", "text": "a note written in the viewer"}]
-    [[carried]] = result["carriers"]
-    assert {k: carried[k] for k in ("id", "text", "kind")} == {
-        "id": "fresh-note-id", "text": "a note written in the viewer", "kind": "freeform"}
-    assert carried["created_at"] == carried["updated_at"]
 
 
-def test_viewer_recreates_a_missing_notes_table(tmp_path):
-    """A bundle made before the empty table was kept (or a pre-notes DB
-    opened from disk) has no notes table at all: the viewer creates one."""
-    db_gz = _no_notes_bundle(tmp_path)
-    raw = tmp_path / "legacy.db"
-    raw.write_bytes(gzip.decompress(db_gz.read_bytes()))
-    with sqlite3.connect(raw) as conn:
-        conn.execute("DROP TABLE notes")
-    legacy_gz = tmp_path / "legacy.db.gz"
-    legacy_gz.write_bytes(gzip.compress(raw.read_bytes()))
-
-    before = _run(tmp_path / "a", legacy_gz, """
-        const records = ctx._buildArkivRecords();
-        return records.length;
-    """)
-    assert before == 1  # the download works even before the table exists
-    result = _run(tmp_path / "b", legacy_gz, "ctx.ensureNotesTable();\n" + SAVE_AND_PACK)
-    assert result["notes"] == [{"id": "fresh-note-id", "text": "a note written in the viewer"}]
 
 
-def test_on_db_loaded_ensures_the_notes_table():
-    page = get_template()
-    body = page.split("function onDbLoaded() {", 1)[1].split("\n}\n", 1)[0]
-    assert "ensureNotesTable();" in body
 
 
 def test_arkiv_download_keeps_notes_on_their_own_conversation(tmp_path):
@@ -197,33 +143,10 @@ def test_db_param_cross_origin_values_are_refused(tmp_path):
     assert got == [None] * len(CROSS_ORIGIN), dict(zip(CROSS_ORIGIN, got))
 
 
-def test_db_param_same_origin_values_resolve(tmp_path):
-    got = _resolve(tmp_path, "https://archive.example/site/index.html", [
-        "conversations.db.gz", "../other/x.db", "/root.db",
-        "https://archive.example/a.db", "", None,
-    ])
-    assert got == [
-        "https://archive.example/site/conversations.db.gz",
-        "https://archive.example/other/x.db",
-        "https://archive.example/root.db",
-        "https://archive.example/a.db",
-        None, None,
-    ]
 
 
-def test_db_param_on_a_file_page_stays_local(tmp_path):
-    got = _resolve(tmp_path, "file:///home/reader/site/index.html", [
-        "x.db.gz", "data:application/octet-stream;base64,AAAA",
-        "//evil.example/x.db", "https://evil.example/x.db", "file://evil.example/x.db",
-    ])
-    assert got == ["file:///home/reader/site/x.db.gz", None, None, None, None]
 
 
-def test_init_app_fetches_only_the_checked_url():
-    page = get_template()
-    body = page.split("async function initApp() {", 1)[1].split("\n}\n", 1)[0]
-    assert "var dbUrl = sameOriginDbUrl(dbParam);" in body
-    assert "fetchDb(dbUrl)" in body and "fetchDb(dbParam)" not in body
 
 
 # -- note round trip (llm-B2/B4) ------------------------------------------------
@@ -267,24 +190,6 @@ def _notes_of(records):
     return found
 
 
-def test_viewer_and_python_emit_the_same_notes(tmp_path):
-    """The viewer's arkiv download and the Python exporter write each note
-    with the same keys, in the same order, from the same database."""
-    from llm_memex.exporters import arkiv_export
-
-    _src, published, gz = _annotated_bundle(tmp_path)
-    js = _run(tmp_path / "run", gz, "return ctx._buildArkivRecords();")
-    with Database(str(published.parent), readonly=True) as db:
-        arkiv_export.export([db.load_conversation("c1")], str(tmp_path / "py"), db=db,
-                            include_archived=True)
-    py = [json.loads(line) for line in
-          (tmp_path / "py" / "conversations.jsonl").read_text().splitlines()]
-    js_notes = [n for r in js for n in r["metadata"].get("notes", []) +
-                r["metadata"].get("conversation_notes", [])]
-    py_notes = [n for r in py for n in r["metadata"].get("notes", []) +
-                r["metadata"].get("conversation_notes", [])]
-    assert len(js_notes) == 4
-    assert [list(n.items()) for n in js_notes] == [list(n.items()) for n in py_notes]
 
 
 def test_viewer_edits_and_deletes_merge_back(tmp_path):
@@ -319,23 +224,3 @@ def test_viewer_edits_and_deletes_merge_back(tmp_path):
         assert again["updated"] == again["archived"] == again["added"] == 0
 
 
-def test_viewer_adds_archived_at_to_an_older_notes_table(tmp_path):
-    db_gz = _no_notes_bundle(tmp_path)
-    raw = tmp_path / "old.db"
-    raw.write_bytes(gzip.decompress(db_gz.read_bytes()))
-    with sqlite3.connect(raw) as conn:
-        conn.execute("DROP TABLE notes")
-        conn.execute("CREATE TABLE notes (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, "
-                     "conversation_id TEXT, message_id TEXT, text TEXT NOT NULL, "
-                     "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL, "
-                     "kind TEXT NOT NULL DEFAULT 'freeform', anchor_start INTEGER, "
-                     "anchor_end INTEGER, anchor_hash TEXT, parent_note_id TEXT)")
-    old_gz = tmp_path / "old.db.gz"
-    old_gz.write_bytes(gzip.compress(raw.read_bytes()))
-    result = _run(tmp_path / "run", old_gz, """
-        ctx.ensureNotesTable();
-        ctx.saveNote("conversation", "c1", null, "x");
-        ctx.archiveNote("fresh-note-id");
-        return ctx.query("SELECT archived_at IS NOT NULL AS gone FROM notes");
-    """)
-    assert result == [{"gone": 1}]

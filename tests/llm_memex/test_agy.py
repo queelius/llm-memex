@@ -10,7 +10,6 @@ import types
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-import pytest
 
 from llm_memex.cli import _auto_import, _discover_importers, _save_convs
 from llm_memex.db import Database

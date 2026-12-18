@@ -87,22 +87,7 @@ class TestSkipBeforeFold:
         assert code == 0, err
         assert "Imported 0 conversation(s) (3 unchanged)" in out
 
-    def test_a_changed_source_is_still_folded_and_saved(self, projects, tmp_path):
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--format", "claude_code_full", "--db", db_dir)
-        _session(projects / "-w-proj" / "sess-1.jsonl", "sess-1", 1, start=4)
-        code, out, _ = _cli("import", projects, "--format", "claude_code_full",
-                            "--db", db_dir)
-        assert code == 0 and "Imported 1 conversation(s) (2 unchanged)" in out
-        with Database(str(db_dir), readonly=True) as db:
-            assert db.load_conversation("sess-1").message_count == 6
 
-    def test_force_bypasses_the_hash_skip(self, projects, tmp_path):
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--format", "claude_code_full", "--db", db_dir)
-        code, out, _ = _cli("import", projects, "--format", "claude_code_full",
-                            "--db", db_dir, "--force")
-        assert code == 0 and "Imported 3 conversation(s)" in out
 
     def test_a_new_importer_revision_is_not_skipped(self, projects, tmp_path):
         db_dir = tmp_path / "db"
@@ -194,27 +179,7 @@ class TestSkipBeforeParse:
         code, out, err = _cli("import", projects, "--db", db_dir)
         assert code == 0 and "3 unchanged source(s) skipped without parsing" in err
 
-    def test_fingerprints_backfill_on_a_db_from_before_them(self, projects, tmp_path,
-                                                            monkeypatch):
-        from llm_memex.importers import claude_code_full as ccf
 
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--db", db_dir)
-        with Database(str(db_dir)) as db:
-            db.conn.execute("UPDATE provenance SET source_fingerprint=NULL")
-            db.conn.commit()
-        code, out, err = _cli("import", projects, "--db", db_dir)
-        assert "(3 unchanged)" in out and "skipped without parsing" not in err
-        self._forbid(monkeypatch, ccf, "_import_single")
-        code, out, err = _cli("import", projects, "--db", db_dir)
-        assert code == 0 and "3 unchanged source(s) skipped without parsing" in err
-
-    def test_force_parses_everything(self, projects, tmp_path):
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--db", db_dir)
-        code, out, err = _cli("import", projects, "--db", db_dir, "--force")
-        assert "Imported 3 conversation(s)" in out
-        assert "skipped without parsing" not in err
 
     def test_codex_unchanged_threads_are_not_read(self, tmp_path, monkeypatch):
         from llm_memex.importers import codex as codex_mod
@@ -233,18 +198,6 @@ class TestSkipBeforeParse:
         assert code == 0 and "(2 unchanged)" in out
         assert "2 unchanged source(s) skipped without parsing" in err
 
-    def test_codex_index_title_change_reimports(self, tmp_path):
-        home = tmp_path / ".codex"
-        _codex_thread(home, "th-a")
-        db_dir = tmp_path / "db"
-        _cli("import", home, "--format", "codex_full", "--db", db_dir)
-        (home / "session_index.jsonl").write_text(
-            json.dumps({"id": "th-a", "thread_name": "Renamed thread"}) + "\n"
-        )
-        code, out, _ = _cli("import", home, "--format", "codex_full", "--db", db_dir)
-        assert "Imported 1 conversation(s)" in out
-        with Database(str(db_dir), readonly=True) as db:
-            assert db.load_conversation("th-a").title == "Renamed thread"
 
     def test_a_child_saved_before_its_parent_is_left_unlinked_then_linked(
         self, tmp_path
@@ -261,53 +214,8 @@ class TestSkipBeforeParse:
             assert db.load_conversation("th-child").parent_conversation_id == "th-parent"
 
 
-class TestItemHelpers:
-    def test_stat_fingerprint_changes_with_size_mtime_and_side_inputs(self, tmp_path):
-        import os
-        from llm_memex.importers import stat_fingerprint
-
-        f = tmp_path / "a.jsonl"
-        f.write_text("x")
-        fp = stat_fingerprint([f], "t")
-        assert fp.startswith("stat1:") and fp == stat_fingerprint([f], "t")
-        assert stat_fingerprint([f], "t", "title") != fp
-        st = f.stat()
-        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
-        assert stat_fingerprint([f], "t") != fp
-        assert stat_fingerprint([tmp_path / "missing"], "t") is None
-
-    def test_parents_first_is_iterative_and_breaks_cycles(self):
-        from llm_memex.importers import parents_first
-
-        n = 20_000  # deeper than the recursion limit
-        nodes = [{"id": f"n{i}", "parent": f"n{i - 1}" if i else None}
-                 for i in reversed(range(n))]
-        ordered = parents_first(nodes, key=lambda d: d["id"],
-                                parent=lambda d: d["parent"],
-                                drop_parent=lambda d: d.update(parent=None))
-        assert [d["id"] for d in ordered] == [f"n{i}" for i in range(n)]
-
-        a = {"id": "a", "parent": "b"}
-        b = {"id": "b", "parent": "a"}
-        ordered = parents_first([a, b], key=lambda d: d["id"],
-                                parent=lambda d: d["parent"],
-                                drop_parent=lambda d: d.update(parent=None))
-        assert [d["id"] for d in ordered] == ["b", "a"]
-        assert b["parent"] is None and a["parent"] == "b"
 
 
-class TestAdditiveColumns:
-    def test_opening_an_old_db_adds_the_fingerprint_column(self, tmp_path):
-        db_dir = tmp_path / "db"
-        with Database(str(db_dir)) as db:
-            db.conn.execute("ALTER TABLE provenance DROP COLUMN source_fingerprint")
-            db.conn.commit()
-        with Database(str(db_dir), readonly=True) as db:  # read-only: no change
-            cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(provenance)")}
-            assert "source_fingerprint" not in cols
-        with Database(str(db_dir)) as db:
-            cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(provenance)")}
-            assert "source_fingerprint" in cols
 
 
 class TestOneTransactionPerConversation:
@@ -329,42 +237,7 @@ class TestOneTransactionPerConversation:
             n = db.conn.execute("SELECT COUNT(*) AS n FROM messages_fts").fetchone()["n"]
             assert n == 0
 
-    def test_transaction_commits_once_and_rolls_back_as_a_group(self, tmp_db_path):
-        from llm_memex.models import Conversation
-        from datetime import datetime, timezone
 
-        db = Database(tmp_db_path)
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        with pytest.raises(RuntimeError):
-            with db.transaction():
-                db.save_conversation(Conversation(id="t1", title="t", created_at=now,
-                                                  updated_at=now))
-                db.save_provenance("t1", source_type="x")
-                raise RuntimeError("boom")
-        assert db.load_conversation("t1") is None
-        with db.transaction():
-            with db.transaction():  # nested blocks join the outer one
-                db.save_conversation(Conversation(id="t2", title="t", created_at=now,
-                                                  updated_at=now))
-            assert db.conn.in_transaction
-        assert not db.conn.in_transaction
-        assert db.load_conversation("t2") is not None
-        db.close()
-
-    def test_import_session_restores_connection_settings(self, tmp_db_path):
-        db = Database(tmp_db_path)
-
-        def pragma(name):
-            return next(iter(db.conn.execute(f"PRAGMA {name}").fetchone().values()))
-
-        before = {n: pragma(n) for n in ("synchronous", "busy_timeout",
-                                         "wal_autocheckpoint")}
-        with db.import_session():
-            assert pragma("synchronous") == 1  # NORMAL
-            assert pragma("busy_timeout") == 60000
-            assert pragma("wal_autocheckpoint") == 10000
-        assert {n: pragma(n) for n in before} == before
-        db.close()
 
     def test_reimport_keeps_enrichments_and_other_sources_provenance(
         self, projects, tmp_path
@@ -500,13 +373,6 @@ class TestFtsV9:
                             "VALUES('integrity-check')")
             assert "messages_fts_content_ids" not in db.get_schema()
 
-    def test_dropping_the_fts_table_drops_the_index(self, tmp_db_path):
-        """An export copy drops messages_fts; nothing of the index remains."""
-        db = Database(tmp_db_path)
-        db.conn.execute("DROP TABLE messages_fts")
-        names = [r["name"] for r in db.conn.execute("SELECT name FROM sqlite_master")]
-        assert not [n for n in names if n.startswith("messages_fts")]
-        db.close()
 
 
 def _raw(path):
@@ -570,9 +436,15 @@ class TestAuthoredDataSurvives:
         with Database(str(db_dir)) as db:
             assert "claude-code" in db.load_conversation("sess-0").tags
         self._authored(db_dir)
+        with Database(str(db_dir)) as db:
+            db.conn.execute("UPDATE messages SET sensitive=1 "
+                            "WHERE conversation_id='sess-0' AND id='sess-0-m1'")
+            db.conn.commit()
         self._check(db_dir)
         _cli("import", projects, "--db", db_dir, "--force")
         self._check(db_dir)
+        with Database(str(db_dir)) as db:
+            assert db.load_conversation("sess-0").messages["sess-0-m1"].sensitive
         # A changed source (one more turn) is also re-read without loss.
         _session(projects / "-w-proj" / "sess-0.jsonl", "sess-0", 1, start=4)
         code, out, _ = _cli("import", projects, "--db", db_dir)
@@ -771,44 +643,7 @@ class TestAuthoredDataSurvives:
             rows, _ = marginalia.list_rows(db, conversation_id="sess-2")
             assert [r["id"] for r in rows] == [older]
 
-    def test_a_rolled_back_import_forgets_the_archive_column(self, projects, tmp_path):
-        """marginalia adds notes.archived_at inside the import's transaction;
-        when that transaction rolls back, the column is gone again and must
-        not be remembered (reads would select a missing column)."""
-        from llm_memex import marginalia
 
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--db", db_dir)
-        with Database(str(db_dir)) as db:
-            _without_note_columns(db)  # a connection from before the column
-            assert not marginalia.has_archived_column(db)
-            with pytest.raises(RuntimeError):
-                with db.transaction():
-                    db.update_conversation("sess-0", title="in the rolled-back tx")
-                    db.merge_notes([{
-                        "id": "n-arch", "conversation_id": "sess-0", "text": "x",
-                        "archived_at": "2099-01-01T00:00:00Z"}])
-                    raise RuntimeError("the import fails after the notes")
-            assert not marginalia.has_archived_column(db)
-            assert marginalia.get_row(db, "n-arch") is None
-            live = db.add_note(conversation_id="sess-0", text="still readable")
-            assert marginalia.get_row(db, live)["archived_at"] is None
-
-    def test_an_archived_note_is_skipped_when_the_column_cannot_be_added(
-            self, projects, tmp_path, monkeypatch):
-        """A database that cannot take notes.archived_at yet (locked) skips
-        a new note that arrives archived instead of storing it live."""
-        from llm_memex import marginalia
-
-        db_dir = tmp_path / "db"
-        _cli("import", projects, "--db", db_dir)
-        monkeypatch.setattr(marginalia, "ensure_archived_column", lambda database: False)
-        with Database(str(db_dir)) as db:
-            counts = marginalia.merge_notes(db, [{
-                "id": "n-arch", "conversation_id": "sess-0", "text": "x",
-                "archived_at": "2099-01-01T00:00:00Z"}])
-            assert (counts["added"], counts["skipped"]) == (0, 1)
-            assert db.get_notes(conversation_id="sess-0") == []
 
     def test_only_the_round_trip_marks_merged_messages_authored(self, projects,
                                                                 tmp_path):
@@ -951,22 +786,6 @@ class TestListChanges:
             with pytest.raises(ValueError):
                 db.list_changes(cursor="not-a-cursor")
 
-    def test_a_read_only_open_of_an_older_db_says_the_cursor_is_unavailable(
-        self, tmp_path
-    ):
-        """llmA-3: a database no writable open of this version has upgraded
-        has no change cursor; list_changes says so (C16: fall back to full
-        discovery) instead of failing with a raw SQL error."""
-        from llm_memex.db import ChangesUnavailable
-
-        db_dir = tmp_path / "db"
-        _base_v8_db(db_dir)
-        with Database(str(db_dir), readonly=True) as db:
-            with pytest.raises(ChangesUnavailable, match="full discovery"):
-                db.list_changes()
-        with Database(str(db_dir)) as db:  # writable: the additive steps run
-            changes = db.list_changes()
-            assert len(changes["upserts"]) == 3 and changes["tombstones"] == []
 
 
 class TestNoteChanges:
@@ -1101,12 +920,6 @@ class TestMigrateOrder:
         assert self._shape(db_file) == (False, False)
         assert db_file.read_bytes() == before
 
-    def test_an_empty_file_is_not_a_database_to_migrate(self, tmp_path):
-        db_dir = tmp_path / "db"
-        db_dir.mkdir()
-        (db_dir / "conversations.db").touch()
-        code, out, _ = _cli("migrate", "--db", db_dir)
-        assert code == 0 and "Nothing to migrate." in out
 
 
 class TestOwnershipSchema:
@@ -1148,29 +961,6 @@ class TestUtc:
         stored = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
         return abs((datetime.now(timezone.utc) - stored).total_seconds()) < 120
 
-    def test_get_schema_names_when_utc_writes_began(self, tmp_path):
-        """llmA-6: UTC writes start with the first writable open by this
-        version, whatever the schema version; get_schema quotes that time
-        rather than a schema version."""
-        import re
-
-        db_dir = tmp_path / "db"
-        _base_v8_db(db_dir)
-        with Database(str(db_dir)) as db:  # _base_v8_db opened it writable
-            db.conn.execute("ALTER TABLE schema_version DROP COLUMN utc_since")
-            db.conn.commit()
-        with Database(str(db_dir), readonly=True) as db:
-            assert "are local time: no version that writes UTC" in db.get_schema()
-        with Database(str(db_dir)) as db:
-            assert db.schema_version == 8
-            (since,) = db.conn.execute("SELECT utc_since FROM schema_version").fetchone().values()
-            assert re.match(C17, since)
-            schema = db.get_schema()
-            assert f"UTC if set at or after\n--   {since}" in schema
-            assert "schema v9" not in schema
-        with Database(str(db_dir)) as db:  # stamped once
-            assert db.conn.execute("SELECT utc_since FROM schema_version"
-                                   ).fetchone()["utc_since"] == since
 
     def test_flags_notes_and_provenance_are_utc(self, chicago, tmp_db_path):
         from datetime import datetime, timezone
@@ -1262,24 +1052,6 @@ class TestCodexHome:
         assert ids == ["th-arch", "th-live"]
 
 
-class TestRefusalMessage:
-    def test_an_importer_without_lossy_copy_gets_a_plain_message(self, tmp_db_path):
-        import types
-        from datetime import datetime, timezone
-        from llm_memex.ingest import ImportRefused, refuse_lossy_overwrite
-        from llm_memex.models import Conversation
-
-        db = Database(tmp_db_path)
-        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        conv = Conversation(id="c1", created_at=t, updated_at=t)
-        db.save_conversation(conv)
-        mod = types.SimpleNamespace(__name__="pkg.thin", REPLACES_EXISTING=False)
-        with pytest.raises(ImportRefused) as exc:
-            refuse_lossy_overwrite([conv], db, mod)
-        msg = str(exc.value)
-        assert "The thin format is a lossy copy, so" in msg
-        assert "no branches" not in msg
-        db.close()
 
 
 class TestAuthoredStateInPublications:

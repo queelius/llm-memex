@@ -2,7 +2,6 @@
 import pytest
 import json
 import os
-import math
 from datetime import datetime, timezone
 
 from llm_memex.importers import parse_timestamp, detect_model
