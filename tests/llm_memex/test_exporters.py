@@ -403,3 +403,59 @@ def test_markdown_branches_show_shared_messages_once(tmp_path):
     assert "## Branch 2" in content
     assert "*Continues after assistant message m2a: reply A*" in content
     assert content.index("follow A") < content.index("## Branch 2") < content.index("follow B")
+
+
+class TestArchivedNotesInExports:
+    """merge-llm: markdown and json read notes through Database.get_notes,
+    which used to return archived notes too; a note deleted in the HTML
+    viewer arrives archived, so it still showed up in these exports."""
+
+    def _db(self, tmp_path):
+        from llm_memex import marginalia
+        from llm_memex.db import Database
+
+        db = Database(str(tmp_path / "db"))
+        conv = _make_conv()
+        db.save_conversation(conv)
+        db.add_note(conversation_id="c1", text="KEPT-NOTE")
+        gone = db.add_note(conversation_id="c1", text="ARCHIVED-NOTE")
+        marginalia.set_archived(db, gone, True)
+        return db, conv
+
+    @pytest.mark.parametrize("module", ["markdown", "json_export"])
+    def test_archived_notes_stay_out_unless_asked(self, tmp_path, module):
+        import importlib
+
+        exporter = importlib.import_module(f"llm_memex.exporters.{module}")
+        db, conv = self._db(tmp_path)
+        try:
+            exporter.export([conv], str(tmp_path / "out"), db=db)
+            text = (tmp_path / "out").read_text()
+            assert "KEPT-NOTE" in text and "ARCHIVED-NOTE" not in text
+            exporter.export([conv], str(tmp_path / "all"), db=db, include_archived=True)
+            assert "ARCHIVED-NOTE" in (tmp_path / "all").read_text()
+        finally:
+            db.close()
+
+    def test_json_marks_an_archived_note(self, tmp_path):
+        from llm_memex.exporters.json_export import export
+
+        db, conv = self._db(tmp_path)
+        try:
+            export([conv], str(tmp_path / "out.json"), db=db, include_archived=True)
+            notes = json.loads((tmp_path / "out.json").read_text())[0]["notes"]
+            by_text = {n["text"]: n for n in notes}
+            assert "archived_at" not in by_text["KEPT-NOTE"]
+            assert by_text["ARCHIVED-NOTE"]["archived_at"].endswith("Z")
+        finally:
+            db.close()
+
+    def test_get_notes_filters_and_reports_archived(self, tmp_path):
+        db, _ = self._db(tmp_path)
+        try:
+            every = db.get_notes(conversation_id="c1")
+            assert [n["archived_at"] is None for n in every] == [True, False]
+            active = db.get_notes(conversation_id="c1", include_archived=False)
+            assert [n["text"] for n in active] == ["KEPT-NOTE"]
+        finally:
+            db.close()

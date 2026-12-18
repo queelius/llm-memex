@@ -305,7 +305,8 @@ def startup_refusal(config: dict) -> str | None:
 
 
 def _prepare(registry: DatabaseRegistry) -> None:
-    """Cheap additive schema steps on every writable database (notes.archived_at)."""
+    """Make sure notes.archived_at exists on every writable database (a
+    guard: a writable open already adds it with db.py's additive steps)."""
     for name, database in registry.all_dbs().items():
         try:
             marginalia.ensure_archived_column(database)

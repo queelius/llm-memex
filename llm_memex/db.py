@@ -90,8 +90,10 @@ CREATE TABLE IF NOT EXISTS notes (
     anchor_start INTEGER,
     anchor_end INTEGER,
     anchor_hash TEXT,
-    parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE
+    parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE,
+    archived_at DATETIME, modified_at TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_notes_modified ON notes(modified_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
     note_id UNINDEXED, conversation_id UNINDEXED, message_id UNINDEXED, text,
     tokenize = 'porter unicode61'
@@ -395,7 +397,7 @@ FTS_IDS_INDEX_SQL = (
 
 def _migrate_to_v9(conn):
     """Index the FTS rows by their ids (see FTS_IDS_INDEX_SQL), and backfill
-    ``conversations.modified_at``.
+    ``conversations.modified_at`` and ``notes.modified_at``.
 
     Building the index reads the FTS content once and sorts its ids; the
     text is not re-tokenized. Heavy on a large archive, so it runs only
@@ -417,6 +419,17 @@ def _migrate_to_v9(conn):
     if "modified_at" in cols:
         conn.execute(
             "UPDATE conversations SET modified_at = "
+            "strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000Z' "
+            "WHERE modified_at IS NULL"
+        )
+    # The same for notes, from their own updated_at (the legacy form; rows
+    # written before schema_version.utc_since hold local time and are read
+    # as UTC, as everywhere else).
+    cols = {r["name"] if isinstance(r, dict) else r[1]
+            for r in conn.execute("PRAGMA table_info(notes)")}
+    if "modified_at" in cols:
+        conn.execute(
+            "UPDATE notes SET modified_at = "
             "strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000Z' "
             "WHERE modified_at IS NULL"
         )
@@ -443,6 +456,14 @@ _ADDITIVE_COLUMNS = (
     # untouched since before the column existed; `migrate` backfills them.
     # updated_at keeps the source's own time.
     ("conversations", "modified_at", "TEXT"),
+    # Notes (marginalia): the soft delete (C17 form, UTC), and their own
+    # C16 change cursor. notes.updated_at is the note's edit time, which an
+    # arkiv merge keeps from the bundle, so it cannot say when this
+    # database last changed the row; modified_at does (add, edit, archive,
+    # restore, merge, the target conversation deleted). NULL on rows
+    # untouched since the column existed; `migrate` backfills them.
+    ("notes", "archived_at", "DATETIME"),
+    ("notes", "modified_at", "TEXT"),
     # When a version that writes UTC first opened this database writable
     # (C17 form; stamped once by _ensure_additive). Legacy-form times
     # llm-memex set before it are local time; get_schema quotes it.
@@ -451,6 +472,7 @@ _ADDITIVE_COLUMNS = (
 _ADDITIVE_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_modified "
     "ON conversations(modified_at)",
+    "CREATE INDEX IF NOT EXISTS idx_notes_modified ON notes(modified_at)",
     # Contract C16: one row per hard-deleted record.
     "CREATE TABLE IF NOT EXISTS tombstones ("
     "uri TEXT PRIMARY KEY, kind TEXT NOT NULL, deleted_at TEXT NOT NULL)",
@@ -2150,6 +2172,13 @@ class Database:
                 # import does not bring the conversation back (C21) unless
                 # it is run with --force.
                 self._tombstone("conversation", conversation_id)
+            if orphaned_note_ids and self._notes_have("modified_at"):
+                # Their target is gone (C16: the note record changed).
+                stamp = utc_stamp()
+                self.conn.executemany(
+                    "UPDATE notes SET modified_at=? WHERE id=?",
+                    [(stamp, nid) for nid in orphaned_note_ids],
+                )
             for note_id in orphaned_note_ids:
                 row = self.conn.execute(
                     "SELECT conversation_id, message_id, text FROM notes "
@@ -2200,28 +2229,29 @@ class Database:
 
     def list_changes(self, since: Optional[str] = None, limit: int = 500,
                      cursor: Optional[str] = None) -> Dict[str, Any]:
-        """Conversations changed and records hard-deleted since a time (C16).
+        """Records changed and records hard-deleted since a time (C16).
 
         *since* is an inclusive ISO 8601 time (``Z`` or an offset; a naive
-        time is taken as UTC). Upserts are conversations by ``modified_at``
-        (rows not changed since before that column existed have none and
-        are listed only without *since*); tombstones come from the
-        ``tombstones`` table. Results are ordered by (time, uri) and paged
-        with an opaque *cursor*. Marginalia are not listed yet: their
-        ``updated_at`` is in the legacy local form.
+        time is taken as UTC). Upserts are conversations and notes
+        (marginalia) by their ``modified_at``, the time this database last
+        changed the row (rows not changed since before that column existed
+        have none and are listed only without *since*); tombstones come
+        from the ``tombstones`` table. Results are ordered by (time, uri)
+        and paged with an opaque *cursor*.
 
         Raises :class:`ChangesUnavailable` on a database without the change
-        cursor (a read-only open of a database no writable connection of
+        cursors (a read-only open of a database no writable connection of
         this version has opened yet).
         """
         if "modified_at" not in self._columns("conversations") or \
+                "modified_at" not in self._columns("notes") or \
                 self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                   "AND name='tombstones'").fetchone() is None:
             raise ChangesUnavailable(
-                "this database has no change cursor yet (conversations.modified_at "
-                "and tombstones): any writable open, such as the next import, adds "
-                "it, and `llm-memex migrate` backfills it; until then, use full "
-                "discovery"
+                "this database has no change cursor yet (conversations.modified_at, "
+                "notes.modified_at and tombstones): any writable open, such as the "
+                "next import, adds it, and `llm-memex migrate` backfills it; until "
+                "then, use full discovery"
             )
         limit = max(1, min(int(limit), 5000))
         floor = _c17_from_iso(since) if since else ""
@@ -2232,18 +2262,24 @@ class Database:
                 after = (str(t), str(u))
             except Exception as e:
                 raise ValueError("invalid cursor") from e
-        conv_prefix = "llm-memex://conversation/"
+        # The ids are escaped as record_uri escapes them (% and #).
+        escaped = "REPLACE(REPLACE(id, '%', '%25'), '#', '%23')"
         rows = self.conn.execute(
             "SELECT t, uri, kind, archived_at, tomb FROM ("
-            "  SELECT COALESCE(modified_at, '') AS t, ? || REPLACE(REPLACE(id,"
-            "    '%', '%25'), '#', '%23') AS uri, 'conversation' AS kind,"
-            "    archived_at, 0 AS tomb FROM conversations"
+            "  SELECT COALESCE(modified_at, '') AS t,"
+            f"    'llm-memex://conversation/' || {escaped} AS uri,"
+            "    'conversation' AS kind, archived_at, 0 AS tomb FROM conversations"
+            "  WHERE COALESCE(modified_at, '') >= ?"
+            "  UNION ALL"
+            "  SELECT COALESCE(modified_at, ''),"
+            f"    'llm-memex://marginalia/' || {escaped},"
+            "    'marginalia', archived_at, 0 FROM notes"
             "  WHERE COALESCE(modified_at, '') >= ?"
             "  UNION ALL"
             "  SELECT deleted_at, uri, kind, NULL, 1 FROM tombstones"
             "  WHERE deleted_at >= ?"
             ") WHERE (t, uri) > (?, ?) ORDER BY t, uri LIMIT ?",
-            (conv_prefix, floor, floor, after[0], after[1], limit + 1),
+            (floor, floor, floor, after[0], after[1], limit + 1),
         ).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
@@ -2410,18 +2446,20 @@ class Database:
                     f"{conversation_id!r}; cannot anchor a note to it"
                 )
         now = _fmt_dt(_utcnow())
+        columns = ["id", "target_kind", "conversation_id", "message_id", "text",
+                   "created_at", "updated_at", "kind", "anchor_start",
+                   "anchor_end", "anchor_hash", "parent_note_id"]
+        values = [note_id, target_kind, conversation_id, message_id, text,
+                  now, now, kind, anchor_start, anchor_end, anchor_hash,
+                  parent_note_id]
+        if self._notes_have("modified_at"):
+            columns.append("modified_at")
+            values.append(utc_stamp())
         try:
             self.conn.execute(
-                "INSERT INTO notes "
-                "(id, target_kind, conversation_id, message_id, text, "
-                "created_at, updated_at, kind, anchor_start, anchor_end, "
-                "anchor_hash, parent_note_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    note_id, target_kind, conversation_id, message_id, text,
-                    now, now, kind, anchor_start, anchor_end, anchor_hash,
-                    parent_note_id,
-                ),
+                f"INSERT INTO notes ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' * len(values))})",
+                values,
             )
             self.conn.execute(
                 "INSERT INTO notes_fts "
@@ -2436,53 +2474,28 @@ class Database:
         return note_id
 
     def update_note(self, note_id: str, text: str) -> bool:
-        """Update an existing note's text and bump updated_at. Returns True if a row was updated."""
-        now = _fmt_dt(_utcnow())
-        try:
-            cursor = self.conn.execute(
-                "UPDATE notes SET text = ?, updated_at = ? WHERE id = ?",
-                (text, now, note_id),
-            )
-            if cursor.rowcount == 0:
-                self._commit()
-                return False
-            # Re-index FTS5: DELETE old row, INSERT new with fresh text
-            row = self.conn.execute(
-                "SELECT conversation_id, message_id FROM notes WHERE id = ?",
-                (note_id,),
-            ).fetchone()
-            self.conn.execute(
-                "DELETE FROM notes_fts WHERE note_id = ?", (note_id,)
-            )
-            if row is not None:
-                self.conn.execute(
-                    "INSERT INTO notes_fts "
-                    "(note_id, conversation_id, message_id, text) "
-                    "VALUES (?, ?, ?, ?)",
-                    (note_id, row["conversation_id"], row["message_id"], text),
-                )
-            self._commit()
-            return True
-        except Exception:
-            self._rollback()
-            raise
+        """Replace a note's text. Returns False when the note does not exist.
+
+        One implementation: :func:`llm_memex.marginalia.update` (the text,
+        ``updated_at``, ``modified_at`` and the full-text entry change in
+        one transaction).
+        """
+        from llm_memex import marginalia
+        return marginalia.update(self, note_id, body=text)
 
     def delete_note(self, note_id: str) -> bool:
-        """Delete a note and its FTS5 entry. Returns True if a row was deleted."""
-        try:
-            self.conn.execute(
-                "DELETE FROM notes_fts WHERE note_id = ?", (note_id,)
-            )
-            cursor = self.conn.execute(
-                "DELETE FROM notes WHERE id = ?", (note_id,)
-            )
-            if cursor.rowcount:
-                self._tombstone("marginalia", note_id)
-            self._commit()
-            return cursor.rowcount > 0
-        except Exception:
-            self._rollback()
-            raise
+        """Delete a note for good. Returns False when it does not exist.
+
+        One implementation: :func:`llm_memex.marginalia.hard_delete`. Its
+        replies go too (the database would cascade to them anyway), each
+        with its full-text entry and its own tombstone, in one transaction.
+        """
+        from llm_memex import marginalia
+        if not self.conn.execute("SELECT 1 FROM notes WHERE id = ?",
+                                 (note_id,)).fetchone():
+            return False
+        marginalia.hard_delete(self, note_id, with_replies=True)
+        return True
 
     def get_notes(
         self,
@@ -2490,11 +2503,14 @@ class Database:
         conversation_id: Optional[str] = None,
         message_id: Optional[str] = None,
         target_kind: Optional[str] = None,
+        include_archived: bool = True,
     ) -> List[Dict[str, Any]]:
         """Query notes filtered by conversation, message, or target kind.
 
-        With no filters, returns all notes in the database. Results are
-        ordered by created_at ascending.
+        With no filters, returns all notes in the database, ordered by
+        created_at ascending. Each row has ``archived_at`` (NULL when the
+        database predates the column). ``include_archived=False`` leaves
+        archived notes out, as exports do unless asked otherwise.
         """
         conds = []
         params: List[Any] = []
@@ -2507,14 +2523,23 @@ class Database:
         if target_kind is not None:
             conds.append("target_kind = ?")
             params.append(target_kind)
+        has_archived = self._notes_have("archived_at")
+        if not include_archived and has_archived:
+            conds.append("archived_at IS NULL")
+        archived = "archived_at" if has_archived else "NULL AS archived_at"
         where = " AND ".join(conds) if conds else "1=1"
         rows = self.conn.execute(
             f"SELECT id, target_kind, conversation_id, message_id, text, "
-            f"created_at, updated_at FROM notes WHERE {where} "
-            f"ORDER BY created_at ASC",
+            f"created_at, updated_at, {archived} FROM notes WHERE {where} "
+            f"ORDER BY created_at ASC, rowid ASC",
             tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def _notes_have(self, column: str) -> bool:
+        """True when the notes table has *column* (a writable open adds the
+        additive ones; a read-only open of an older database may lack them)."""
+        return column in self._columns("notes")
 
     def search_notes(
         self, query: str, limit: int = 50

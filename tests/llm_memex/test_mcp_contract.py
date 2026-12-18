@@ -385,7 +385,9 @@ class TestGetRecord:
         kinds = one(create_server(db=db), "get_record_kinds")["kinds"]
         assert [k["kind"] for k in kinds] == ["conversation", "marginalia"]
         marg = kinds[1]
-        assert (marg["table"], marg["id_column"], marg["updated_column"]) == ("notes", "id", "updated_at")
+        # notes.updated_at is the note's edit time (a merge keeps the bundle's),
+        # so the change cursor is modified_at.
+        assert (marg["table"], marg["id_column"], marg["updated_column"]) == ("notes", "id", "modified_at")
         # conversations has a change cursor once modified_at exists (track
         # llm-A adds it on a writable open); never updated_at, the source's time.
         has_cursor = any(r["name"] == "modified_at" for r in db.execute_sql(
@@ -1104,7 +1106,7 @@ class TestArchiveRecord:
 
 
 class TestListChanges:
-    """The tool wraps Database.list_changes (track llm-A's db.py)."""
+    """The tool wraps Database.list_changes."""
 
     def test_passes_through_and_clamps(self, db, monkeypatch):
         calls = []
@@ -1140,12 +1142,9 @@ class TestListChanges:
         monkeypatch.delattr(Database, "list_changes", raising=False)
         assert "full discovery" in fails(create_server(db=db), "list_changes")
 
-    @pytest.mark.xfail(condition=not hasattr(Database, "list_changes"), strict=True,
-                       reason="Database.list_changes arrives with llm-A (merge gate)")
-    def test_merge_gate_changes_end_to_end(self, db, monkeypatch):
-        """Merge gate: with track llm-A's Database.list_changes the tool
-        lists archived conversations and hard-deleted notes over the wire.
-        A strict xfail until then; once present it runs and must pass."""
+    def test_changes_end_to_end(self, db, monkeypatch):
+        """Over the wire the tool lists archived conversations, notes and
+        hard-deleted notes."""
         from datetime import timezone
         monkeypatch.setenv(HARD_DELETE_ENV, "1")
         server = create_server(db=db)
@@ -1159,10 +1158,15 @@ class TestListChanges:
                    {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
         one(server, "archive_record", {"uri": note["uri"], "hard": True})
         one(server, "archive_record", {"uri": "llm-memex://conversation/c1"})
+        kept = one(server, "add_marginalia",
+                   {"target_uris": ["llm-memex://conversation/c2"], "body": "kept"})
+        one(server, "archive_record", {"uri": kept["uri"]})
         changes = one(server, "list_changes", {"since": since})
         assert note["uri"] in {t["uri"] for t in changes["tombstones"]}
         c1 = [u for u in changes["upserts"] if u["uri"] == "llm-memex://conversation/c1"]
         assert c1 and c1[0]["archived_at"]
+        listed = [u for u in changes["upserts"] if u["uri"] == kept["uri"]]
+        assert listed and listed[0]["kind"] == "marginalia" and listed[0]["archived_at"]
 
 
 # --------------------------------------------------------------------------
@@ -1217,6 +1221,11 @@ class TestNotesArchivedColumn:
         d.save_conversation(_conv("c1"))
         note_id = d.add_note(conversation_id="c1", text="old note")
         path = d.db_path
+        # As a version before the column left it.
+        d.conn.execute("DROP INDEX idx_notes_modified")
+        for col in ("modified_at", "archived_at"):
+            d.conn.execute(f"ALTER TABLE notes DROP COLUMN {col}")
+        d.conn.commit()
         d.close()
         assert "archived_at" not in self._columns(path)
 
@@ -1230,10 +1239,10 @@ class TestNotesArchivedColumn:
             ro.close()
         assert "archived_at" not in self._columns(path)
 
-        rw = Database(str(tmp_path / "old"))
+        rw = Database(str(tmp_path / "old"))  # a writable open adds both columns
         try:
+            assert {"archived_at", "modified_at"} <= self._columns(path)
             server = create_server(db=rw)
-            assert "archived_at" in self._columns(path)
             create_server(db=rw)  # idempotent
             out = one(server, "archive_record", {"uri": f"llm-memex://marginalia/{note_id}"})
             assert out["archived_at"]

@@ -46,10 +46,14 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     ----------
     include_notes : bool
         Include notes as blockquotes (default True).
+    include_archived : bool
+        Include archived notes too (default False).
     db : Database | None
         Database instance for querying notes.
     """
     include_notes = kwargs.get("include_notes", True)
+    # Archived notes stay out unless asked for, like archived conversations.
+    include_archived = kwargs.get("include_archived", False)
     conversations = list(conversations)
     report_sensitive_kept(conversations, "markdown")
     db = kwargs.get("db")
@@ -64,7 +68,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         conv_notes: List[Dict] = []
         msg_notes: Dict[str, List[Dict]] = {}
         if include_notes and db:
-            all_notes = db.get_notes(conversation_id=conv.id)
+            all_notes = db.get_notes(conversation_id=conv.id,
+                                     include_archived=include_archived)
             for note in all_notes:
                 if note["target_kind"] == "conversation":
                     conv_notes.append(note)

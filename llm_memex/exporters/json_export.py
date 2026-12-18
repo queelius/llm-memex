@@ -16,10 +16,14 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     ----------
     include_notes : bool
         Include notes arrays on conversations and messages (default True).
+    include_archived : bool
+        Include archived notes, marked with ``archived_at`` (default False).
     db : Database | None
         Database instance for querying notes.
     """
     include_notes = kwargs.get("include_notes", True)
+    # Archived notes stay out unless asked for, like archived conversations.
+    include_archived = kwargs.get("include_archived", False)
     conversations = list(conversations)
     report_sensitive_kept(conversations, "json")
     db = kwargs.get("db")
@@ -30,13 +34,16 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
         msg_notes: Dict[str, List[Dict[str, Any]]] = {}
 
         if include_notes and db:
-            all_notes = db.get_notes(conversation_id=conv.id)
+            all_notes = db.get_notes(conversation_id=conv.id,
+                                     include_archived=include_archived)
             for note in all_notes:
                 entry = {
                     "id": note["id"],
                     "text": note["text"],
                     "created_at": str(note["created_at"]),
                 }
+                if note.get("archived_at"):
+                    entry["archived_at"] = str(note["archived_at"])
                 if note["target_kind"] == "conversation":
                     conv_notes.append(entry)
                 elif note["target_kind"] == "message" and note["message_id"]:

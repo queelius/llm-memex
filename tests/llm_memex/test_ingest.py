@@ -780,6 +780,7 @@ class TestAuthoredDataSurvives:
         db_dir = tmp_path / "db"
         _cli("import", projects, "--db", db_dir)
         with Database(str(db_dir)) as db:
+            _without_note_columns(db)  # a connection from before the column
             assert not marginalia.has_archived_column(db)
             with pytest.raises(RuntimeError):
                 with db.transaction():
@@ -968,6 +969,93 @@ class TestListChanges:
             assert len(changes["upserts"]) == 3 and changes["tombstones"] == []
 
 
+class TestNoteChanges:
+    """Notes are in the change feed by notes.modified_at, the time this
+    database changed the row; notes.updated_at is the note's own edit time,
+    which a merge keeps from the bundle."""
+
+    def _conv(self, db, cid="c"):
+        from datetime import datetime, timezone
+        from llm_memex.models import Conversation
+
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        db.save_conversation(Conversation(id=cid, title="t", created_at=t, updated_at=t))
+
+    def _marks(self, db):
+        return {u["uri"]: u for u in db.list_changes()["upserts"]}
+
+    def test_every_note_write_moves_the_cursor(self, tmp_db_path):
+        import re
+        import time
+        from llm_memex import marginalia
+
+        with Database(tmp_db_path) as db:
+            self._conv(db)
+            nid = db.add_note(conversation_id="c", text="one")
+            uri = marginalia.note_uri(nid)
+            first = self._marks(db)[uri]
+            assert first["kind"] == "marginalia" and re.match(C17, first["updated_at"])
+            stamps = [first["updated_at"]]
+            for step in (lambda: db.update_note(nid, "two"),
+                         lambda: marginalia.set_archived(db, nid, True),
+                         lambda: marginalia.set_archived(db, nid, False),
+                         lambda: db.delete_conversation("c")):
+                time.sleep(0.002)
+                step()
+                stamps.append(self._marks(db)[uri]["updated_at"])
+            assert stamps == sorted(stamps) and len(set(stamps)) == len(stamps)
+
+    def test_a_merged_note_is_listed_at_merge_time_not_its_edit_time(self, tmp_db_path):
+        from datetime import datetime, timezone
+        from llm_memex import marginalia
+
+        with Database(tmp_db_path) as db:
+            self._conv(db)
+            since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            counts = marginalia.merge_notes(db, [
+                {"id": "old-edit", "conversation_id": "c", "text": "x",
+                 "created_at": "2020-01-01T00:00:00Z", "updated_at": "2020-01-02T00:00:00Z"}])
+            assert counts["added"] == 1
+            assert marginalia.get_row(db, "old-edit")["updated_at"] == "2020-01-02 00:00:00"
+            listed = db.list_changes(since=since)["upserts"]
+            assert [u["uri"] for u in listed] == ["llm-memex://marginalia/old-edit"]
+            # A later edit from elsewhere that is still older than `since`.
+            marginalia.merge_notes(db, [
+                {"id": "old-edit", "conversation_id": "c", "text": "y",
+                 "updated_at": "2020-01-03T00:00:00Z"}])
+            again = db.list_changes(since=since)["upserts"]
+            assert again[0]["updated_at"] > listed[0]["updated_at"]
+
+    def test_hard_deleted_replies_each_leave_a_tombstone(self, tmp_db_path):
+        """Database.delete_note is marginalia.hard_delete: the replies the
+        database would cascade to go with their own tombstones and FTS rows."""
+        with Database(tmp_db_path) as db:
+            self._conv(db)
+            top = db.add_note(conversation_id="c", text="top")
+            reply = db.add_note(conversation_id="c", text="reply", parent_note_id=top)
+            assert db.delete_note(top) is True
+            assert db.delete_note(top) is False
+            uris = {t["uri"] for t in db.list_changes()["tombstones"]}
+            assert uris == {f"llm-memex://marginalia/{top}", f"llm-memex://marginalia/{reply}"}
+            assert db.conn.execute("SELECT COUNT(*) AS n FROM notes_fts").fetchone()["n"] == 0
+
+    def test_migrate_backfills_the_note_cursor(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir, n=1)
+        with Database(str(db_dir)) as db:
+            nid = db.add_note(conversation_id="c0", text="n")
+            db.conn.execute("UPDATE notes SET modified_at = NULL, "
+                            "updated_at = '2026-02-03 04:05:06'")
+            db.conn.commit()
+            assert db.list_changes(since="2000-01-01T00:00:00Z")["upserts"][-1]["uri"] != \
+                f"llm-memex://marginalia/{nid}"
+        code, _, err = _cli("migrate", "--db", db_dir, "--no-backup")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            row = db.conn.execute("SELECT modified_at FROM notes").fetchone()
+            assert row["modified_at"] == "2026-02-03T04:05:06.000000Z"
+
+
 def _base_v8_db(db_dir: Path) -> None:
     """A v8 database as the code before this branch left it: no ownership
     columns, no change cursor, no tombstones."""
@@ -978,6 +1066,7 @@ def _base_v8_db(db_dir: Path) -> None:
             db.conn.execute(f"ALTER TABLE conversations DROP COLUMN {col}")
         db.conn.execute("DROP TABLE tombstones")
         db.conn.commit()
+        _without_note_columns(db)
 
 
 class TestMigrateOrder:
@@ -1250,3 +1339,12 @@ class TestAuthoredStateInPublications:
         assert code == 0, err
         kit.assert_sentinels_present(out, [kept])  # the scan sees the bundle
         kit.assert_no_sentinels(out, [private])
+
+
+def _without_note_columns(db):
+    """Drop the additive notes columns on an open writable connection: the
+    state of a connection that predates them (every writable open adds them)."""
+    db.conn.execute("DROP INDEX IF EXISTS idx_notes_modified")
+    for col in ("modified_at", "archived_at"):
+        db.conn.execute(f"ALTER TABLE notes DROP COLUMN {col}")
+    db.conn.commit()

@@ -195,6 +195,7 @@ def test_reply_to_a_missing_parent_is_kept_detached(db):
 def test_merge_adds_the_archived_column_when_needed(tmp_path):
     with Database(str(tmp_path / "old")) as old:
         old.save_conversation(_conv())
+        _without_note_columns(old)
         assert not marginalia.has_archived_column(old)
         marginalia.merge_notes(old, [{"id": "n", "conversation_id": "c1", "text": "x",
                                       "archived_at": "2026-05-01T00:00:00Z"}])
@@ -363,3 +364,12 @@ def test_merge_gate_database_add_note_stamps_utc(db, chicago):
     nid = db.add_note(conversation_id="c1", text="x")
     row = _row(db, nid)
     assert _near_utc_now(row["created_at"]) and _near_utc_now(row["updated_at"])
+
+
+def _without_note_columns(db):
+    """Drop the additive notes columns on an open writable connection: the
+    state of a connection that predates them (every writable open adds them)."""
+    db.conn.execute("DROP INDEX IF EXISTS idx_notes_modified")
+    for col in ("modified_at", "archived_at"):
+        db.conn.execute(f"ALTER TABLE notes DROP COLUMN {col}")
+    db.conn.commit()

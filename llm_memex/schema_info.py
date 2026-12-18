@@ -119,10 +119,17 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
         "anchor_end": {"note": "character offset into the message text"},
         "parent_note_id": {"note": "the note this one replies to"},
         "created_at": {"note": "when the note was written"},
-        "updated_at": {"change_cursor": True,
-                       "note": "bumped on edit, archive and restore"},
+        "updated_at": {"note": ("the note's edit time: set on add, edit, archive and "
+                                "restore; an arkiv merge keeps the bundle's. Not a "
+                                "change cursor: use modified_at")},
         "archived_at": {"tz": "utc", "soft_delete": True,
                         "note": "NULL = active. Written as YYYY-MM-DDTHH:MM:SS.ffffffZ"},
+        "modified_at": {"tz": "utc", "change_cursor": True,
+                        "note": ("last local change (add, edit, archive, restore, a merge "
+                                 "that changed it, its conversation deleted), "
+                                 "YYYY-MM-DDTHH:MM:SS.ffffffZ. NULL on a row untouched "
+                                 "since the column was added, until llm-memex migrate "
+                                 "(schema v9) fills it from updated_at")},
     },
     "tombstones": {
         "uri": {"note": "the hard-deleted record's URI"},

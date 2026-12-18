@@ -54,12 +54,15 @@ class RecordKind:
     # Mutation-time column candidates (contract C16), first present wins.
     # conversations.updated_at holds the source's time, not local changes,
     # so a conversation has a change cursor only once modified_at exists.
+    # notes.updated_at is the note's edit time (an arkiv merge keeps the
+    # bundle's), so notes use modified_at too, and updated_at only on a
+    # read-only open of a database no writable open has upgraded yet.
     updated_columns: Tuple[str, ...]
 
 
 RECORD_KINDS: Dict[str, RecordKind] = {
     "conversation": RecordKind("conversations", "id", ("modified_at",)),
-    "marginalia": RecordKind("notes", "id", ("updated_at",)),
+    "marginalia": RecordKind("notes", "id", ("modified_at", "updated_at")),
 }
 ALIAS_KINDS = {"note": "marginalia"}
 

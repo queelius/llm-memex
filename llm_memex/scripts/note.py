@@ -133,17 +133,10 @@ def _list(db, args):
         print("No notes found.")
         return {"action": "list", "count": 0}
 
-    from llm_memex import marginalia
-
-    archived = set()
-    if marginalia.has_archived_column(db):
-        archived = {r["id"] for r in db.execute_sql(
-            "SELECT id FROM notes WHERE conversation_id = ? AND archived_at IS NOT NULL",
-            (args.conv,))}
     for n in notes:
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
         ts = n["created_at"]
-        flag = " (archived)" if n["id"] in archived else ""
+        flag = " (archived)" if n.get("archived_at") else ""
         print(f"  [{n['id']}] ({target}){flag} {ts}: {n['text']}")
 
     print(f"\n{len(notes)} note(s).")

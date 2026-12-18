@@ -206,7 +206,9 @@ class TestSchemaInfo:
 
             notes, conv = cols("notes"), cols("conversations")
             assert notes["updated_at"]["tz"] == marginalia.TIME_TZ == "utc-naive"
-            assert notes["updated_at"]["change_cursor"] is True
+            assert "change_cursor" not in notes["updated_at"]  # a merge keeps old times
+            assert notes["modified_at"]["change_cursor"] is True
+            assert notes["modified_at"]["tz"] == "utc"
             assert notes["created_at"]["tz"] == "utc-naive"
             assert conv["starred_at"]["tz"] == "local-naive"
             assert cols("provenance")["imported_at"]["tz"] == "local-naive"

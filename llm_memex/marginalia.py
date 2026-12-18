@@ -1,22 +1,29 @@
 """Notes (marginalia) as records: ``llm-memex://marginalia/<note id>``.
 
-The ``notes`` table predates contract v2. This module adds what the
-contract asks of a record kind on top of it, without changing ``db.py``:
+The ``notes`` table predates contract v2. This module is the one
+implementation of what the contract asks of a record kind on top of it
+(``Database.update_note``, ``delete_note`` and ``merge_notes`` call it):
 
-- **Soft delete.** ``notes.archived_at`` is added by :func:`ensure_archived_column`,
-  a cheap additive step (``ALTER TABLE ... ADD COLUMN``, no table rewrite)
-  that the MCP server runs on writable databases when it starts. Every read
-  here works on a database that does not have the column yet: a note is then
-  simply active. ``archived_at`` is written in the contract C17 form
-  (``YYYY-MM-DDTHH:MM:SS.ffffffZ``, UTC); it is a new column, so it holds one
-  form from the start.
-- **Mutation time.** ``notes.updated_at`` is the change cursor (C16). It is
-  bumped on every edit, archive and restore, in the column's legacy form
+- **Soft delete.** ``notes.archived_at`` is one of db.py's cheap additive
+  columns (``ALTER TABLE ... ADD COLUMN``, no table rewrite), added by every
+  writable open; a fresh database has it from the start. Every read here
+  works on a database that does not have the column yet (a read-only open
+  of an older database): a note is then simply active. ``archived_at`` is
+  written in the contract C17 form (``YYYY-MM-DDTHH:MM:SS.ffffffZ``, UTC);
+  it is a new column, so it holds one form from the start.
+- **Edit time.** ``notes.updated_at`` is the note's own edit time: set on
+  add, edit, archive and restore, in the column's legacy form
   (``YYYY-MM-DD HH:MM:SS``) and in UTC, as contract C17 asks of new writes.
-  Rows written before December 2026 hold local time in the same form; they
-  are read as UTC (off by at most the UTC offset). ``llm-memex migrate``
-  does not convert them (open question Q12); ``schema_version.utc_since``
-  dates the switch.
+  An arkiv merge keeps the bundle's time (last writer wins on it). Rows
+  written before December 2026 hold local time in the same form; they are
+  read as UTC (off by at most the UTC offset). ``llm-memex migrate`` does
+  not convert them (open question Q12); ``schema_version.utc_since`` dates
+  the switch.
+- **Change cursor.** ``notes.modified_at`` (C16, C17 form) is when this
+  database last changed the row: add, edit, archive, restore, a merge that
+  inserted or changed it, and the deletion of its conversation. It is the
+  marginalia ``updated_column`` and what ``Database.list_changes`` lists
+  notes by; ``updated_at`` cannot be, because a merge keeps an older time.
 - **Tombstones.** A hard delete writes ``(uri, kind, deleted_at)`` into a
   ``tombstones`` table, created on first use, in the same transaction as
   the delete: a note is never gone without its tombstone.
@@ -121,8 +128,7 @@ def has_archived_column(database: Database) -> bool:
     cached = _HAS_ARCHIVED.get(database)
     if cached:
         return True
-    rows = database.execute_sql("SELECT name FROM pragma_table_info('notes')")
-    present = any(r["name"] == "archived_at" for r in rows)
+    present = "archived_at" in _note_columns(database)
     # Inside a caller's transaction the column may come from an ALTER that
     # the transaction can still roll back: remember it only once committed.
     if present and not _in_outer_transaction(database):
@@ -130,11 +136,25 @@ def has_archived_column(database: Database) -> bool:
     return present
 
 
+def _note_columns(database: Database) -> set:
+    return {r["name"] for r in database.conn.execute(
+        "SELECT name FROM pragma_table_info('notes')")}
+
+
+def _stamp_modified(database: Database, changes: Dict[str, Any]) -> None:
+    """Add ``modified_at`` (now, C17 form) to a row's *changes* when the
+    table has the column (every writable open adds it)."""
+    if "modified_at" in _note_columns(database):
+        changes["modified_at"] = utc_now()
+
+
 def ensure_archived_column(database: Database, busy_ms: int = 500) -> bool:
     """Add ``notes.archived_at`` if it is missing. Returns whether it exists.
 
-    Cheap and additive (SQLite records the column in the schema; no row is
-    rewritten). Skipped on a read-only database. A database another process
+    Every writable open already adds the column (db.py's additive steps), so
+    this is a guard for a connection that predates it. Cheap and additive
+    (SQLite records the column in the schema; no row is rewritten). Skipped
+    on a read-only database. A database another process
     holds locked is left alone for now (a short busy timeout, so a server
     starting during the daily import does not stall), and the next write
     tool that needs the column tries again.
@@ -262,6 +282,7 @@ def update(
     if not changes:
         return True
     changes["updated_at"] = _legacy_now()
+    _stamp_modified(database, changes)
     conn = database.conn
     try:
         conn.execute(
@@ -293,18 +314,20 @@ def set_archived(database: Database, note_id: str, archived: bool) -> Optional[s
     if row is None:
         raise MarginaliaError(f"Note not found: {note_id}")
     current = row.get("archived_at")
-    if archived and current is None:
-        current = utc_now()
-        database.execute_sql(
-            "UPDATE notes SET archived_at = ?, updated_at = ? WHERE id = ?",
-            (current, _legacy_now(), note_id),
+    if (current is None) != archived:
+        return current  # already as asked: nothing changes
+    current = utc_now() if archived else None
+    changes: Dict[str, Any] = {"archived_at": current, "updated_at": _legacy_now()}
+    _stamp_modified(database, changes)
+    try:
+        database.conn.execute(
+            f"UPDATE notes SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+            (*changes.values(), note_id),
         )
-    elif not archived and current is not None:
-        current = None
-        database.execute_sql(
-            "UPDATE notes SET archived_at = NULL, updated_at = ? WHERE id = ?",
-            (_legacy_now(), note_id),
-        )
+        _commit(database)
+    except Exception:
+        _rollback(database)
+        raise
     return current
 
 
@@ -568,9 +591,13 @@ def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, in
     conn = database.conn
     now = datetime.now(timezone.utc).replace(microsecond=0)
     tombstones = _has_table(conn, "tombstones")
+    # The change cursor: when this database changed the row (now), whatever
+    # edit time the note brings.
+    modified = utc_now() if "modified_at" in _note_columns(database) else None
     try:
         for note in _parents_first(valid):
-            _merge_one(conn, database, note, has_archived, tombstones, now, counts)
+            _merge_one(conn, database, note, has_archived, tombstones, now, counts,
+                       modified)
         _commit(database)
     except Exception:
         _rollback(database)
@@ -578,7 +605,8 @@ def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, in
     return counts
 
 
-def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> None:
+def _merge_one(conn, database, note, has_archived, tombstones, now, counts,
+               modified=None) -> None:
     nid = note["id"]
     row = conn.execute(
         f"SELECT {_select_columns(database)} FROM notes WHERE id = ?", (nid,)
@@ -626,6 +654,9 @@ def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> N
         if has_archived:
             columns.append("archived_at")
             values.append(_c17(incoming_archived) if incoming_archived else None)
+        if modified is not None:
+            columns.append("modified_at")
+            values.append(modified)
         conn.execute(
             f"INSERT INTO notes ({', '.join(columns)}) VALUES ({', '.join('?' * len(values))})",
             values,
@@ -654,6 +685,8 @@ def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> N
         changes["archived_at"] = _c17(incoming_archived)
     visible = bool(changes)
     changes["updated_at"] = _legacy(incoming_updated)
+    if modified is not None:
+        changes["modified_at"] = modified
     conn.execute(
         f"UPDATE notes SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
         (*changes.values(), nid),
@@ -662,7 +695,7 @@ def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> N
         _reindex(conn, nid, row["conversation_id"], row["message_id"], changes["text"])
     if archiving:
         counts["archived"] += 1
-    if visible and set(changes) - {"archived_at", "updated_at"}:
+    if visible and set(changes) - {"archived_at", "updated_at", "modified_at"}:
         counts["updated"] += 1
     elif not visible:
         counts["unchanged"] += 1
