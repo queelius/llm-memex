@@ -503,3 +503,250 @@ def _raw(path):
     import contextlib
     import sqlite3
     return contextlib.closing(sqlite3.connect(str(path)))
+
+
+C17 = r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$"
+
+
+def _texts(db, conv_id):
+    conv = db.load_conversation(conv_id)
+    return {m.id: m.get_text() for m in conv.messages.values()}
+
+
+class TestAuthoredDataSurvives:
+    """Contract C21: re-import, merge and restore never erase authored data."""
+
+    def _authored(self, db_dir):
+        from llm_memex.models import Message, text_block
+
+        with Database(str(db_dir)) as db:
+            db.update_conversation("sess-0", title="My title",
+                                   metadata={"project": "mine"},
+                                   add_tags=["keep-me"], remove_tags=["claude-code"],
+                                   summary="my summary", starred=True)
+            db.save_enrichment("sess-0", "topic", "synthetic", "user")
+            db.add_note(conversation_id="sess-0", text="a note")
+            db.append_message("sess-0", Message(
+                id="appended-1", role="user", parent_id="sess-0-m3",
+                content=[text_block("zebracontinuation")]))
+            db.update_message_content("sess-0", "sess-0-m0",
+                                      [text_block("[REDACTED]")])
+
+    def _check(self, db_dir):
+        with Database(str(db_dir)) as db:
+            conv = db.load_conversation("sess-0")
+            assert conv.title == "My title"
+            assert conv.metadata["project"] == "mine"
+            assert set(conv.metadata) - {"project"}  # importer keys still there
+            assert "keep-me" in conv.tags and "claude-code" not in conv.tags
+            assert conv.summary == "my summary" and conv.starred_at is not None
+            assert [e["value"] for e in db.get_enrichments("sess-0")] == ["synthetic"]
+            assert [n["text"] for n in db.get_notes(conversation_id="sess-0")] == ["a note"]
+            texts = _texts(db, "sess-0")
+            assert texts["appended-1"] == "zebracontinuation"
+            assert texts["sess-0-m0"] == "[REDACTED]"
+            assert conv.messages["appended-1"].metadata["origin"] == "user"
+            assert conv.message_count == 5
+            hits = {h["conversation_id"] for h in db.search_messages("zebracontinuation")}
+            assert hits == {"sess-0"}
+            fts = [r["text"] for r in db.conn.execute(
+                "SELECT text FROM messages_fts WHERE conversation_id='sess-0' "
+                "AND message_id='sess-0-m0'")]
+            assert fts == ["[REDACTED]"]  # the source's text never re-indexed
+
+    def test_reimport_keeps_authored_data(self, projects, tmp_path):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            assert "claude-code" in db.load_conversation("sess-0").tags
+        self._authored(db_dir)
+        self._check(db_dir)
+        _cli("import", projects, "--db", db_dir, "--force")
+        self._check(db_dir)
+        # A changed source (one more turn) is also re-read without loss.
+        _session(projects / "-w-proj" / "sess-0.jsonl", "sess-0", 1, start=4)
+        code, out, _ = _cli("import", projects, "--db", db_dir)
+        assert "Imported 1 conversation(s)" in out
+        with Database(str(db_dir)) as db:
+            assert "sess-0-m5" in db.load_conversation("sess-0").messages
+        # The appended message is kept; its parent is still stored.
+        self._check_after_growth(db_dir)
+
+    def _check_after_growth(self, db_dir):
+        with Database(str(db_dir)) as db:
+            texts = _texts(db, "sess-0")
+            assert texts["appended-1"] == "zebracontinuation"
+            assert texts["sess-0-m0"] == "[REDACTED]"
+            assert db.load_conversation("sess-0").title == "My title"
+
+    def test_readding_a_removed_tag_forgets_the_removal(self, projects, tmp_path):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            db.update_conversation("sess-1", remove_tags=["claude-code"])
+            db.update_conversation("sess-1", add_tags=["claude-code"])
+            row = db.conn.execute(
+                "SELECT tags_removed FROM conversations WHERE id='sess-1'").fetchone()
+            assert row["tags_removed"] is None
+
+    def test_merge_keeps_archive_state_and_newer_note(self, projects, tmp_path):
+        from llm_memex.exporters.arkiv_export import export as arkiv_export
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            note = db.add_note(conversation_id="sess-2", text="old text")
+            bundle = tmp_path / "bundle"
+            arkiv_export([db.load_conversation("sess-2")], str(bundle), db=db)
+            db.update_conversation("sess-2", archived=True)
+            db.update_note(note, "newer local text")
+        code, _, err = _cli("import", bundle, "--db", db_dir, "--merge")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            conv = db.load_conversation("sess-2")
+            assert conv.archived_at is not None
+            notes = db.get_notes(conversation_id="sess-2")
+            assert [n["text"] for n in notes] == ["newer local text"]
+            # A newer incoming edit wins.
+            later = dict(notes[0], text="from the bundle", updated_at="2999-01-01 00:00:00")
+            db.merge_notes([later])
+            assert [n["text"] for n in db.get_notes(conversation_id="sess-2")] == \
+                ["from the bundle"]
+            assert db.search_notes("bundle")
+
+    def test_messages_added_by_a_merge_survive_reimport(self, projects, tmp_path):
+        from llm_memex.models import Message, text_block
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            conv = db.load_conversation("sess-1")
+        conv.add_message(Message(id="spa-1", role="user", parent_id="sess-1-m3",
+                                 content=[text_block("from the bundle chat")]))
+        with Database(str(db_dir)) as db:
+            stats = db.merge_conversation(conv)
+            assert stats["added_messages"] == 1
+        _cli("import", projects, "--db", db_dir, "--force")
+        with Database(str(db_dir)) as db:
+            assert _texts(db, "sess-1")["spa-1"] == "from the bundle chat"
+
+    def test_archive_and_restore_keep_everything_and_bump_modified_at(
+        self, projects, tmp_path
+    ):
+        import re
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        self._authored(db_dir)
+        with Database(str(db_dir)) as db:
+            def stamps():
+                r = db.conn.execute("SELECT updated_at, modified_at FROM conversations "
+                                    "WHERE id='sess-0'").fetchone()
+                return r["updated_at"], r["modified_at"]
+            updated, before = stamps()
+            assert re.match(C17, before)
+            db.update_conversation("sess-0", archived=True)
+            _, archived = stamps()
+            db.update_conversation("sess-0", archived=False)
+            u2, restored = stamps()
+            assert before < archived < restored and u2 == updated
+        self._check(db_dir)
+
+
+class TestTombstones:
+    def test_a_deleted_conversation_stays_deleted_until_force(self, projects, tmp_path):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            assert db.delete_conversation("sess-1")
+            row = db.conn.execute("SELECT * FROM tombstones").fetchone()
+            assert row["uri"] == "llm-memex://conversation/sess-1"
+            assert row["kind"] == "conversation"
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert "1 conversation(s) skipped: deleted" in err
+        with Database(str(db_dir)) as db:
+            assert db.load_conversation("sess-1") is None
+        # List mode (a single file) skips it too.
+        code, out, err = _cli("import", projects / "-w-proj" / "sess-1.jsonl",
+                              "--format", "claude_code", "--db", db_dir)
+        assert "skipped: deleted" in err
+        code, out, err = _cli("import", projects, "--db", db_dir, "--force")
+        with Database(str(db_dir)) as db:
+            assert db.load_conversation("sess-1") is not None
+            assert not db.is_tombstoned("sess-1")
+
+    def test_note_delete_and_uri_escaping(self, tmp_db_path):
+        from datetime import datetime, timezone
+        from llm_memex.models import Conversation
+
+        db = Database(tmp_db_path)
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        db.save_conversation(Conversation(id="a#b%c", title="t", created_at=t,
+                                          updated_at=t))
+        note = db.add_note(conversation_id="a#b%c", text="x")
+        assert db.delete_note(note)
+        assert db.delete_conversation("a#b%c")
+        uris = {r["uri"]: r["kind"] for r in db.conn.execute("SELECT * FROM tombstones")}
+        assert uris == {f"llm-memex://marginalia/{note}": "marginalia",
+                        "llm-memex://conversation/a%23b%25c": "conversation"}
+        assert db.is_tombstoned("a#b%c")
+        db.close()
+
+
+class TestListChanges:
+    def test_upserts_and_tombstones_in_order_with_paging(self, projects, tmp_path):
+        import re
+        import time
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            first = db.list_changes()
+            assert len(first["upserts"]) == 3 and first["tombstones"] == []
+            assert all(re.match(C17, u["updated_at"]) for u in first["upserts"])
+            mark = first["upserts"][-1]["updated_at"]
+            time.sleep(0.002)
+            db.update_conversation("sess-0", archived=True)
+            db.delete_conversation("sess-2")
+            since = db.list_changes(since=mark.replace("Z", "+00:00"))
+            assert [u["uri"] for u in since["upserts"]][-1] == \
+                "llm-memex://conversation/sess-0"
+            assert since["upserts"][-1]["archived_at"] is not None
+            assert [t["uri"] for t in since["tombstones"]] == \
+                ["llm-memex://conversation/sess-2"]
+            pages, cursor = [], None
+            while True:
+                page = db.list_changes(limit=1, cursor=cursor)
+                pages.append(page["upserts"] + page["tombstones"])
+                if not page["has_more"]:
+                    break
+                cursor = page["next_cursor"]
+            assert len(pages) == 3 and all(len(p) == 1 for p in pages)
+            with pytest.raises(ValueError):
+                db.list_changes(cursor="not-a-cursor")
+
+
+class TestOwnershipSchema:
+    def test_old_db_gains_columns_on_writable_open_and_migrate_backfills(self, tmp_path):
+        import re
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir)
+        with Database(str(db_dir)) as db:
+            db.conn.execute("DROP INDEX idx_conversations_modified")
+            for col in ("title_user", "metadata_user", "tags_removed", "modified_at"):
+                db.conn.execute(f"ALTER TABLE conversations DROP COLUMN {col}")
+            db.conn.execute("DROP TABLE tombstones")
+            db.conn.commit()
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("c0").title == "t0"
+            assert not db.is_tombstoned("c0")
+        with Database(str(db_dir)) as db:
+            cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(conversations)")}
+            assert {"title_user", "metadata_user", "tags_removed", "modified_at"} <= cols
+            assert db.conn.execute("SELECT COUNT(*) AS n FROM conversations "
+                                   "WHERE modified_at IS NULL").fetchone()["n"] == 3
+        _cli("migrate", "--db", db_dir, "--no-backup")
+        with Database(str(db_dir)) as db:
+            vals = [r["modified_at"] for r in db.conn.execute(
+                "SELECT modified_at FROM conversations")]
+            assert all(re.match(C17, v) for v in vals)

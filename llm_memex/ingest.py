@@ -12,13 +12,70 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Iterator, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from llm_memex.importers import Item
+from llm_memex.models import Conversation, Message
 
 
 class ImportRefused(Exception):
     """An import that would replace stored conversations with a lossy copy."""
+
+
+# ── Ownership (contract C21) ─────────────────────────────────────────
+#
+# A conversation's row mixes fields an importer owns with fields a person
+# or agent authored. A re-import replaces the importer's fields only:
+#
+#   title     importer-owned, unless the user set one (title_user).
+#   metadata  the importer's object, with the keys the user set
+#             (metadata_user) merged over it.
+#   tags      the importer's tags are added, except those the user removed
+#             (tags_removed); tags the user added are never removed.
+#   summary, starred/pinned/archived, sensitive, notes, enrichments:
+#             never cleared by an import (Database.save_conversation).
+#   messages  the importer's, plus every message the user appended
+#             (metadata.origin = "user") that the source does not have;
+#             a message whose content the user replaced (a redaction or an
+#             edit, metadata.content_edited_at) keeps that content, so the
+#             FTS index never sees the source's text again.
+#   parent    the incoming parent wins, unless it is not stored.
+
+
+@dataclass
+class OwnedState:
+    """What a person or agent authored on one stored conversation."""
+
+    title: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    tags_removed: List[str] = field(default_factory=list)
+    messages: List[Message] = field(default_factory=list)
+
+
+def apply_owned_state(conv: Conversation, owned: OwnedState) -> None:
+    """Fold *owned* into an importer's *conv*, in place (see the rules above)."""
+    from llm_memex.db import EDITED_KEY, ORIGIN_KEY
+
+    if owned.title is not None:
+        conv.title = owned.title
+    if owned.metadata:
+        conv.metadata = {**conv.metadata, **owned.metadata}
+    if owned.tags_removed:
+        removed = set(owned.tags_removed)
+        conv.tags = [t for t in conv.tags if t not in removed]
+    for stored in owned.messages:
+        incoming = conv.messages.get(stored.id)
+        if incoming is None:
+            if stored.metadata.get(ORIGIN_KEY) == "user":
+                conv.add_message(stored)  # appended by the user: carry over
+            continue
+        if stored.metadata.get(EDITED_KEY):
+            incoming.content = stored.content
+            incoming.metadata = {**incoming.metadata,
+                                 EDITED_KEY: stored.metadata[EDITED_KEY]}
+        if stored.metadata.get(ORIGIN_KEY) == "user":
+            incoming.metadata = {**incoming.metadata, ORIGIN_KEY: "user"}
 
 
 def take_arkiv_notes(conv):
@@ -371,7 +428,22 @@ class _Saver:
         self.imported = 0
         self.unchanged = 0
         self.not_parsed = 0  # unchanged items skipped before parsing
+        self.deleted = 0  # skipped: hard-deleted by the user (tombstoned)
         self.streaming = False  # set by import_items
+
+    def tombstoned(self, conv_id: str) -> bool:
+        """True when *conv_id* was hard-deleted and must stay deleted.
+
+        A deleted conversation is not brought back by a re-import (C21);
+        ``--force`` brings it back and forgets the tombstone.
+        """
+        if not self.db.is_tombstoned(conv_id):
+            return False
+        if self.force:
+            self.db.clear_tombstone(conv_id)
+            return False
+        self.deleted += 1
+        return True
 
     @property
     def seen(self) -> int:
@@ -421,6 +493,8 @@ class _Saver:
         # Before any save: arkiv notes must never be serialized into the
         # stored metadata JSON (llm-A-M1, llm-B-M1).
         pending_notes = take_arkiv_notes(conv)
+        if not self.streaming and self.tombstoned(conv.id):
+            return "deleted"
         # Pop _provenance BEFORE any save so it is never serialized into the
         # metadata JSON; it is written to the provenance table instead.
         prov = conv.metadata.pop("_provenance", None)
@@ -499,6 +573,12 @@ class _Saver:
         self.imported += 1
         return "imported"
 
+    def report_deleted(self) -> None:
+        if self.deleted:
+            print(f"{self.deleted} conversation(s) skipped: deleted from this "
+                  f"database before (use --force to bring them back)",
+                  file=sys.stderr)
+
     def progress(self, total: Optional[int] = None) -> None:
         """Progress to stderr, every 50 conversations."""
         if self.seen % 50:
@@ -554,6 +634,7 @@ def save_conversations(convs, db, *, source_dir: Path,
                 saver.progress(len(convs))
     if show:
         saver.clear_progress()
+    saver.report_deleted()
     return (saver.imported, saver.unchanged)
 
 
@@ -595,7 +676,9 @@ def import_items(items: Iterable[Item], db, *, importer_version: Optional[str],
     saver.streaming = True
     with db.import_session():
         for item in _enumerate(items):
-            if (not force and not merge and item.fingerprint is not None
+            if saver.tombstoned(item.id):
+                pass
+            elif (not force and not merge and item.fingerprint is not None
                     and item.source_type is not None
                     and db.fingerprint_unchanged(item.id, item.source_type,
                                                  importer_version, item.fingerprint)):
@@ -611,4 +694,5 @@ def import_items(items: Iterable[Item], db, *, importer_version: Optional[str],
                     del conv
             saver.progress()
     saver.clear_progress()
+    saver.report_deleted()
     return (saver.imported, saver.unchanged, saver.not_parsed)

@@ -863,6 +863,21 @@ class TestRedactDBIntegration:
         assert "[REDACTED]" in reloaded.title
         db.close()
 
+    def test_redactions_survive_reimport(self, tmp_db_path):
+        """C21: the next import of the same source must not bring a redacted
+        title or message back (llm-B3)."""
+        from llm_memex.scripts.redact import run
+        db = Database(tmp_db_path)
+        db.save_conversation(_make_conv_with_text("my secret here", title="secret plan"))
+        run(db, _make_args(words="secret", level="word", yes=True), apply=True)
+        db.save_conversation(_make_conv_with_text("my secret here", title="secret plan"))
+        reloaded = db.load_conversation("c1")
+        assert "secret" not in reloaded.title.lower()
+        assert all("secret" not in m.get_text() for m in reloaded.messages.values())
+        fts = [r["text"] for r in db.conn.execute("SELECT text FROM messages_fts")]
+        assert fts and all("secret" not in t for t in fts)
+        db.close()
+
 
 # ── REDACT-4: Atomicity of the two writes per redaction ────────
 

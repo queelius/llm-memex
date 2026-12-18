@@ -8,7 +8,7 @@ import sqlite3
 import contextlib
 import time
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -30,7 +30,12 @@ CREATE TABLE IF NOT EXISTS conversations (
     starred_at DATETIME, pinned_at DATETIME, archived_at DATETIME,
     parent_conversation_id TEXT REFERENCES conversations(id) ON DELETE SET NULL,
     sensitive BOOLEAN NOT NULL DEFAULT 0,
-    metadata JSON NOT NULL DEFAULT '{}'
+    metadata JSON NOT NULL DEFAULT '{}',
+    title_user TEXT, metadata_user JSON, tags_removed JSON, modified_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_modified ON conversations(modified_at);
+CREATE TABLE IF NOT EXISTS tombstones (
+    uri TEXT PRIMARY KEY, kind TEXT NOT NULL, deleted_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -388,7 +393,8 @@ FTS_IDS_INDEX_SQL = (
 
 
 def _migrate_to_v9(conn):
-    """Index the FTS rows by their ids (see FTS_IDS_INDEX_SQL).
+    """Index the FTS rows by their ids (see FTS_IDS_INDEX_SQL), and backfill
+    ``conversations.modified_at``.
 
     Building the index reads the FTS content once and sorts its ids; the
     text is not re-tokenized. Heavy on a large archive, so it runs only
@@ -402,6 +408,17 @@ def _migrate_to_v9(conn):
             f"(columns {cols}); rebuild the full-text index first"
         )
     conn.execute(FTS_IDS_INDEX_SQL)
+    # Contract C16: give every conversation a change cursor. Rows not
+    # changed since modified_at was added get the best existing time, the
+    # source's own updated_at (UTC), in the C17 form.
+    cols = {r["name"] if isinstance(r, dict) else r[1]
+            for r in conn.execute("PRAGMA table_info(conversations)")}
+    if "modified_at" in cols:
+        conn.execute(
+            "UPDATE conversations SET modified_at = "
+            "strftime('%Y-%m-%dT%H:%M:%f', updated_at) || '000Z' "
+            "WHERE modified_at IS NULL"
+        )
 
 
 # Cheap additive steps run when a writable connection opens a DB of any
@@ -414,6 +431,24 @@ _ADDITIVE_COLUMNS = (
     # The stat fingerprint of the files an importer read (iter_items): lets
     # an unchanged source be skipped before it is parsed.
     ("provenance", "source_fingerprint", "TEXT"),
+    # Authored state a re-import keeps (contract C21; see llm_memex.ingest):
+    # a title the user set, metadata keys the user set (merged over the
+    # importer's), and importer tags the user removed (a JSON list).
+    ("conversations", "title_user", "TEXT"),
+    ("conversations", "metadata_user", "JSON"),
+    ("conversations", "tags_removed", "JSON"),
+    # Contract C16 change cursor: when llm-memex last changed the row
+    # (import, edit, archive, restore), UTC in the C17 form. NULL on rows
+    # untouched since before the column existed; `migrate` backfills them.
+    # updated_at keeps the source's own time.
+    ("conversations", "modified_at", "TEXT"),
+)
+_ADDITIVE_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_conversations_modified "
+    "ON conversations(modified_at)",
+    # Contract C16: one row per hard-deleted record.
+    "CREATE TABLE IF NOT EXISTS tombstones ("
+    "uri TEXT PRIMARY KEY, kind TEXT NOT NULL, deleted_at TEXT NOT NULL)",
 )
 
 
@@ -438,8 +473,60 @@ def _dict_factory(cursor, row):
     return {col[0]: row[i] for i, col in enumerate(cursor.description)}
 
 
+def _row_message(mr: Dict[str, Any]) -> Message:
+    """A stored ``messages`` row as a Message."""
+    return Message(
+        id=mr["id"],
+        role=mr["role"],
+        content=json.loads(mr["content"]) if mr["content"] else [],
+        parent_id=mr["parent_id"],
+        model=mr["model"],
+        created_at=_parse_dt(mr["created_at"]),
+        sensitive=bool(mr["sensitive"]),
+        metadata=json.loads(mr["metadata"]) if mr["metadata"] else {},
+    )
+
+
 def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
     return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
+
+
+def utc_stamp(dt: Optional[datetime] = None) -> str:
+    """A time in the contract C17 form, ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (UTC).
+
+    Used for every column added since contract v2 (``modified_at``,
+    ``tombstones.deleted_at``). A naive *dt* is taken as UTC.
+    """
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    elif dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _c17_from_iso(value: str) -> str:
+    """An ISO 8601 time (``Z``, an offset, or naive = UTC) in the C17 form."""
+    v = value.strip()
+    if v.endswith(("Z", "z")):
+        v = v[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(v)
+    except ValueError as e:
+        raise ValueError(f"not an ISO 8601 time: {value!r}") from e
+    return utc_stamp(dt)
+
+
+def record_uri(kind: str, record_id: str) -> str:
+    """``llm-memex://<kind>/<id>``, with ``%`` and ``#`` in the id escaped
+    as the URI scheme says (``memex/docs/uri-scheme.md``)."""
+    return f"llm-memex://{kind}/" + record_id.replace("%", "%25").replace("#", "%23")
+
+
+# Message metadata marks for authored messages (see llm_memex.ingest):
+# ORIGIN_KEY = "user" on a message the user appended; EDITED_KEY = when the
+# user replaced a message's content (a redaction or an edit).
+ORIGIN_KEY = "origin"
+EDITED_KEY = "content_edited_at"
 
 
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
@@ -780,7 +867,6 @@ class Database:
 
     def _ensure_additive(self) -> None:
         """Run the cheap additive steps (see ``_ADDITIVE_COLUMNS``)."""
-        changed = False
         cols: Dict[str, set] = {}
         for table, column, decl in _ADDITIVE_COLUMNS:
             if table not in cols:
@@ -788,9 +874,9 @@ class Database:
             if column not in cols[table]:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
                 cols[table].add(column)
-                changed = True
-        if changed:
-            self.conn.commit()
+        for stmt in _ADDITIVE_SQL:
+            self.conn.execute(stmt)
+        self.conn.commit()
 
     def _create_missing_tables(self):
         """Create tables that don't yet exist, without touching existing tables.
@@ -1168,12 +1254,21 @@ class Database:
                           source_type: Optional[str] = None) -> None:
         """Store *conv*, replacing its messages, FTS rows and importer tags.
 
-        Notes, user tags, user flags, enrichments and the parent link
-        survive. *source_type* names the source being imported; its
-        provenance row is removed for the caller to rewrite.
+        What a person or agent authored survives (contract C21; the rules
+        are in :func:`llm_memex.ingest.apply_owned_state`): a title or
+        metadata they set, importer tags they removed, messages they
+        appended or edited, notes, user tags, flags, summary, enrichments
+        and the parent link. *conv* is updated in place to what is stored.
+        *source_type* names the source being imported; its provenance row
+        is removed for the caller to rewrite.
         """
+        from llm_memex.ingest import apply_owned_state
+
         c = self.conn.cursor()
         try:
+            owned = self.owned_state(conv.id)
+            if owned is not None:
+                apply_owned_state(conv, owned)
             # Upsert the row in place. We deliberately avoid INSERT OR REPLACE:
             # REPLACE deletes the existing row first, which fires ON DELETE SET
             # NULL on notes.conversation_id (detaching a user's marginalia from a
@@ -1184,16 +1279,15 @@ class Database:
                 "INSERT INTO conversations "
                 "(id,title,source,model,summary,message_count,"
                 "created_at,updated_at,starred_at,pinned_at,archived_at,"
-                "parent_conversation_id,sensitive,metadata) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "parent_conversation_id,sensitive,metadata,modified_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "  title=excluded.title, source=excluded.source,"
                 "  model=excluded.model,"
-                # Keep an existing summary when the importer supplies none:
-                # platform exports carry no summary, so a routine re-import
-                # of an active conversation would otherwise null out a
-                # summary the user set via update_conversations.
-                "  summary=COALESCE(excluded.summary, conversations.summary),"
+                # A stored summary wins: no platform export carries one, so a
+                # stored summary was set by the user (update_conversations,
+                # a redaction); an importer's only fills an empty one.
+                "  summary=COALESCE(conversations.summary, excluded.summary),"
                 "  message_count=excluded.message_count,"
                 "  created_at=excluded.created_at, updated_at=excluded.updated_at,"
                 # Same rule for the user's flags: no importer carries
@@ -1209,14 +1303,14 @@ class Database:
                 "  parent_conversation_id=COALESCE(excluded.parent_conversation_id,"
                 "    conversations.parent_conversation_id),"
                 "  sensitive=MAX(excluded.sensitive, conversations.sensitive),"
-                "  metadata=excluded.metadata",
+                "  metadata=excluded.metadata, modified_at=excluded.modified_at",
                 (
                     conv.id, conv.title, conv.source, conv.model, conv.summary,
                     conv.message_count, _fmt_dt(conv.created_at),
                     _fmt_dt(conv.updated_at), _fmt_dt(conv.starred_at),
                     _fmt_dt(conv.pinned_at), _fmt_dt(conv.archived_at),
                     conv.parent_conversation_id,
-                    int(conv.sensitive), json.dumps(conv.metadata),
+                    int(conv.sensitive), json.dumps(conv.metadata), utc_stamp(),
                 ),
             )
             # REPLACE used to CASCADE-clear child rows; replicate that explicitly
@@ -1255,7 +1349,10 @@ class Database:
                 text = msg.get_text()
                 if text:
                     self._fts_insert(c, conv.id, msg.id, text)
+            removed = set(owned.tags_removed) if owned is not None else set()
             for tag in conv.tags:
+                if tag in removed:
+                    continue  # the user removed this importer tag
                 c.execute(
                     "INSERT OR IGNORE INTO tags (conversation_id,tag) "
                     "VALUES (?,?)",
@@ -1265,6 +1362,33 @@ class Database:
         except Exception:
             self._rollback()
             raise
+
+    def owned_state(self, conv_id: str):
+        """What a person or agent authored on *conv_id*, or None if the
+        conversation is not stored (see :class:`llm_memex.ingest.OwnedState`)."""
+        from llm_memex.ingest import OwnedState
+
+        row = self.conn.execute(
+            "SELECT title_user, metadata_user, tags_removed FROM conversations "
+            "WHERE id=?", (conv_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        authored = [
+            _row_message(r) for r in self.conn.execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND ("
+                f"json_extract(metadata, '$.{ORIGIN_KEY}') = 'user' OR "
+                f"json_extract(metadata, '$.{EDITED_KEY}') IS NOT NULL) "
+                "ORDER BY created_at, rowid",
+                (conv_id,),
+            ).fetchall()
+        ]
+        return OwnedState(
+            title=row["title_user"],
+            metadata=json.loads(row["metadata_user"]) if row["metadata_user"] else {},
+            tags_removed=json.loads(row["tags_removed"]) if row["tags_removed"] else [],
+            messages=authored,
+        )
 
     def merge_conversation(self, conv: Conversation) -> Dict[str, int]:
         """Merge a conversation into the DB without clobbering existing state.
@@ -1282,7 +1406,11 @@ class Database:
         - INSERT OR IGNORE each tag;
         - recompute conversations.message_count from live rows;
         - push conversations.updated_at forward to the newest inserted
-          message's created_at (only moves forward).
+          message's created_at (only moves forward);
+        - mark each message added to an existing conversation as authored
+          (``metadata.origin = "user"``, unless it says otherwise), so a
+          later re-import from the platform carries it over (C21), and
+          bump ``modified_at``.
 
         Returns a stats dict: {"added_messages": N, "added_tags": N,
         "created_conversation": 0 or 1}.
@@ -1309,11 +1437,15 @@ class Database:
 
             # Existing conversation: merge messages + tags only.
             for msg in conv.messages.values():
+                row = list(_message_row(conv.id, msg))
+                meta = json.loads(row[-1])
+                if ORIGIN_KEY not in meta:
+                    row[-1] = json.dumps({**meta, ORIGIN_KEY: "user"})
                 cur = c.execute(
                     "INSERT OR IGNORE INTO messages "
                     "(conversation_id,id,role,parent_id,model,created_at,"
                     "sensitive,content,metadata) VALUES (?,?,?,?,?,?,?,?,?)",
-                    _message_row(conv.id, msg),
+                    tuple(row),
                 )
                 if cur.rowcount:
                     stats["added_messages"] += 1
@@ -1356,6 +1488,9 @@ class Database:
                     ")",
                     (conv.id, conv.id, conv.id),
                 )
+            if stats["added_messages"] or stats["added_tags"]:
+                c.execute("UPDATE conversations SET modified_at=? WHERE id=?",
+                          (utc_stamp(), conv.id))
 
             self._commit()
         except Exception:
@@ -1364,12 +1499,17 @@ class Database:
         return stats
 
     def merge_notes(self, notes: List[Dict[str, Any]]) -> int:
-        """Merge notes with INSERT OR IGNORE semantics (keyed by note id).
+        """Merge notes, keyed by note id.
 
         Each note dict must have at minimum: id, conversation_id, text.
         Optional: message_id, target_kind (defaults to "conversation" when
         message_id is None, "message" otherwise), kind (defaults to
         "freeform"), created_at, updated_at.
+
+        A new id is inserted. For an id already stored, the newer edit wins
+        (contract C21): the incoming text replaces the stored text only when
+        its ``updated_at`` is later; a note without ``updated_at`` counts as
+        oldest. Times are compared through ``julianday()``.
 
         Returns the number of notes newly inserted.
         """
@@ -1413,6 +1553,28 @@ class Database:
                         )
                     except sqlite3.Error:
                         pass
+                elif n.get("updated_at"):
+                    newer = c.execute(
+                        "UPDATE notes SET text=?, updated_at=? WHERE id=? AND "
+                        "text != ? AND (updated_at IS NULL OR "
+                        "julianday(?) > julianday(updated_at))",
+                        (text, n["updated_at"], n["id"], text, n["updated_at"]),
+                    )
+                    if newer.rowcount:
+                        row = c.execute(
+                            "SELECT conversation_id, message_id FROM notes WHERE id=?",
+                            (n["id"],),
+                        ).fetchone()
+                        try:
+                            c.execute("DELETE FROM notes_fts WHERE note_id=?", (n["id"],))
+                            c.execute(
+                                "INSERT INTO notes_fts "
+                                "(note_id,conversation_id,message_id,text) "
+                                "VALUES (?,?,?,?)",
+                                (n["id"], row["conversation_id"], row["message_id"], text),
+                            )
+                        except sqlite3.Error:
+                            pass
             self._commit()
         except Exception:
             self._rollback()
@@ -1452,20 +1614,7 @@ class Database:
             "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at, rowid",
             (id,),
         ):
-            conv.add_message(
-                Message(
-                    id=mr["id"],
-                    role=mr["role"],
-                    content=json.loads(mr["content"]) if mr["content"] else [],
-                    parent_id=mr["parent_id"],
-                    model=mr["model"],
-                    created_at=_parse_dt(mr["created_at"]),
-                    sensitive=bool(mr["sensitive"]),
-                    metadata=(
-                        json.loads(mr["metadata"]) if mr["metadata"] else {}
-                    ),
-                )
-            )
+            conv.add_message(_row_message(mr))
         return conv
 
     def query_conversations(
@@ -1720,8 +1869,16 @@ class Database:
         remove_tags=None,
         metadata=None,
     ):
+        """Apply a person's or agent's edits to a conversation.
+
+        A title or metadata set here is authored: it is also stored in
+        ``title_user`` / ``metadata_user`` so a re-import keeps it (C21).
+        Removing an importer tag is remembered the same way. Every change
+        bumps ``modified_at`` (C16); ``updated_at`` keeps the source's time.
+        """
         existing = self.execute_sql(
-            "SELECT id,metadata FROM conversations WHERE id=?", (id,)
+            "SELECT id,metadata,metadata_user,tags_removed FROM conversations "
+            "WHERE id=?", (id,)
         )
         if not existing:
             raise ValueError(f"Conversation not found: {id}")
@@ -1730,8 +1887,8 @@ class Database:
             params: List[Any] = []
             now = _fmt_dt(datetime.now())
             if title is not None:
-                sets.append("title=?")
-                params.append(title)
+                sets.append("title=?, title_user=?")
+                params.extend([title, title])
             if summary is not None:
                 sets.append("summary=?")
                 params.append(summary)
@@ -1756,11 +1913,19 @@ class Database:
             if metadata is not None:
                 m = json.loads(existing[0]["metadata"] or "{}")
                 m.update(metadata)
-                sets.append("metadata=?")
-                params.append(json.dumps(m))
-            if sets:
-                sets.append("updated_at=?")
-                params.append(now)
+                mu = json.loads(existing[0]["metadata_user"] or "{}")
+                mu.update(metadata)
+                sets.append("metadata=?, metadata_user=?")
+                params.extend([json.dumps(m), json.dumps(mu)])
+            removed = json.loads(existing[0]["tags_removed"] or "[]")
+            if add_tags or remove_tags:
+                gone = set(removed) - set(add_tags or ()) | set(remove_tags or ())
+                if gone != set(removed):
+                    sets.append("tags_removed=?")
+                    params.append(json.dumps(sorted(gone)) if gone else None)
+            if sets or add_tags or remove_tags:
+                sets.append("modified_at=?")
+                params.append(utc_stamp())
                 params.append(id)
                 self.conn.execute(
                     f"UPDATE conversations SET {','.join(sets)} WHERE id=?",
@@ -1785,21 +1950,28 @@ class Database:
             raise
 
     def append_message(self, conversation_id, message):
+        """Add a message a person or agent wrote (a continuation).
+
+        It is marked ``metadata.origin = "user"`` so a re-import carries it
+        over (C21). ``updated_at`` moves to the message's time if later;
+        ``modified_at`` records the change.
+        """
         if not self.execute_sql(
             "SELECT id FROM conversations WHERE id=?", (conversation_id,)
         ):
             raise ValueError(f"Conversation not found: {conversation_id}")
         try:
             now = _fmt_dt(datetime.now())
+            created = _fmt_dt(message.created_at) or now
             self.conn.execute(
                 "INSERT INTO messages "
                 "(conversation_id,id,role,parent_id,model,created_at,"
                 "sensitive,content,metadata) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     conversation_id, message.id, message.role, message.parent_id,
-                    message.model, _fmt_dt(message.created_at) or now,
+                    message.model, created,
                     int(message.sensitive), json.dumps(message.content),
-                    json.dumps(message.metadata),
+                    json.dumps({**message.metadata, ORIGIN_KEY: "user"}),
                 ),
             )
             text = message.get_text()
@@ -1808,8 +1980,8 @@ class Database:
             self.conn.execute(
                 "UPDATE conversations SET message_count="
                 "(SELECT COUNT(*) FROM messages WHERE conversation_id=?),"
-                "updated_at=? WHERE id=?",
-                (conversation_id, now, conversation_id),
+                "updated_at=MAX(updated_at, ?), modified_at=? WHERE id=?",
+                (conversation_id, created, utc_stamp(), conversation_id),
             )
             self._commit()
         except Exception:
@@ -1819,9 +1991,14 @@ class Database:
     def update_message_content(
         self, conversation_id: str, message_id: str, content: list
     ) -> None:
-        """Update a message's content and re-index FTS5."""
+        """Replace a message's content (an edit or a redaction); re-index FTS5.
+
+        The message is marked ``metadata.content_edited_at`` so a re-import
+        keeps this content over the source's (C21: a redaction is never
+        undone by the next backup).
+        """
         existing = self.execute_sql(
-            "SELECT id FROM messages WHERE conversation_id=? AND id=?",
+            "SELECT id, metadata FROM messages WHERE conversation_id=? AND id=?",
             (conversation_id, message_id),
         )
         if not existing:
@@ -1829,9 +2006,17 @@ class Database:
                 f"Message not found: {message_id} in conversation {conversation_id}"
             )
         try:
+            stamp = utc_stamp()
+            meta = json.loads(existing[0]["metadata"] or "{}")
+            meta[EDITED_KEY] = stamp
             self.conn.execute(
-                "UPDATE messages SET content=? WHERE conversation_id=? AND id=?",
-                (json.dumps(content), conversation_id, message_id),
+                "UPDATE messages SET content=?, metadata=? "
+                "WHERE conversation_id=? AND id=?",
+                (json.dumps(content), json.dumps(meta), conversation_id, message_id),
+            )
+            self.conn.execute(
+                "UPDATE conversations SET modified_at=? WHERE id=?",
+                (stamp, conversation_id),
             )
             # Re-index FTS: delete old entry, insert new if text content exists
             self._fts_delete(self.conn, conversation_id, message_id)
@@ -1867,6 +2052,11 @@ class Database:
                 "DELETE FROM conversations WHERE id=?",
                 (conversation_id,),
             )
+            if cursor.rowcount:
+                # Contract C16: a hard delete leaves a tombstone, and a later
+                # import does not bring the conversation back (C21) unless
+                # it is run with --force.
+                self._tombstone("conversation", conversation_id)
             for note_id in orphaned_note_ids:
                 row = self.conn.execute(
                     "SELECT conversation_id, message_id, text FROM notes "
@@ -1889,6 +2079,84 @@ class Database:
         except Exception:
             self._rollback()
             raise
+
+    # ── Tombstones and changes (contract C16) ────────────────────
+
+    def _tombstone(self, kind: str, record_id: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO tombstones (uri, kind, deleted_at) VALUES (?,?,?)",
+            (record_uri(kind, record_id), kind, utc_stamp()),
+        )
+
+    def is_tombstoned(self, conv_id: str) -> bool:
+        """True when *conv_id* was hard-deleted (and not imported since with --force)."""
+        try:
+            return self.conn.execute(
+                "SELECT 1 FROM tombstones WHERE uri=?",
+                (record_uri("conversation", conv_id),),
+            ).fetchone() is not None
+        except sqlite3.OperationalError:  # read-only DB without the table
+            return False
+
+    def clear_tombstone(self, conv_id: str) -> None:
+        """Forget that *conv_id* was deleted (an explicit re-import, --force)."""
+        self.conn.execute(
+            "DELETE FROM tombstones WHERE uri=?", (record_uri("conversation", conv_id),)
+        )
+        self._commit()
+
+    def list_changes(self, since: Optional[str] = None, limit: int = 500,
+                     cursor: Optional[str] = None) -> Dict[str, Any]:
+        """Conversations changed and records hard-deleted since a time (C16).
+
+        *since* is an inclusive ISO 8601 time (``Z`` or an offset; a naive
+        time is taken as UTC). Upserts are conversations by ``modified_at``
+        (rows not changed since before that column existed have none and
+        are listed only without *since*); tombstones come from the
+        ``tombstones`` table. Results are ordered by (time, uri) and paged
+        with an opaque *cursor*. Marginalia are not listed yet: their
+        ``updated_at`` is in the legacy local form.
+        """
+        limit = max(1, min(int(limit), 5000))
+        floor = _c17_from_iso(since) if since else ""
+        after = ("", "")
+        if cursor:
+            try:
+                t, u = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
+                after = (str(t), str(u))
+            except Exception as e:
+                raise ValueError("invalid cursor") from e
+        conv_prefix = "llm-memex://conversation/"
+        rows = self.conn.execute(
+            "SELECT t, uri, kind, archived_at, tomb FROM ("
+            "  SELECT COALESCE(modified_at, '') AS t, ? || REPLACE(REPLACE(id,"
+            "    '%', '%25'), '#', '%23') AS uri, 'conversation' AS kind,"
+            "    archived_at, 0 AS tomb FROM conversations"
+            "  WHERE COALESCE(modified_at, '') >= ?"
+            "  UNION ALL"
+            "  SELECT deleted_at, uri, kind, NULL, 1 FROM tombstones"
+            "  WHERE deleted_at >= ?"
+            ") WHERE (t, uri) > (?, ?) ORDER BY t, uri LIMIT ?",
+            (conv_prefix, floor, floor, after[0], after[1], limit + 1),
+        ).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        upserts, tombstones = [], []
+        for r in rows:
+            if r["tomb"]:
+                tombstones.append({"uri": r["uri"], "kind": r["kind"],
+                                   "deleted_at": r["t"]})
+            else:
+                upserts.append({"uri": r["uri"], "kind": r["kind"],
+                                "updated_at": r["t"] or None,
+                                "archived_at": r["archived_at"]})
+        next_cursor = None
+        if has_more and rows:
+            last = rows[-1]
+            next_cursor = base64.urlsafe_b64encode(
+                json.dumps([last["t"], last["uri"]]).encode()).decode()
+        return {"upserts": upserts, "tombstones": tombstones,
+                "next_cursor": next_cursor, "has_more": has_more}
 
     # ── Enrichments ──────────────────────────────────────────────
 
@@ -2102,6 +2370,8 @@ class Database:
             cursor = self.conn.execute(
                 "DELETE FROM notes WHERE id = ?", (note_id,)
             )
+            if cursor.rowcount:
+                self._tombstone("marginalia", note_id)
             self._commit()
             return cursor.rowcount > 0
         except Exception:

@@ -393,7 +393,8 @@ def _redact_conversation_fields(db, matchers):
     These denormalized fields are exported by every exporter (markdown, json,
     arkiv, and the HTML conversation list), so a secret left in a title or
     summary would leak even after message-level redaction. Returns the count
-    of conversations updated.
+    of conversations updated. A redacted title is stored as the user's
+    title, so a re-import keeps it.
     """
     rows = db.execute_sql("SELECT id, title, summary FROM conversations")
     updated = 0
@@ -401,9 +402,12 @@ def _redact_conversation_fields(db, matchers):
         new_title, t_changed = redact_text(row["title"], matchers)
         new_summary, s_changed = redact_text(row["summary"], matchers)
         if t_changed or s_changed:
-            db.execute_sql(
-                "UPDATE conversations SET title=?, summary=? WHERE id=?",
-                (new_title, new_summary, row["id"]),
+            # Through update_conversation, so the redacted title is the
+            # user's and a re-import does not bring the secret back (C21).
+            db.update_conversation(
+                row["id"],
+                title=new_title if t_changed else None,
+                summary=new_summary if s_changed else None,
             )
             updated += 1
     return updated
