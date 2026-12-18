@@ -1468,6 +1468,10 @@ class Database:
             # (a user's tags would otherwise vanish on every re-import; the
             # importer's own tags are re-added below with INSERT OR IGNORE).
             # messages_fts is not FK-backed, so it was always cleaned by hand.
+            # Only a person clears a sensitive mark; a re-import never does.
+            sensitive_ids = {r["id"] for r in c.execute(
+                "SELECT id FROM messages WHERE conversation_id=? AND sensitive=1",
+                (conv.id,))}
             deleted_messages = c.execute(
                 "DELETE FROM messages WHERE conversation_id=?", (conv.id,)
             ).rowcount
@@ -1490,6 +1494,8 @@ class Database:
             if deleted_messages:
                 self._fts_delete(c, conv.id)
             for msg in conv.messages.values():
+                if msg.id in sensitive_ids:
+                    msg.sensitive = True
                 c.execute(
                     "INSERT INTO messages "
                     "(conversation_id,id,role,parent_id,model,created_at,"
