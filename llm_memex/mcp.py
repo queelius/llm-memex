@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
+from arkiv.kit import sql as kit_sql
 from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
@@ -62,7 +63,17 @@ _PATH_RE = re.compile(
     r"(?P<url>(?<![\w+.\-])(?![Ff][Ii][Ll][Ee]:)[A-Za-z][\w+.\-]*://\S+)"
     r"|(?:/[\w.\-]+){2,}"
 )
+# PRAGMA database_list returns the database's absolute host path (D3). The
+# arkiv kit refuses it (every form) from the D3 fix on; an earlier kit
+# allowed it, and only then does this server refuse it itself, by the name
+# outside string literals and comments.
+_KIT_ALLOWS_DATABASE_LIST = "database_list" in getattr(kit_sql, "READ_PRAGMAS", ())
+_SQL_LITERALS_AND_COMMENTS = re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?(?:\*/|$)", re.DOTALL)
 _DATABASE_LIST = re.compile(r"database_list", re.IGNORECASE)
+
+
+def _names_database_list(sql: str) -> bool:
+    return bool(_DATABASE_LIST.search(_SQL_LITERALS_AND_COMMENTS.sub(" ", sql)))
 
 # execute_sql bounds (contract C12; the arkiv.kit defaults). Server
 # configurable: an ``sql_limits`` mapping in the llm-memex config overrides
@@ -578,9 +589,7 @@ def _register_read_tools(mcp: FastMCP):
         reason says which bound cut a truncated result. BLOBs come back as
         {"$blob": <bytes>}."""
         database = _get_db_from_ctx(mcp, ctx, db)
-        if isinstance(sql, str) and _DATABASE_LIST.search(sql):
-            # Its `file` column is the database's absolute host path. arkiv
-            # >= the D3 fix refuses it too; this guards older arkiv releases.
+        if _KIT_ALLOWS_DATABASE_LIST and isinstance(sql, str) and _names_database_list(sql):
             raise ToolError("not authorized: PRAGMA database_list is not permitted")
         if database.db_path == ":memory:":
             raise ToolError("execute_sql needs a file-backed database")

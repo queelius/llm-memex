@@ -576,6 +576,38 @@ class TestExecuteSql:
         assert db.db_path not in text
         assert one(server, "execute_sql", {"sql": "SELECT COUNT(*) AS n FROM conversations"})["rows"] == [{"n": 2}]
 
+    def test_the_kit_refuses_database_list(self, db):
+        """llmB-6: the installed arkiv kit refuses the pragma in every form,
+        so the server needs no text check of its own and a query that only
+        mentions the word works."""
+        from arkiv.kit import sql as kit_sql
+        from llm_memex import mcp as mcp_module
+
+        assert "database_list" not in kit_sql.READ_PRAGMAS
+        assert mcp_module._KIT_ALLOWS_DATABASE_LIST is False
+        server = create_server(db=db)
+        for sql in ("PRAGMA database_list", "PRAGMA main.database_list",
+                    "SELECT * FROM pragma_database_list()", 'PRAGMA "database_list"'):
+            assert db.db_path not in fails(server, "execute_sql", {"sql": sql}), sql
+        out = one(server, "execute_sql", {
+            "sql": "SELECT count(*) AS n FROM messages WHERE content LIKE '%database_list%'"})
+        assert out["rows"] == [{"n": 0}]
+
+    def test_fallback_check_for_an_older_kit(self, db, monkeypatch):
+        """With a kit that still allows the pragma, the server refuses it by
+        name, but not a string literal or comment that mentions it."""
+        from llm_memex import mcp as mcp_module
+
+        monkeypatch.setattr(mcp_module, "_KIT_ALLOWS_DATABASE_LIST", True)
+        server = create_server(db=db)
+        for sql in ("PRAGMA database_list", "select * from Pragma_Database_List",
+                    "SELECT 1; -- x\nPRAGMA database_list"):
+            assert "database_list is not permitted" in fails(server, "execute_sql", {"sql": sql})
+        for sql in ("SELECT count(*) AS n FROM messages WHERE content LIKE '%database_list%'",
+                    "SELECT 0 AS n -- database_list", "SELECT 0 AS n /* database_list */",
+                    "SELECT count(*) AS n FROM messages WHERE content = 'it''s database_list'"):
+            assert one(server, "execute_sql", {"sql": sql})["rows"] == [{"n": 0}], sql
+
     def test_write_tool_only_with_sql_write(self, db):
         names = {t.name for t in run(create_server(db=db), lambda s: s.list_tools()).tools}
         assert "execute_sql_write" not in names
