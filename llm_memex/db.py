@@ -53,7 +53,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     tokenize = 'porter unicode61'
 );
 CREATE TABLE IF NOT EXISTS schema_version (
-    version INTEGER NOT NULL
+    version INTEGER NOT NULL,
+    utc_since TEXT
 );
 CREATE TABLE IF NOT EXISTS enrichments (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -442,6 +443,10 @@ _ADDITIVE_COLUMNS = (
     # untouched since before the column existed; `migrate` backfills them.
     # updated_at keeps the source's own time.
     ("conversations", "modified_at", "TEXT"),
+    # When a version that writes UTC first opened this database writable
+    # (C17 form; stamped once by _ensure_additive). Legacy-form times
+    # llm-memex set before it are local time; get_schema quotes it.
+    ("schema_version", "utc_since", "TEXT"),
 )
 _ADDITIVE_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_modified "
@@ -968,6 +973,8 @@ class Database:
                 cols[table].add(column)
         for stmt in _ADDITIVE_SQL:
             self.conn.execute(stmt)
+        self.conn.execute("UPDATE schema_version SET utc_since=? "
+                          "WHERE utc_since IS NULL", (utc_stamp(),))
         self.conn.commit()
 
     def _create_missing_tables(self):
@@ -1224,8 +1231,8 @@ class Database:
 -- ══ Times ══════════════════════════════════════════════════════
 -- Legacy form 'YYYY-MM-DD HH:MM:SS', no offset (created_at, updated_at,
 --   starred_at, pinned_at, archived_at, notes.*_at, enrichments.created_at,
---   provenance.imported_at): source times are UTC; times llm-memex sets
---   are UTC from schema v9 on, local time before (mixed until converted).
+--   provenance.imported_at): source times are UTC.
+{set_times}
 -- Contract form 'YYYY-MM-DDTHH:MM:SS.ffffffZ', UTC: conversations.modified_at
 --   (last local change: import, edit, archive, restore; the change cursor)
 --   and tombstones.deleted_at. Compare across forms with julianday().
@@ -1237,7 +1244,21 @@ class Database:
 --   include them. messages.metadata.origin = 'user': a message a person
 --   appended; messages.metadata.content_edited_at: content a person replaced.
 -- tombstones(uri, kind, deleted_at): hard-deleted records."""
-        return ddl + docs
+        return ddl + docs.replace("{set_times}", self._set_times_note())
+
+    def _set_times_note(self) -> str:
+        """Which legacy-form times llm-memex set in UTC (see utc_since)."""
+        since = None
+        if "utc_since" in self._columns("schema_version"):
+            row = self.conn.execute("SELECT utc_since FROM schema_version").fetchone()
+            since = row["utc_since"] if row else None
+        if since is None:
+            return ("--   Times llm-memex sets are local time: no version that "
+                    "writes UTC has\n--   opened this database for writing yet.")
+        return ("--   Times llm-memex sets are UTC if set at or after\n"
+                f"--   {since} (when a version that writes UTC first\n"
+                "--   opened this database for writing), local time if set "
+                "before; stored\n--   values are not converted.")
 
     def conversation_unchanged(
         self,

@@ -946,6 +946,30 @@ class TestUtc:
         stored = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
         return abs((datetime.now(timezone.utc) - stored).total_seconds()) < 120
 
+    def test_get_schema_names_when_utc_writes_began(self, tmp_path):
+        """llmA-6: UTC writes start with the first writable open by this
+        version, whatever the schema version; get_schema quotes that time
+        rather than a schema version."""
+        import re
+
+        db_dir = tmp_path / "db"
+        _base_v8_db(db_dir)
+        with Database(str(db_dir)) as db:  # _base_v8_db opened it writable
+            db.conn.execute("ALTER TABLE schema_version DROP COLUMN utc_since")
+            db.conn.commit()
+        with Database(str(db_dir), readonly=True) as db:
+            assert "are local time: no version that writes UTC" in db.get_schema()
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 8
+            (since,) = db.conn.execute("SELECT utc_since FROM schema_version").fetchone().values()
+            assert re.match(C17, since)
+            schema = db.get_schema()
+            assert f"UTC if set at or after\n--   {since}" in schema
+            assert "schema v9" not in schema
+        with Database(str(db_dir)) as db:  # stamped once
+            assert db.conn.execute("SELECT utc_since FROM schema_version"
+                                   ).fetchone()["utc_since"] == since
+
     def test_flags_notes_and_provenance_are_utc(self, chicago, tmp_db_path):
         from datetime import datetime, timezone
         from llm_memex.models import Conversation
