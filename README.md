@@ -271,7 +271,7 @@ Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://d
 ## Development
 
 ```bash
-python -m pytest tests/llm_memex/ -v      # run tests from the repo root (1827 passed on 2026-12-18)
+python -m pytest tests/llm_memex/ -v      # run tests from the repo root (1849 passed on 2026-12-18)
 python -m pytest tests/llm_memex/ --cov=llm_memex    # with coverage
 ```
 
