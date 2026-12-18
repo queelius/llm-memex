@@ -1,8 +1,16 @@
-"""Add, list, search, and delete marginalia notes on conversations and messages.
+"""Add, list, search, archive, restore and delete marginalia notes.
 
 Notes and conversations are shown with their full ids, which is what
-``--conv`` and ``delete`` take. A missing argument exits with status 2; a
-conversation, message or note that does not exist exits with status 1.
+``--conv``, ``archive``, ``restore`` and ``delete`` take. A missing argument
+exits with status 2; a conversation, message or note that does not exist
+exits with status 1.
+
+``archive`` is the reversible soft delete (``restore`` undoes it); MCP
+clients do the same with ``archive_record``. ``delete`` is the hard delete:
+it removes the note for good and records a tombstone
+(``llm-memex://marginalia/<id>``) so a federation index can drop it too. A
+note with replies is deleted only with ``--force``, which deletes the replies
+as well.
 """
 from __future__ import annotations
 
@@ -41,8 +49,16 @@ def register_args(parser):
     search_p.add_argument("--limit", type=int, default=50,
                           help="Max results (default: 50)")
 
-    delete_p = subs.add_parser("delete", help="Delete a note by ID")
+    archive_p = subs.add_parser("archive", help="Archive a note (reversible)")
+    archive_p.add_argument("rest", nargs="*", help="Note ID")
+
+    restore_p = subs.add_parser("restore", help="Restore an archived note")
+    restore_p.add_argument("rest", nargs="*", help="Note ID")
+
+    delete_p = subs.add_parser("delete", help="Delete a note for good")
     delete_p.add_argument("rest", nargs="*", help="Note ID")
+    delete_p.add_argument("--force", action="store_true",
+                          help="Also delete the note's replies")
 
 
 def run(db, args, apply=False):
@@ -55,9 +71,12 @@ def run(db, args, apply=False):
         return _list(db, args)
     elif action == "search":
         return _search(db, args)
+    elif action in ("archive", "restore"):
+        return _archive(db, args, apply, archived=action == "archive")
     elif action == "delete":
         return _delete(db, args, apply)
-    _fail("specify an action: add, list, search, or delete.", USAGE_ERROR)
+    _fail("specify an action: add, list, search, archive, restore, or delete.",
+          USAGE_ERROR)
 
 
 def _check_target(db, conv_id, msg_id) -> None:
@@ -114,10 +133,18 @@ def _list(db, args):
         print("No notes found.")
         return {"action": "list", "count": 0}
 
+    from llm_memex import marginalia
+
+    archived = set()
+    if marginalia.has_archived_column(db):
+        archived = {r["id"] for r in db.execute_sql(
+            "SELECT id FROM notes WHERE conversation_id = ? AND archived_at IS NOT NULL",
+            (args.conv,))}
     for n in notes:
         target = f"msg {n['message_id']}" if n["target_kind"] == "message" else "conv"
         ts = n["created_at"]
-        print(f"  [{n['id']}] ({target}) {ts}: {n['text']}")
+        flag = " (archived)" if n["id"] in archived else ""
+        print(f"  [{n['id']}] ({target}){flag} {ts}: {n['text']}")
 
     print(f"\n{len(notes)} note(s).")
     return {"action": "list", "count": len(notes)}
@@ -143,20 +170,70 @@ def _search(db, args):
     return {"action": "search", "count": len(results)}
 
 
-def _delete(db, args, apply):
+def _note_arg(db, args, action):
     note_id = args.rest[0] if args.rest else None
     if not note_id:
-        _fail("note id is required for delete.", USAGE_ERROR)
-
+        _fail(f"note id is required for {action}.", USAGE_ERROR)
     if not _exists(db, "SELECT 1 FROM notes WHERE id = ?", (note_id,)):
         _fail(f"note {note_id} not found (use the full id `note list` shows).",
               NOT_FOUND)
+    return note_id
+
+
+def _archive(db, args, apply, *, archived):
+    from llm_memex import marginalia
+
+    action = "archive" if archived else "restore"
+    note_id = _note_arg(db, args, action)
+    if not apply:
+        print(f"[DRY] Would {action} note {note_id}.")
+        print("\nRe-run with --apply to write.")
+        return {"action": action, "applied": False}
+    try:
+        stamp = marginalia.set_archived(db, note_id, archived)
+    except marginalia.MarginaliaError as e:
+        _fail(str(e), NOT_FOUND)
+    print(f"{'Archived' if archived else 'Restored'} note {note_id}.")
+    return {"action": action, "applied": True, "archived_at": stamp}
+
+
+def _descendants(db, note_id):
+    """Reply ids under *note_id*, deepest first."""
+    rows = db.execute_sql(
+        "WITH RECURSIVE r(id, depth) AS ("
+        " SELECT id, 1 FROM notes WHERE parent_note_id = ?"
+        " UNION SELECT n.id, r.depth + 1 FROM notes n JOIN r ON n.parent_note_id = r.id"
+        " WHERE r.depth < 1000)"
+        " SELECT id, MAX(depth) AS depth FROM r GROUP BY id ORDER BY depth DESC, id",
+        (note_id,),
+    )
+    return [r["id"] for r in rows]
+
+
+def _delete(db, args, apply):
+    from llm_memex import marginalia
+
+    note_id = _note_arg(db, args, "delete")
+    replies = _descendants(db, note_id)
+    if replies and not getattr(args, "force", False):
+        _fail(f"note {note_id} has {len(replies)} repl"
+              f"{'y' if len(replies) == 1 else 'ies'}; deleting it deletes them "
+              "too. Pass --force to do that, or `note archive` it instead.",
+              USAGE_ERROR)
 
     if not apply:
-        print(f"[DRY] Would delete note {note_id}.")
+        extra = f" and {len(replies)} repl{'y' if len(replies) == 1 else 'ies'}" if replies else ""
+        print(f"[DRY] Would delete note {note_id}{extra}.")
         print("\nRe-run with --apply to write.")
         return {"action": "delete", "applied": False}
 
+    # Replies first, one by one, so each leaves its full-text entry and a
+    # tombstone (the database's own cascade would do neither).
+    for reply in replies:
+        db.delete_note(reply)
+        marginalia.write_tombstone(db, marginalia.note_uri(reply), marginalia.KIND)
     db.delete_note(note_id)
-    print(f"Deleted note {note_id}.")
-    return {"action": "delete", "applied": True, "deleted": True}
+    marginalia.write_tombstone(db, marginalia.note_uri(note_id), marginalia.KIND)
+    print(f"Deleted note {note_id}" + (f" and {len(replies)} replies." if replies else "."))
+    return {"action": "delete", "applied": True, "deleted": True,
+            "replies_deleted": len(replies)}

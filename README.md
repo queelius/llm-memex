@@ -158,10 +158,11 @@ llm-memex run note add --conv <id> "this was a turning point" --apply
 llm-memex run note add --conv <id> --msg <id> "key insight here" --apply
 llm-memex run note list --conv <id>
 llm-memex run note search "turning point"
-llm-memex run note delete <note_id> --apply
+llm-memex run note archive <note_id> --apply   # reversible; `note restore` undoes it
+llm-memex run note delete <note_id> --apply    # for good, with a tombstone
 ```
 
-`note list` and `note search` print full note ids, which `note delete` takes. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
+`note list` and `note search` print full note ids, which `note archive`, `note restore` and `note delete` take; `note list` marks archived notes. `note delete` refuses a note with replies unless you pass `--force`, which deletes the replies too. The script exits with status 2 for a missing argument and 1 when a conversation, message or note does not exist.
 
 Notes are included in exports by default. Use `--no-notes` to strip them:
 
