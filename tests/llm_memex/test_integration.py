@@ -620,12 +620,13 @@ class TestParentConversation:
         conn.commit()
         conn.close()
 
-        # Open with Database, should auto-migrate to current SCHEMA_VERSION
+        # Open with Database, should auto-migrate to OPEN_SCHEMA_VERSION
         db = Database(str(db_dir))
-        # Verify version is at the current SCHEMA_VERSION (chains v2 -> v3 -> ...)
-        from llm_memex.db import SCHEMA_VERSION
+        # Verify version is at OPEN_SCHEMA_VERSION (chains v2 -> v3 -> ...);
+        # the data-rewriting steps past it wait for `llm-memex migrate`.
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         row = db.execute_sql("SELECT version FROM schema_version")
-        assert row[0]["version"] == SCHEMA_VERSION
+        assert row[0]["version"] == OPEN_SCHEMA_VERSION
 
         # Verify parent_conversation_id column was added in v3 migration
         conv = db.load_conversation("test")

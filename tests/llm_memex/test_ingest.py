@@ -373,3 +373,123 @@ class TestOneTransactionPerConversation:
             # The other source no longer describes what is stored.
             assert prov["other"]["source_hash"] is None
             assert prov["claude_code_full"]["source_hash"]
+
+
+def _v8_db(db_dir: Path, n: int = 3) -> None:
+    """A database as schema v8 left it: no FTS map, version 8."""
+    from llm_memex.models import Conversation, Message, text_block
+    from datetime import datetime, timezone
+
+    with Database(str(db_dir)) as db:
+        db.conn.execute("DROP TABLE messages_fts_map")
+        db.conn.execute("UPDATE schema_version SET version=8")
+        db.conn.commit()
+    with Database(str(db_dir)) as db:
+        assert db.schema_version == 8
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for i in range(n):
+            conv = Conversation(id=f"c{i}", title=f"t{i}", created_at=t, updated_at=t)
+            conv.add_message(Message(id="m1", role="user",
+                                     content=[text_block(f"alpha{i} common")]))
+            conv.add_message(Message(id="m2", role="assistant", parent_id="m1",
+                                     content=[text_block(f"beta{i} common")]))
+            db.save_conversation(conv)
+
+
+def _fts_rows(db, conv_id=None):
+    sql = "SELECT COUNT(*) AS n FROM messages_fts"
+    if conv_id is None:
+        return db.conn.execute(sql).fetchone()["n"]
+    return db.conn.execute(sql + " WHERE conversation_id=?", (conv_id,)).fetchone()["n"]
+
+
+class TestFtsV9:
+    """llm-A-P3: FTS rows are found by rowid through messages_fts_map."""
+
+    def test_opening_a_v8_db_does_not_migrate_it_and_v8_paths_work(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir)
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 8 and db.pending_migrations() == [9]
+            tables = {r["name"] for r in db.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "messages_fts_map" not in tables
+            db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
+            assert db.search_messages("gamma")
+            db.delete_conversation("c1")
+            assert _fts_rows(db, "c1") == 0 and _fts_rows(db) == 4
+
+    def test_migrate_snapshots_then_maps_every_fts_row(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir)
+        code, out, err = _cli("migrate", "--db", db_dir)
+        assert code == 0, err
+        assert "Migrated to v9" in out
+        snaps = list((db_dir / "backups").glob("conversations-pre-v9-*.db"))
+        assert len(snaps) == 1
+        with _raw(snaps[0]) as raw:
+            assert raw.execute("SELECT version FROM schema_version").fetchone()[0] == 8
+        assert not snaps[0].with_name(snaps[0].name + "-wal").exists()
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 9 and db.pending_migrations() == []
+            n_map = db.conn.execute(
+                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
+            assert n_map == _fts_rows(db) == 6
+            db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
+            assert _fts_rows(db, "c0") == 2 and db.search_messages("gamma")
+            assert not db.search_messages("alpha0")
+            db.delete_conversation("c2")
+            assert _fts_rows(db, "c2") == 0
+            n_map = db.conn.execute(
+                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
+            assert n_map == _fts_rows(db) == 4
+        code, out, _ = _cli("migrate", "--db", db_dir)
+        assert code == 0 and "Nothing to migrate." in out
+
+    def test_dry_run_and_no_backup(self, tmp_path):
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir)
+        code, out, _ = _cli("migrate", "--db", db_dir, "--dry-run")
+        assert code == 0 and "Dry run: nothing was changed." in out
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 8
+        assert not (db_dir / "backups").exists()
+        code, out, _ = _cli("migrate", "--db", db_dir, "--no-backup")
+        assert code == 0 and "Migrated to v9" in out
+        assert not (db_dir / "backups").exists()
+
+    def test_refuses_without_free_space(self, tmp_path, monkeypatch):
+        import shutil
+        from collections import namedtuple
+
+        db_dir = tmp_path / "db"
+        _v8_db(db_dir)
+        usage = namedtuple("usage", "total used free")
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: usage(1, 1, 1024))
+        code, _, err = _cli("migrate", "--db", db_dir)
+        assert code == 1 and "not enough free disk space" in err
+        monkeypatch.undo()
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 8
+        assert not list(db_dir.glob("backups/*.db"))
+
+    def test_fresh_db_keeps_map_and_fts_in_step(self, tmp_path, projects):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        _cli("import", projects, "--db", db_dir, "--force")  # re-save every conversation
+        with Database(str(db_dir)) as db:
+            assert db.schema_version == 9
+            pairs = db.conn.execute(
+                "SELECT COUNT(*) AS n FROM messages_fts f JOIN messages_fts_map m "
+                "ON m.fts_rowid = f.rowid AND m.conversation_id = f.conversation_id "
+                "AND m.message_id = f.message_id").fetchone()["n"]
+            n_map = db.conn.execute(
+                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
+            assert pairs == n_map == _fts_rows(db) > 0
+            assert "messages_fts_map" not in db.get_schema()
+
+
+def _raw(path):
+    import contextlib
+    import sqlite3
+    return contextlib.closing(sqlite3.connect(str(path)))

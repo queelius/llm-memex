@@ -107,7 +107,7 @@ class TestSchemaVersioning:
     def test_pre_existing_db_bootstraps_at_v1(self, tmp_db_path):
         """A DB created without schema_version gets bootstrapped at v1."""
         import sqlite3 as _sqlite3
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         # Manually create a pre-existing DB without schema_version
         db_file = str(Path(tmp_db_path) / "conversations.db")
         conn = _sqlite3.connect(db_file)
@@ -127,11 +127,11 @@ class TestSchemaVersioning:
         db = Database(tmp_db_path)
         rows = db.execute_sql("SELECT version FROM schema_version")
         assert len(rows) == 1
-        assert rows[0]["version"] == SCHEMA_VERSION
+        assert rows[0]["version"] == OPEN_SCHEMA_VERSION
 
     def test_v7_db_gains_provenance_source_format(self, tmp_db_path):
         """v8 adds provenance.source_format to an existing v7 database."""
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         db = Database(tmp_db_path)
         db.save_conversation(_make_conv())
         db.save_provenance("c1", source_type="openai", source_file="x.json")
@@ -147,7 +147,7 @@ class TestSchemaVersioning:
         prov = db2.get_provenance("c1")
         db2.close()
         assert "source_format" in cols
-        assert version == SCHEMA_VERSION
+        assert version == OPEN_SCHEMA_VERSION
         assert prov[0]["source_file"] == "x.json" and prov[0]["source_format"] is None
 
     def test_schema_version_filtered_from_schema(self, tmp_db_path):
@@ -976,7 +976,7 @@ class TestMigrationV1toV2:
     def test_migration_creates_tables(self, tmp_db_path):
         """Simulate v1 DB and verify migration adds enrichments+provenance."""
         import sqlite3 as _sqlite3
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         db_file = str(Path(tmp_db_path) / "conversations.db")
         conn = _sqlite3.connect(db_file)
         # Create v1 schema (no enrichments, no provenance)
@@ -1022,7 +1022,7 @@ class TestMigrationV1toV2:
         assert "enrichments" in tables
         assert "provenance" in tables
         # Schema version should be current after all migrations
-        assert db.execute_sql("SELECT version FROM schema_version")[0]["version"] == SCHEMA_VERSION
+        assert db.execute_sql("SELECT version FROM schema_version")[0]["version"] == OPEN_SCHEMA_VERSION
 
     def test_migration_backfills_provenance(self, tmp_db_path):
         """Source field from conversations should be backfilled into provenance."""
@@ -1257,7 +1257,7 @@ class TestReimportIntegrity:
 
     def test_reopen_with_empty_schema_version(self, tmp_db_path):
         """A schema_version left empty (interrupted init) must not crash reopen (DB-2)."""
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         db = Database(tmp_db_path)
         db.close()
         raw = sqlite3.connect(str(Path(tmp_db_path) / "conversations.db"))
@@ -1267,7 +1267,7 @@ class TestReimportIntegrity:
         db2 = Database(tmp_db_path)  # previously raised OperationalError: duplicate column
         row = db2.conn.execute("SELECT version FROM schema_version").fetchone()
         db2.close()
-        assert row is not None and row["version"] == SCHEMA_VERSION
+        assert row is not None and row["version"] == OPEN_SCHEMA_VERSION
 
 
 class TestMergeAndSchema:

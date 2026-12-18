@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sqlite3
 import contextlib
 import time
@@ -13,7 +14,13 @@ from typing import Any, Dict, List, Optional
 
 from llm_memex.models import Conversation, Message
 
-SCHEMA_VERSION = 8
+# A fresh database is created at SCHEMA_VERSION. Opening an existing one
+# applies the cheap migrations up to OPEN_SCHEMA_VERSION and no further; the
+# migrations past it rewrite or backfill data and run only from
+# ``llm-memex migrate`` (see EXPLICIT_MIGRATIONS), which snapshots the
+# database first. The code works on any version from OPEN_SCHEMA_VERSION up.
+SCHEMA_VERSION = 9
+OPEN_SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """\
 CREATE TABLE IF NOT EXISTS conversations (
@@ -364,6 +371,40 @@ def _migrate_to_v8(conn):
     conn.commit()
 
 
+# v9: explicit links from each message to its FTS5 row. messages_fts keeps
+# conversation_id and message_id (UNINDEXED: readable, not searchable), but
+# deleting by them scans the whole full-text table, once per re-imported
+# conversation (llm-A-P3). With this map a delete looks up the rowids by
+# primary key. The name is under the messages_fts_ prefix, so get_schema
+# hides it with the FTS5 shadow tables.
+FTS_MAP_SQL = """\
+CREATE TABLE IF NOT EXISTS messages_fts_map (
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    fts_rowid INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, message_id, fts_rowid)
+) WITHOUT ROWID
+"""
+
+
+def _migrate_to_v9(conn):
+    """Link every message to its FTS5 row (``messages_fts_map``).
+
+    Reads each FTS row's rowid and ids once (a full pass over the FTS
+    content, no re-tokenizing; FTS5 rowids are stable, VACUUM included) and
+    inserts the links in key order. Heavy on a large archive, so it runs
+    only from ``llm-memex migrate``.
+    """
+    conn.execute(FTS_MAP_SQL)
+    conn.execute("DELETE FROM messages_fts_map")
+    conn.execute(
+        "INSERT INTO messages_fts_map (conversation_id, message_id, fts_rowid) "
+        "SELECT conversation_id, message_id, rowid FROM messages_fts "
+        "WHERE conversation_id IS NOT NULL AND message_id IS NOT NULL "
+        "ORDER BY 1, 2, 3"
+    )
+
+
 # Cheap additive steps run when a writable connection opens a DB of any
 # version: each is an ALTER TABLE ... ADD COLUMN (a schema-only change, no
 # row is rewritten) or a CREATE ... IF NOT EXISTS of an empty object. Fresh
@@ -385,6 +426,12 @@ MIGRATIONS: Dict[int, callable] = {
     5: _migrate_to_v6,
     6: _migrate_to_v7,
     7: _migrate_to_v8,
+}
+
+# Migrations that rewrite or backfill data: only ``llm-memex migrate`` runs
+# them (Database.migrate), after a snapshot and a free-space check.
+EXPLICIT_MIGRATIONS: Dict[int, callable] = {
+    8: _migrate_to_v9,
 }
 
 
@@ -620,6 +667,7 @@ class Database:
         if not has_conversations:
             # Fresh DB: create all tables and set to current version
             self.conn.executescript(SCHEMA_SQL)
+            self.conn.execute(FTS_MAP_SQL)
             self.conn.execute(
                 "INSERT INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
@@ -640,6 +688,94 @@ class Database:
             self._apply_migrations()
         if not self.readonly:
             self._ensure_additive()
+        self._read_version()
+
+    def _read_version(self) -> None:
+        row = self.conn.execute("SELECT version FROM schema_version").fetchone()
+        self.schema_version = row["version"] if row else OPEN_SCHEMA_VERSION
+
+    def pending_migrations(self) -> List[int]:
+        """Versions ``migrate`` would bring this database to, in order."""
+        return [v + 1 for v in sorted(EXPLICIT_MIGRATIONS)
+                if v >= self.schema_version]
+
+    def migrate(self, *, progress=None) -> List[int]:
+        """Apply the explicit migrations (see EXPLICIT_MIGRATIONS).
+
+        Each step runs in one transaction with the version bump, so an
+        interrupted step leaves the database at the version before it.
+        Returns the versions reached. The caller takes the snapshot.
+        """
+        if self.readonly:
+            raise RuntimeError("migrate needs a writable database")
+        done = []
+        while self.schema_version in EXPLICIT_MIGRATIONS:
+            target = self.schema_version + 1
+            if progress:
+                progress(target)
+            with self.transaction():
+                EXPLICIT_MIGRATIONS[self.schema_version](self.conn)
+                self.conn.execute("UPDATE schema_version SET version=?", (target,))
+            self.schema_version = target
+            done.append(target)
+        if done:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return done
+
+    def snapshot(self, dest: str) -> None:
+        """Copy the database to *dest* with SQLite's online backup API.
+
+        The copy is consistent even while other connections read, and it
+        is written to a temporary name first, so *dest* is either complete
+        or absent. It is left in rollback-journal mode (no -wal sidecar).
+        """
+        tmp = dest + ".partial"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        target = sqlite3.connect(tmp)
+        try:
+            self.conn.backup(target)
+            target.execute("PRAGMA journal_mode=DELETE")
+            ok = target.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            target.close()
+        if ok != "ok":
+            os.remove(tmp)
+            raise RuntimeError(f"snapshot failed its integrity check: {ok}")
+        os.replace(tmp, dest)
+
+    # ── FTS rows (v8: by column; v9: through messages_fts_map) ──
+
+    def _fts_insert(self, c, conversation_id: str, message_id: str, text: str) -> None:
+        cur = c.execute(
+            "INSERT INTO messages_fts (conversation_id,message_id,text) VALUES (?,?,?)",
+            (conversation_id, message_id, text),
+        )
+        if self.schema_version >= 9:
+            c.execute(
+                "INSERT OR IGNORE INTO messages_fts_map "
+                "(conversation_id,message_id,fts_rowid) VALUES (?,?,?)",
+                (conversation_id, message_id, cur.lastrowid),
+            )
+
+    def _fts_delete(self, c, conversation_id: str,
+                    message_id: Optional[str] = None) -> None:
+        """Delete the FTS rows of a conversation, or of one of its messages."""
+        where, params = "conversation_id=?", [conversation_id]
+        if message_id is not None:
+            where += " AND message_id=?"
+            params.append(message_id)
+        if self.schema_version < 9:
+            c.execute(f"DELETE FROM messages_fts WHERE {where}", params)
+            return
+        rowids = [
+            (r["fts_rowid"],) for r in c.execute(
+                f"SELECT fts_rowid FROM messages_fts_map WHERE {where}", params
+            ).fetchall()
+        ]
+        if rowids:
+            c.executemany("DELETE FROM messages_fts WHERE rowid=?", rowids)
+            c.execute(f"DELETE FROM messages_fts_map WHERE {where}", params)
 
     def _has_fingerprint_column(self) -> bool:
         if self._fingerprint_col is None:
@@ -698,7 +834,7 @@ class Database:
                 "INSERT INTO schema_version (version) VALUES (?)", (current,)
             )
             self.conn.commit()
-        while current < SCHEMA_VERSION:
+        while current < OPEN_SCHEMA_VERSION:
             migrate_fn = MIGRATIONS.get(current)
             if migrate_fn is None:
                 raise RuntimeError(
@@ -1115,9 +1251,7 @@ class Database:
             c.execute(f"UPDATE provenance SET {stale} WHERE conversation_id=?",
                       (conv.id,))
             if deleted_messages:
-                c.execute(
-                    "DELETE FROM messages_fts WHERE conversation_id=?", (conv.id,)
-                )
+                self._fts_delete(c, conv.id)
             for msg in conv.messages.values():
                 c.execute(
                     "INSERT INTO messages "
@@ -1127,11 +1261,7 @@ class Database:
                 )
                 text = msg.get_text()
                 if text:
-                    c.execute(
-                        "INSERT INTO messages_fts "
-                        "(conversation_id,message_id,text) VALUES (?,?,?)",
-                        (conv.id, msg.id, text),
-                    )
+                    self._fts_insert(c, conv.id, msg.id, text)
             for tag in conv.tags:
                 c.execute(
                     "INSERT OR IGNORE INTO tags (conversation_id,tag) "
@@ -1198,12 +1328,7 @@ class Database:
                     if text:
                         # Tolerate missing messages_fts (stripped on export).
                         try:
-                            c.execute(
-                                "INSERT INTO messages_fts "
-                                "(conversation_id,message_id,text) "
-                                "VALUES (?,?,?)",
-                                (conv.id, msg.id, text),
-                            )
+                            self._fts_insert(c, conv.id, msg.id, text)
                         except sqlite3.Error:
                             pass
 
@@ -1686,11 +1811,7 @@ class Database:
             )
             text = message.get_text()
             if text:
-                self.conn.execute(
-                    "INSERT INTO messages_fts "
-                    "(conversation_id,message_id,text) VALUES (?,?,?)",
-                    (conversation_id, message.id, text),
-                )
+                self._fts_insert(self.conn, conversation_id, message.id, text)
             self.conn.execute(
                 "UPDATE conversations SET message_count="
                 "(SELECT COUNT(*) FROM messages WHERE conversation_id=?),"
@@ -1720,20 +1841,13 @@ class Database:
                 (json.dumps(content), conversation_id, message_id),
             )
             # Re-index FTS: delete old entry, insert new if text content exists
-            self.conn.execute(
-                "DELETE FROM messages_fts WHERE conversation_id=? AND message_id=?",
-                (conversation_id, message_id),
-            )
+            self._fts_delete(self.conn, conversation_id, message_id)
             text = "\n".join(
                 b.get("text", "") for b in content
                 if isinstance(b, dict) and b.get("type") == "text"
             ).strip()
             if text:
-                self.conn.execute(
-                    "INSERT INTO messages_fts "
-                    "(conversation_id,message_id,text) VALUES (?,?,?)",
-                    (conversation_id, message_id, text),
-                )
+                self._fts_insert(self.conn, conversation_id, message_id, text)
             self._commit()
         except Exception:
             self._rollback()
@@ -1743,10 +1857,7 @@ class Database:
         """Delete a conversation and all related data. Returns True if found."""
         try:
             # Clean FTS first (not covered by CASCADE)
-            self.conn.execute(
-                "DELETE FROM messages_fts WHERE conversation_id=?",
-                (conversation_id,),
-            )
+            self._fts_delete(self.conn, conversation_id)
             # Notes survive via ON DELETE SET NULL (orphan survival), but their
             # notes_fts shadow rows still carry the now-deleted conversation_id.
             # Capture the surviving note ids before the delete, then re-sync

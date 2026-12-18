@@ -197,6 +197,26 @@ def main():
         default=None,
     )
 
+    # migrate
+    mig = sub.add_parser(
+        "migrate",
+        help="Apply the schema upgrades that rewrite data (snapshot first)",
+        description="Bring a database to the current schema. Opening a "
+                    "database only applies cheap changes; the upgrades that "
+                    "backfill or rewrite data run here, after a snapshot "
+                    "(SQLite backup API) and a free-space check. Run it by "
+                    "hand, not from cron, while no import is running.",
+    )
+    mig.add_argument("--db", help=_DB_HELP, default=None)
+    mig.add_argument("--backup-dir", metavar="DIR", default=None,
+                     help="Where the snapshot goes (default: <database dir>/backups)")
+    mig.add_argument("--no-backup", action="store_true",
+                     help="Skip the snapshot. Only for a database you can "
+                          "rebuild from its sources")
+    mig.add_argument("--dry-run", action="store_true",
+                     help="Report the pending upgrades and the space they "
+                          "need; change nothing")
+
     # parse_known_args, not parse_args: `run` forwards the leftovers to the
     # script's own parser, and flags such as --apply/--db may come after the
     # script name (`run redact --words x --apply`). Every other command
@@ -217,8 +237,90 @@ def main():
         _cmd_mcp(args)
     elif args.command == "run":
         _cmd_run(args, remaining)
+    elif args.command == "migrate":
+        _cmd_migrate(args)
     else:
         parser.print_help()
+
+
+_MiB = 1024 * 1024
+
+
+def _free_bytes(path: Path) -> int:
+    """Free bytes on the filesystem holding *path* (or its nearest parent)."""
+    import shutil
+
+    return shutil.disk_usage(_nearest(path)).free
+
+
+def _cmd_migrate(args):
+    """``llm-memex migrate``: snapshot, check space, apply explicit upgrades."""
+    import time
+    from datetime import datetime, timezone
+
+    from llm_memex.db import Database
+
+    db_dir = Path(_db_path(args))
+    db_file = db_dir / "conversations.db"
+    if not db_file.exists():
+        print(f"Error: no database at {db_file}", file=sys.stderr)
+        sys.exit(1)
+    with Database(str(db_dir)) as db:
+        pending = db.pending_migrations()
+        print(f"{db_file}: schema v{db.schema_version}")
+        if not pending:
+            print("Nothing to migrate.")
+            return
+        size = db_file.stat().st_size
+        wal = db_file.with_name(db_file.name + "-wal")
+        size += wal.stat().st_size if wal.exists() else 0
+        backup_dir = Path(args.backup_dir).expanduser() if args.backup_dir \
+            else db_dir / "backups"
+        # The upgrade itself grows the database and its WAL by a fraction of
+        # its size (the v9 FTS map is ~5% of a typical archive); a quarter
+        # plus 100 MiB is a generous bound.
+        need_work = size // 4 + 100 * _MiB
+        need_backup = 0 if args.no_backup else size
+        free_db = _free_bytes(db_dir)
+        free_backup = free_db if args.no_backup else _free_bytes(backup_dir)
+        same_fs = args.no_backup or (
+            os.stat(_nearest(backup_dir)).st_dev == os.stat(db_dir).st_dev
+        )
+        steps = ", ".join(f"v{v}" for v in pending)
+        print(f"Pending: {steps}. Database: {size / _MiB:.1f} MiB.")
+        if not args.no_backup:
+            print(f"Snapshot: {size / _MiB:.1f} MiB into {backup_dir} "
+                  f"({free_backup / _MiB:.0f} MiB free)")
+        print(f"Working space: up to {need_work / _MiB:.0f} MiB next to the "
+              f"database ({free_db / _MiB:.0f} MiB free)")
+        short = (
+            free_db < need_work + need_backup if same_fs
+            else free_db < need_work or free_backup < need_backup
+        )
+        if short:
+            print("Error: not enough free disk space; nothing was changed.",
+                  file=sys.stderr)
+            sys.exit(1)
+        if args.dry_run:
+            print("Dry run: nothing was changed.")
+            return
+        if not args.no_backup:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            dest = backup_dir / f"conversations-pre-v{pending[-1]}-{stamp}.db"
+            t = time.monotonic()
+            db.snapshot(str(dest))
+            print(f"Snapshot written: {dest} ({time.monotonic() - t:.1f} s)")
+        t = time.monotonic()
+        done = db.migrate(progress=lambda v: print(f"Upgrading to v{v}...",
+                                                   flush=True))
+        print(f"Migrated to v{done[-1]} in {time.monotonic() - t:.1f} s.")
+
+
+def _nearest(path: Path) -> Path:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
 
 
 def _get_version():

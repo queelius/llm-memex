@@ -15,7 +15,7 @@ from datetime import datetime
 
 import pytest
 
-from llm_memex.db import Database, SCHEMA_VERSION
+from llm_memex.db import Database, OPEN_SCHEMA_VERSION, SCHEMA_VERSION
 from llm_memex.models import Conversation, Message, text_block
 
 
@@ -41,7 +41,8 @@ def seeded_db(db):
 
 class TestSchema:
     def test_schema_version(self):
-        assert SCHEMA_VERSION == 8
+        assert SCHEMA_VERSION == 9
+        assert OPEN_SCHEMA_VERSION == 8
 
     def test_fresh_db_has_no_edges_table(self, db):
         """v7 removed edges; cross-record graphs live in memex, not here."""
@@ -100,7 +101,7 @@ class TestMigration:
 
         # Re-open via Database: migrations should run.
         db = Database(tmp_db_path)
-        assert db.conn.execute("SELECT version FROM schema_version").fetchone()["version"] == SCHEMA_VERSION
+        assert db.conn.execute("SELECT version FROM schema_version").fetchone()["version"] == OPEN_SCHEMA_VERSION
 
         row = db.conn.execute(
             "SELECT id, text, kind, anchor_start, parent_note_id FROM notes WHERE id='n1'"
@@ -144,7 +145,7 @@ class TestMigration:
         raw.close()
         # Opening the DB should drive it all the way to the current version.
         db = Database(str(db_dir))
-        assert db.conn.execute("SELECT version FROM schema_version").fetchone()["version"] == SCHEMA_VERSION
+        assert db.conn.execute("SELECT version FROM schema_version").fetchone()["version"] == OPEN_SCHEMA_VERSION
 
 
 class TestMarginaliaV2:
