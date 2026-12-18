@@ -1590,6 +1590,31 @@ class TestDiscoverFormats:
         assert "custom" in formats
         assert "Custom test importer." in formats["custom"]["description"]
 
+    def test_builtins_are_the_imported_modules(self):
+        """Built-in importers are imported by name (llm-A item 7), so the
+        module the CLI runs is the one ``import`` gives (one IMPORTER_REVISION,
+        one set of module globals)."""
+        from llm_memex.cli import _discover_importers
+        from llm_memex.importers import codex, openai
+        importers = _discover_importers()
+        assert importers["openai"]["module"] is openai
+        assert importers["codex"]["module"] is codex
+
+    def test_a_plugin_that_fails_to_load_is_reported(self, tmp_path, capsys):
+        from llm_memex.cli import _discover_formats
+        user_dir = tmp_path / "user_importers"
+        user_dir.mkdir()
+        (user_dir / "broken.py").write_text("raise ImportError('needs foo')\n")
+        (user_dir / "fine.py").write_text(
+            "def detect(f): return False\ndef import_path(f): return []\n")
+        builtin_dir = tmp_path / "empty_builtins"
+        builtin_dir.mkdir()
+        formats = _discover_formats(builtin_dir, user_dir, ("detect", "import_path"))
+        assert set(formats) == {"fine"}
+        err = capsys.readouterr().err
+        assert "could not load plugin" in err and "broken.py" in err
+        assert "ImportError: needs foo" in err
+
 
 class TestCLIMissingDb:
     """Test that mistyped --db paths produce clear errors, not silent no-ops."""
@@ -1969,6 +1994,7 @@ class TestArkivImportSafety:
         assert result.returncode == 1
         assert "already exist" in result.stderr
         assert "--merge" in result.stderr and "--force" in result.stderr
+        assert "lossy copy (text only: no tool calls" in result.stderr
         assert _shape(db_dir) == before
         assert before["paths"] == 2
         assert before["provenance"] == ["claude_code_full"]

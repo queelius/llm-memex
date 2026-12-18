@@ -374,10 +374,10 @@ def refuse_lossy_overwrite(convs, db, importer, *, merge=False,
     """Raise ImportRefused when a lossy source would replace stored data.
 
     An importer module that sets ``REPLACES_EXISTING = False`` reads a lossy
-    copy (the arkiv importer: text only, one linear chain, no tool calls,
-    media or provenance). Without --merge or --force it may add new
-    conversations but never replace stored ones, so the whole import is
-    refused before anything is written.
+    copy (the arkiv importer: text only, no tool calls, media or
+    provenance); its ``LOSSY_COPY`` says what the copy lacks. Without
+    --merge or --force it may add new conversations but never replace
+    stored ones, so the whole import is refused before anything is written.
     """
     if importer is None or getattr(importer, "REPLACES_EXISTING", True):
         return
@@ -387,13 +387,14 @@ def refuse_lossy_overwrite(convs, db, importer, *, merge=False,
     if not existing:
         return
     name = getattr(importer, "__name__", "this").rsplit(".", 1)[-1]
+    lost = getattr(importer, "LOSSY_COPY", None)
     raise ImportRefused(
         f"{len(existing)} of {len(convs)} conversation(s) in this {name} "
         f"import already exist in {db.db_path}. The {name} format is a lossy "
-        f"copy (text only: no branches, tool calls, media or provenance), so "
-        f"importing it would replace the stored conversations. Use --merge "
-        f"to add only new conversations, messages, tags and notes, or "
-        f"--force to replace them anyway."
+        f"copy{f' ({lost})' if lost else ''}, so importing it would replace "
+        f"the stored conversations with less. Use --merge to add only new "
+        f"conversations, messages, tags and notes, or --force to replace "
+        f"them anyway."
     )
 
 

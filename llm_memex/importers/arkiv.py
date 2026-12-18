@@ -23,7 +23,10 @@ Round-trip fidelity notes:
     The current arkiv format is text-centric (one record per text-bearing
     message). A round-trip DB → arkiv → DB preserves conversations, messages
     (with roles, timestamps, content blocks reconstructed from plain text),
-    tags, and message-level notes. It does NOT preserve:
+    tags, and message-level notes. Messages form one chain in time order,
+    unless a record names its parent in ``metadata.parent_id`` (null for a
+    root): then the tree is kept. Times keep their UTC offsets; a time
+    without one is UTC. It does NOT preserve:
 
     - Empty messages (e.g. empty system prompts) — filtered out on export.
     - tool_use / thinking / media content blocks — export emits text only.
@@ -66,11 +69,12 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 #    the local clock; a record's metadata.parent_id is honored.
 IMPORTER_REVISION = 2
 
-# An arkiv bundle is a lossy copy (text only, a linear chain, no tool calls,
-# media or provenance). Without --merge or --force the CLI refuses to let it
-# replace a stored conversation (llm-B1: following the bundle README without
-# --merge used to destroy full-fidelity conversations).
+# An arkiv bundle is a lossy copy (text only, no tool calls, media or
+# provenance). Without --merge or --force the CLI refuses to let it replace a
+# stored conversation (llm-B1: following the bundle README without --merge
+# used to destroy full-fidelity conversations). LOSSY_COPY says what is lost.
 REPLACES_EXISTING = False
+LOSSY_COPY = "text only: no tool calls, media, enrichments or provenance"
 
 
 # ── detection ──────────────────────────────────────────────────

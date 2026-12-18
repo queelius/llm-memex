@@ -162,6 +162,27 @@ class TestCLIRun:
         out = capsys.readouterr().out
         assert "hello from script" in out
 
+    def test_run_exits_nonzero_on_an_error_result(self, tmp_path, capsys):
+        """A script that returns {"error": ...} makes `run` exit 1, so a
+        cron job sees the failure."""
+        from llm_memex.cli import _cmd_run
+        (tmp_path / "oops.py").write_text(
+            '"""Fail politely."""\n'
+            'def register_args(p): pass\n'
+            'def run(db, args, apply=False):\n'
+            '    return {"error": "nothing to do"}\n'
+        )
+        db_dir = tmp_path / "testdb"
+        db_dir.mkdir()
+        args = argparse.Namespace(name="oops", list=False, apply=False,
+                                  verbose=False, db=str(db_dir))
+        with patch("llm_memex.scripts._builtin_dir", return_value=tmp_path):
+            with patch("llm_memex.scripts._user_dir", return_value=tmp_path / "nope"):
+                with pytest.raises(SystemExit) as exc:
+                    _cmd_run(args, [])
+        assert exc.value.code == 1
+        assert "Error: nothing to do" in capsys.readouterr().err
+
 
 def _make_conv(id="c1", title="Test", msg_text="hello"):
     now = datetime.now()

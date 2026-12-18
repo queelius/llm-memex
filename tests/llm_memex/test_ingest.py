@@ -859,3 +859,23 @@ class TestCodexHome:
         assert codex.detect(str(home))
         ids = sorted(c.id for c in codex.import_path(str(home)))
         assert ids == ["th-arch", "th-live"]
+
+
+class TestRefusalMessage:
+    def test_an_importer_without_lossy_copy_gets_a_plain_message(self, tmp_db_path):
+        import types
+        from datetime import datetime, timezone
+        from llm_memex.ingest import ImportRefused, refuse_lossy_overwrite
+        from llm_memex.models import Conversation
+
+        db = Database(tmp_db_path)
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        conv = Conversation(id="c1", created_at=t, updated_at=t)
+        db.save_conversation(conv)
+        mod = types.SimpleNamespace(__name__="pkg.thin", REPLACES_EXISTING=False)
+        with pytest.raises(ImportRefused) as exc:
+            refuse_lossy_overwrite([conv], db, mod)
+        msg = str(exc.value)
+        assert "The thin format is a lossy copy, so" in msg
+        assert "no branches" not in msg
+        db.close()

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import importlib.util
 import os
 import sys
@@ -571,12 +572,17 @@ def _import_with(name, module, file_path, args, db, *, exit_on_fail):
     return (imported, unchanged)
 
 
-def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""):
+def _discover_formats(directory, user_directory, required_attrs, strip_suffix="",
+                      package=None):
     """Discover plugin modules from built-in and user directories.
 
     Returns dict mapping name to {"path": Path, "description": str, "module": mod}.
     User plugins shadow built-in plugins of the same name (with warning).
     strip_suffix removes a naming suffix (e.g. "_export") so json_export.py → "json".
+    Built-in modules are imported by name from *package* (when given), so
+    each is one module object, the same one ``import`` gives; user plugins
+    are loaded from their files. A module that fails to load is reported on
+    stderr and skipped (it used to vanish from the format list silently).
     """
     formats = {}
     builtin_names = set()
@@ -599,10 +605,19 @@ def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""
                     file=sys.stderr,
                 )
             try:
-                spec = importlib.util.spec_from_file_location(name, py_file)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-            except Exception:
+                if package and d == directory:
+                    mod = importlib.import_module(f"{package}.{py_file.stem}")
+                else:
+                    spec = importlib.util.spec_from_file_location(name, py_file)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+            except Exception as exc:
+                kind = "built-in" if d == directory else "plugin"
+                print(
+                    f"Warning: could not load {kind} {py_file}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
                 continue
             if all(hasattr(mod, a) for a in required_attrs):
                 doc = getattr(mod, "__doc__", None) or ""
@@ -619,6 +634,7 @@ def _discover_importers():
         Path(__file__).parent / "importers",
         Path.home() / ".memex" / "importers",
         ("detect", "import_path"),
+        package="llm_memex.importers",
     )
 
 
@@ -628,6 +644,7 @@ def _discover_exporters():
         Path.home() / ".memex" / "exporters",
         ("export",),
         strip_suffix="_export",
+        package="llm_memex.exporters",
     )
 
 
@@ -868,7 +885,6 @@ def _cmd_export(args):
 
 
 def _cmd_run(args, remaining):
-    from llm_memex.db import Database
     from llm_memex.scripts import discover_scripts, load_script
 
     if args.list or not args.name:
@@ -879,7 +895,7 @@ def _cmd_run(args, remaining):
         print("Available scripts:\n")
         for name, info in sorted(scripts.items()):
             print(f"  {name:20s}  {info['description']}")
-        print(f"\nUsage: memex run <name> [--apply] [script args...]")
+        print("\nUsage: llm-memex run <name> [--apply] [script args...]")
         return
 
     try:
@@ -897,6 +913,11 @@ def _cmd_run(args, remaining):
         result = mod.run(db, script_args, apply=args.apply)
         if args.verbose and result:
             print(f"\nResult: {result}")
+    # A script reports failure by raising SystemExit or by returning
+    # {"error": ...}; the latter used to exit 0, so a cron job never knew.
+    if isinstance(result, dict) and result.get("error"):
+        print(f"Error: {result['error']}", file=sys.stderr)
+        sys.exit(1)
 
 
 def _cmd_mcp(args):
