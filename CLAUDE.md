@@ -121,6 +121,7 @@ llm_memex/
     _longecho_site.py    # file://-safe viewer: sql.js and DB chunks as script files
     _longecho_docs.py    # README rendering, SHA256SUMS, safe re-export (ownership stamp)
 scripts/backup-agents.sh # (repo root) proposed daily backup of every agent source; see its header
+scripts/backup-drive.py  # (repo root) rolling off-site copy: every configured database, zstd + gpg, verified, newest 3 sets kept; see its header
 ```
 
 **Key design decisions:**
@@ -180,7 +181,7 @@ WHERE notes_fts MATCH 'query'
 
 ## Testing
 
-- Tests in `tests/llm_memex/`, one `test_<module>.py` per module (`test_ingest.py`: skip before parse, one transaction per conversation, FTS v9 and `migrate` (snapshot order, dry run), ownership and pre-mark redactions, the `import --merge` note rules, tombstones, `list_changes` (notes too: `TestNoteChanges`), UTC and `utc_since`, the publication leak guard `TestAuthoredStateInPublications`), `test_mcp_contract.py` (the contract v2 surface over the wire), `test_note_roundtrip.py` (`marginalia.merge_notes`), `test_publication_sentinels.py` (nothing unlisted reaches a publication), plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), `test_html_snapshot.py` (published-snapshot privacy), `test_backup_script.py` (runs `scripts/backup-agents.sh` against a scratch HOME) and `test_terminal_safety.py` (D15: no raw control bytes in CLI output; JSON and export files byte-exact)
+- Tests in `tests/llm_memex/`, one `test_<module>.py` per module (`test_ingest.py`: skip before parse, one transaction per conversation, FTS v9 and `migrate` (snapshot order, dry run), ownership and pre-mark redactions, the `import --merge` note rules, tombstones, `list_changes` (notes too: `TestNoteChanges`), UTC and `utc_since`, the publication leak guard `TestAuthoredStateInPublications`), `test_mcp_contract.py` (the contract v2 surface over the wire), `test_note_roundtrip.py` (`marginalia.merge_notes`), `test_publication_sentinels.py` (nothing unlisted reaches a publication), plus `test_integration.py`, `test_arkiv_roundtrip.py` (export → SPA-shaped arkiv → `--merge`), `test_html_snapshot.py` (published-snapshot privacy), `test_backup_script.py` (runs `scripts/backup-agents.sh` against a scratch HOME), `test_backup_drive.py` (runs `scripts/backup-drive.py` against a local directory as the remote) and `test_terminal_safety.py` (D15: no raw control bytes in CLI output; JSON and export files byte-exact)
 - `conftest.py` has an autouse fixture (`_isolated_home`) that points `HOME` and `MEMEX_CONFIG` at an empty scratch directory for every test, so nothing reads the live `~/.memex/config.yaml` or executes `~/.memex/importers`; subprocesses inherit it
 - `test_cli.py` runs the CLI in-process through `_run_cli` (a `subprocess.run` look-alike that captures stdout, stderr and importer log lines), so coverage sees `_cmd_import`
 - `pytest.ini` takes precedence over `[tool.pytest.ini_options]` in `pyproject.toml`, so pytest ignores the pyproject section (including its `asyncio_mode`). Change test config in `pytest.ini`
