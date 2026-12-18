@@ -1812,6 +1812,20 @@ class TestCLIDbResolution:
         assert "./claude_code" in result.stderr
         assert not (tmp_path / "claude_code").exists()
 
+    def test_hostile_name_is_quoted_in_the_suggested_path(self, tmp_path, monkeypatch):
+        """D13: the suggested ./NAME is shell-quoted, so pasting it runs no
+        part of the name."""
+        import shlex
+
+        monkeypatch.chdir(tmp_path)
+        hostile = "x'; touch pwned; $(id)\nrm -rf ~"
+        result = _run_cli([*_CLI_PREFIX, "show", "--db", hostile])
+        assert result.returncode == 1
+        quoted = shlex.quote("./" + hostile)
+        assert f"such as {quoted} to create" in result.stderr
+        assert shlex.split(quoted) == ["./" + hostile]
+        assert sorted(p.name for p in tmp_path.iterdir()) == []
+
     def test_unknown_bare_name_errors_for_show_and_export(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         for argv in (["show", "--db", "nosuch"],

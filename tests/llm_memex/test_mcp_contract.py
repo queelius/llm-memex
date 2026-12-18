@@ -567,7 +567,9 @@ class TestNoteHome:
         for cid, holder in (("sess1", "codex"), ("chat", "conversations")):
             note = self._add(registry, cid)
             text = fails(server, "archive_record", {"uri": note["uri"], "hard": True})
-            assert f"llm-memex run note delete {note['id']} --db {holder} --apply" in text
+            assert "llm-memex run note delete <note id> --db <name> --apply" in text
+            assert f'in the database named "{holder}"' in text
+            assert note["id"] not in text  # D13: never the id in a command
             assert one(server, "get_record", {"uri": note["uri"]})["body"] == "mine"
 
 
@@ -1033,8 +1035,28 @@ class TestArchiveRecord:
         note = one(server, "add_marginalia",
                    {"target_uris": ["llm-memex://conversation/c1"], "body": "x"})
         text = fails(server, "archive_record", {"uri": note["uri"], "hard": True})
-        assert f"llm-memex run note delete {note['id']} --apply" in text
+        assert "llm-memex run note delete <note id> --apply" in text
+        assert note["id"] not in text
         assert one(server, "get_record", {"uri": note["uri"]})["body"] == "x"
+
+    def test_hard_delete_refusal_never_echoes_a_hostile_id(self, db, monkeypatch):
+        """D13: a note id from an imported bundle can hold shell syntax; the
+        refusal's command uses a placeholder and the id appears nowhere."""
+        from llm_memex import marginalia
+
+        monkeypatch.delenv(HARD_DELETE_ENV, raising=False)
+        hostile = "n'; touch pwned; $(id) `id`\nrm -rf ~"
+        added = marginalia.merge_notes(db, [{"id": hostile, "conversation_id": "c1",
+                                             "text": "from a bundle"}])
+        assert added["added"] == 1
+        uri = marginalia.note_uri(hostile)
+        server = create_server(db=db)
+        assert one(server, "get_record", {"uri": uri})["id"] == hostile
+        text = fails(server, "archive_record", {"uri": uri, "hard": True})
+        assert "llm-memex run note delete <note id> --apply" in text
+        for part in ("pwned", "$(id)", "`id`", "rm -rf"):
+            assert part not in text
+        assert one(server, "get_record", {"uri": uri})["body"] == "from a bundle"
 
     def test_hard_delete_with_the_server_switch(self, db, monkeypatch):
         monkeypatch.setenv(HARD_DELETE_ENV, "1")

@@ -447,9 +447,19 @@ def _note_home(mcp, ctx, found: list):
     return next(((n, d) for n, d in ranked if not d.readonly), ranked[0])
 
 
-def _cli_db_flag(mcp, ctx, name: str) -> str:
-    """`` --db <name>`` for a CLI hint, when the server serves named databases."""
-    return f" --db {name}" if _registry_for(mcp, ctx) is not None else ""
+def _hard_delete_hint(mcp, ctx, name: str) -> str:
+    """The refusal of a hard delete over MCP, naming the CLI command.
+
+    The command carries placeholders, never the note id or the database
+    name (D13): an id can come from an imported bundle, and a pasted
+    command must not run any part of it. The database is named apart.
+    """
+    if _registry_for(mcp, ctx) is None:
+        return ("hard delete is off over MCP on this server; delete the note from "
+                "the CLI: llm-memex run note delete <note id> --apply")
+    return ("hard delete is off over MCP on this server; delete the note from "
+            "the CLI: llm-memex run note delete <note id> --db <name> --apply "
+            f"(the note is in the database named {json.dumps(name)})")
 
 
 def _sql_limits(mcp, ctx) -> dict:
@@ -1276,11 +1286,7 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         if kind == "marginalia":
             name, database = writable[0]
             if hard and not _hard_delete_enabled():
-                raise ToolError(
-                    "hard delete is off over MCP on this server; delete the note from "
-                    f"the CLI: llm-memex run note delete {raw_id}"
-                    f"{_cli_db_flag(mcp, ctx, name)} --apply"
-                )
+                raise ToolError(_hard_delete_hint(mcp, ctx, name))
             if hard:
                 _read_call(marginalia.hard_delete, database, raw_id)
                 return {"uri": canonical, "deleted": True}

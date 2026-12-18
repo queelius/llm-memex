@@ -5,6 +5,7 @@ import argparse
 import importlib
 import importlib.util
 import os
+import shlex
 import sys
 import tempfile
 import zipfile
@@ -64,8 +65,8 @@ def _resolve_db_path(name_or_path: str) -> str:
     print(
         f"Error: unknown database '{name_or_path}': it is not defined in "
         f"{_cli_config_path()} (known: {known}) and is not an existing "
-        f"directory. Pass a path such as ./{name_or_path} to create a "
-        f"database there.",
+        f"directory. Pass a path such as {shlex.quote('./' + name_or_path)} "
+        f"to create a database there.",
         file=sys.stderr,
     )
     sys.exit(1)
