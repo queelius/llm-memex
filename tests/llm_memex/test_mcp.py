@@ -82,7 +82,7 @@ class TestCreateServer:
             "get_record_kinds", "get_schema", "get_record", "execute_sql",
             "search", "get_context", "list_conversations", "get_conversation",
             "get_conversations", "list_marginalia", "get_stats",
-            "get_import_status", "update_conversations", "append_message",
+            "get_import_status", "list_changes", "update_conversations", "append_message",
             "add_marginalia", "add_note", "update_marginalia",
             "archive_record", "restore_record",
         ])
@@ -1120,6 +1120,7 @@ class TestToolAnnotations:
         "search": (True, False),
         "get_context": (True, False),
         "list_conversations": (True, False),
+        "list_changes": (True, False),
         "get_conversation": (True, False),
         "get_conversations": (True, False),
         "list_marginalia": (True, False),
