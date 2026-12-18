@@ -371,38 +371,37 @@ def _migrate_to_v8(conn):
     conn.commit()
 
 
-# v9: explicit links from each message to its FTS5 row. messages_fts keeps
-# conversation_id and message_id (UNINDEXED: readable, not searchable), but
-# deleting by them scans the whole full-text table, once per re-imported
-# conversation (llm-A-P3). With this map a delete looks up the rowids by
-# primary key. The name is under the messages_fts_ prefix, so get_schema
-# hides it with the FTS5 shadow tables.
-FTS_MAP_SQL = """\
-CREATE TABLE IF NOT EXISTS messages_fts_map (
-    conversation_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    fts_rowid INTEGER NOT NULL,
-    PRIMARY KEY (conversation_id, message_id, fts_rowid)
-) WITHOUT ROWID
-"""
+# v9: an index on the ids the FTS5 table already stores. messages_fts keeps
+# conversation_id and message_id as UNINDEXED columns (readable, not
+# searchable); FTS5 stores them, with the rowid, in its content table
+# messages_fts_content (columns id, c0, c1, c2). Deleting by those columns
+# through the virtual table scans every row, once per re-imported, edited or
+# deleted conversation (llm-A-P3). With an index on (c0, c1) a delete finds
+# the rowids by key, and FTS5 keeps the index current on every insert and
+# delete, by any writer. The index lives and dies with messages_fts: an
+# export that drops the FTS table drops it too, and its messages_fts_ name
+# keeps it out of get_schema.
+FTS_IDS_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS messages_fts_content_ids "
+    "ON messages_fts_content(c0, c1)"
+)
 
 
 def _migrate_to_v9(conn):
-    """Link every message to its FTS5 row (``messages_fts_map``).
+    """Index the FTS rows by their ids (see FTS_IDS_INDEX_SQL).
 
-    Reads each FTS row's rowid and ids once (a full pass over the FTS
-    content, no re-tokenizing; FTS5 rowids are stable, VACUUM included) and
-    inserts the links in key order. Heavy on a large archive, so it runs
-    only from ``llm-memex migrate``.
+    Building the index reads the FTS content once and sorts its ids; the
+    text is not re-tokenized. Heavy on a large archive, so it runs only
+    from ``llm-memex migrate``.
     """
-    conn.execute(FTS_MAP_SQL)
-    conn.execute("DELETE FROM messages_fts_map")
-    conn.execute(
-        "INSERT INTO messages_fts_map (conversation_id, message_id, fts_rowid) "
-        "SELECT conversation_id, message_id, rowid FROM messages_fts "
-        "WHERE conversation_id IS NOT NULL AND message_id IS NOT NULL "
-        "ORDER BY 1, 2, 3"
-    )
+    cols = [r["name"] if isinstance(r, dict) else r[1]
+            for r in conn.execute("PRAGMA table_info(messages_fts_content)")]
+    if cols[:3] != ["id", "c0", "c1"]:
+        raise RuntimeError(
+            "messages_fts has no content table of the expected shape "
+            f"(columns {cols}); rebuild the full-text index first"
+        )
+    conn.execute(FTS_IDS_INDEX_SQL)
 
 
 # Cheap additive steps run when a writable connection opens a DB of any
@@ -667,7 +666,7 @@ class Database:
         if not has_conversations:
             # Fresh DB: create all tables and set to current version
             self.conn.executescript(SCHEMA_SQL)
-            self.conn.execute(FTS_MAP_SQL)
+            self.conn.execute(FTS_IDS_INDEX_SQL)
             self.conn.execute(
                 "INSERT INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
@@ -744,19 +743,13 @@ class Database:
             raise RuntimeError(f"snapshot failed its integrity check: {ok}")
         os.replace(tmp, dest)
 
-    # ── FTS rows (v8: by column; v9: through messages_fts_map) ──
+    # ── FTS rows (v8: by column scan; v9: by the ids index) ──
 
     def _fts_insert(self, c, conversation_id: str, message_id: str, text: str) -> None:
-        cur = c.execute(
+        c.execute(
             "INSERT INTO messages_fts (conversation_id,message_id,text) VALUES (?,?,?)",
             (conversation_id, message_id, text),
         )
-        if self.schema_version >= 9:
-            c.execute(
-                "INSERT OR IGNORE INTO messages_fts_map "
-                "(conversation_id,message_id,fts_rowid) VALUES (?,?,?)",
-                (conversation_id, message_id, cur.lastrowid),
-            )
 
     def _fts_delete(self, c, conversation_id: str,
                     message_id: Optional[str] = None) -> None:
@@ -768,14 +761,14 @@ class Database:
         if self.schema_version < 9:
             c.execute(f"DELETE FROM messages_fts WHERE {where}", params)
             return
+        key = where.replace("conversation_id", "c0").replace("message_id", "c1")
         rowids = [
-            (r["fts_rowid"],) for r in c.execute(
-                f"SELECT fts_rowid FROM messages_fts_map WHERE {where}", params
+            (r["id"],) for r in c.execute(
+                f"SELECT id FROM messages_fts_content WHERE {key}", params
             ).fetchall()
         ]
         if rowids:
             c.executemany("DELETE FROM messages_fts WHERE rowid=?", rowids)
-            c.execute(f"DELETE FROM messages_fts_map WHERE {where}", params)
 
     def _has_fingerprint_column(self) -> bool:
         if self._fingerprint_col is None:

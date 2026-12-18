@@ -156,11 +156,11 @@ class TestSchemaV4EnrichmentMigration:
         assert "important" in fts_rows[0]["text"]
 
         # Schema version should be at current (v4+)
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         version_row = db.conn.execute(
             "SELECT version FROM schema_version"
         ).fetchone()
-        assert version_row["version"] == SCHEMA_VERSION
+        assert version_row["version"] == OPEN_SCHEMA_VERSION
 
         db.close()
 
@@ -216,11 +216,11 @@ class TestSchemaV4EnrichmentMigration:
         conn.close()
 
         db = Database(str(db_dir))
-        from llm_memex.db import SCHEMA_VERSION
+        from llm_memex.db import OPEN_SCHEMA_VERSION
         version_row = db.conn.execute(
             "SELECT version FROM schema_version"
         ).fetchone()
-        assert version_row["version"] == SCHEMA_VERSION
+        assert version_row["version"] == OPEN_SCHEMA_VERSION
         # notes table exists and is empty
         count = db.conn.execute("SELECT count(*) AS n FROM notes").fetchone()
         assert count["n"] == 0

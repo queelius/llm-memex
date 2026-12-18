@@ -381,7 +381,7 @@ def _v8_db(db_dir: Path, n: int = 3) -> None:
     from datetime import datetime, timezone
 
     with Database(str(db_dir)) as db:
-        db.conn.execute("DROP TABLE messages_fts_map")
+        db.conn.execute("DROP INDEX messages_fts_content_ids")
         db.conn.execute("UPDATE schema_version SET version=8")
         db.conn.commit()
     with Database(str(db_dir)) as db:
@@ -403,17 +403,21 @@ def _fts_rows(db, conv_id=None):
     return db.conn.execute(sql + " WHERE conversation_id=?", (conv_id,)).fetchone()["n"]
 
 
+def _has_ids_index(db) -> bool:
+    return db.conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='messages_fts_content_ids'"
+    ).fetchone() is not None
+
+
 class TestFtsV9:
-    """llm-A-P3: FTS rows are found by rowid through messages_fts_map."""
+    """llm-A-P3: FTS rows are found by key through an index on their ids."""
 
     def test_opening_a_v8_db_does_not_migrate_it_and_v8_paths_work(self, tmp_path):
         db_dir = tmp_path / "db"
         _v8_db(db_dir)
         with Database(str(db_dir)) as db:
             assert db.schema_version == 8 and db.pending_migrations() == [9]
-            tables = {r["name"] for r in db.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            assert "messages_fts_map" not in tables
+            assert not _has_ids_index(db)
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert db.search_messages("gamma")
             db.delete_conversation("c1")
@@ -432,17 +436,18 @@ class TestFtsV9:
         assert not snaps[0].with_name(snaps[0].name + "-wal").exists()
         with Database(str(db_dir)) as db:
             assert db.schema_version == 9 and db.pending_migrations() == []
-            n_map = db.conn.execute(
-                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
-            assert n_map == _fts_rows(db) == 6
+            assert _has_ids_index(db) and _fts_rows(db) == 6
+            plan = db.conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages_fts_content WHERE c0=?",
+                ("c0",)).fetchall()
+            assert "messages_fts_content_ids" in str(plan)
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert _fts_rows(db, "c0") == 2 and db.search_messages("gamma")
             assert not db.search_messages("alpha0")
             db.delete_conversation("c2")
-            assert _fts_rows(db, "c2") == 0
-            n_map = db.conn.execute(
-                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
-            assert n_map == _fts_rows(db) == 4
+            assert _fts_rows(db, "c2") == 0 and _fts_rows(db) == 4
+            db.conn.execute("INSERT INTO messages_fts(messages_fts) "
+                            "VALUES('integrity-check')")
         code, out, _ = _cli("migrate", "--db", db_dir)
         assert code == 0 and "Nothing to migrate." in out
 
@@ -478,15 +483,20 @@ class TestFtsV9:
         _cli("import", projects, "--db", db_dir)
         _cli("import", projects, "--db", db_dir, "--force")  # re-save every conversation
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 9
-            pairs = db.conn.execute(
-                "SELECT COUNT(*) AS n FROM messages_fts f JOIN messages_fts_map m "
-                "ON m.fts_rowid = f.rowid AND m.conversation_id = f.conversation_id "
-                "AND m.message_id = f.message_id").fetchone()["n"]
-            n_map = db.conn.execute(
-                "SELECT COUNT(*) AS n FROM messages_fts_map").fetchone()["n"]
-            assert pairs == n_map == _fts_rows(db) > 0
-            assert "messages_fts_map" not in db.get_schema()
+            assert db.schema_version == 9 and _has_ids_index(db)
+            n_msgs = db.conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
+            assert _fts_rows(db) == n_msgs > 0  # no stale rows after re-saves
+            db.conn.execute("INSERT INTO messages_fts(messages_fts) "
+                            "VALUES('integrity-check')")
+            assert "messages_fts_content_ids" not in db.get_schema()
+
+    def test_dropping_the_fts_table_drops_the_index(self, tmp_db_path):
+        """An export copy drops messages_fts; nothing of the index remains."""
+        db = Database(tmp_db_path)
+        db.conn.execute("DROP TABLE messages_fts")
+        names = [r["name"] for r in db.conn.execute("SELECT name FROM sqlite_master")]
+        assert not [n for n in names if n.startswith("messages_fts")]
+        db.close()
 
 
 def _raw(path):
