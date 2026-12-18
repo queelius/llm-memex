@@ -104,14 +104,16 @@ import without reading it ("N unchanged source(s) skipped without parsing").
 `--force` reads everything again.
 
 Re-imports keep what you changed: a title or metadata you set, tags you
-removed, messages you appended, and message text you edited or redacted. A
+removed, messages you appended, and message text you edited or redacted
+(redactions made by earlier versions included). A
 conversation you deleted is not brought back by a later import (it says how
 many it skipped); `--force` brings it back.
 
 ### Upgrading a database
 
 Opening a database applies only cheap changes. The full-text index upgrade
-(schema v9) runs by hand, after a snapshot:
+(schema v9) runs by hand, after a snapshot taken before anything else touches
+the database (`--dry-run` changes nothing):
 
 ```bash
 llm-memex migrate --db ~/.memex/conversations --dry-run   # steps and space needed
@@ -129,7 +131,7 @@ An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download ar
 llm-memex import llm-memex-2026-12-17.jsonl.gz --merge
 ```
 
-`--merge` adds what is new and leaves everything the database already holds in place. The bundle's own `README.md` says the same. Without `--merge`, the import refuses before writing anything when any of the bundle's conversations already exist; `--force` replaces them with the bundle's text-only copy on purpose.
+`--merge` adds what is new and leaves everything the database already holds in place, except a note edited in the bundle after its stored copy (a later `updated_at`): the newer edit wins. A note deleted from the database stays deleted. The bundle's own `README.md` says the same. Without `--merge`, the import refuses before writing anything when any of the bundle's conversations already exist; `--force` replaces them with the bundle's text-only copy on purpose.
 
 ## HTML Export
 
