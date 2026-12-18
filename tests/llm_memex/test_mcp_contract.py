@@ -6,9 +6,12 @@ structured result, the text block, and error results.
 """
 import asyncio
 import json
+import os
+import shlex
 import sqlite3
 from datetime import datetime, timedelta
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -644,6 +647,7 @@ class TestExecuteSql:
         assert tool.annotations.destructiveHint is True
 
     def test_sql_write_from_config(self, tmp_path, monkeypatch):
+        Database(str(tmp_path / "a")).close()  # the server never creates it (D12)
         cfg = tmp_path / "config.yaml"
         cfg.write_text(f"primary: a\nsql_write: true\ndatabases:\n  a:\n    path: {tmp_path / 'a'}\n")
         monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
@@ -1299,3 +1303,138 @@ class TestOneLoadAndBranches:
                     {"id": "br", "format": "markdown", "path_index": 1})
         assert "shared root" in whole and "answer two" in whole and "answer one" not in whole
         assert "## Path" not in whole
+
+
+# --------------------------------------------------------------------------
+# D12: `llm-memex mcp` never creates its store
+# --------------------------------------------------------------------------
+
+
+def _write_config(path, primary, dbs):
+    lines = [f"primary: {primary}", "databases:"] if primary else ["databases:"]
+    for name, location in dbs.items():
+        lines += [f"  {name}:", f"    path: {json.dumps(str(location))}"]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _main_refuses(capsys):
+    from llm_memex import mcp as mcp_module
+
+    with pytest.raises(SystemExit) as exc:
+        mcp_module.main()
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""  # nothing on stdout: no MCP was spoken
+    return err
+
+
+class TestStoreNeverCreated:
+    def test_missing_primary_refuses_before_serving(self, tmp_path, monkeypatch, capsys):
+        cfg = tmp_path / "config.yaml"
+        _write_config(cfg, "main", {"main": tmp_path / "main", "b": tmp_path / "b"})
+        monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
+        err = _main_refuses(capsys)
+        assert err.count("\n") == 1  # one line
+        assert "'main'" in err and str(tmp_path / "main" / "conversations.db") in err
+        assert f"llm-memex import <source> --db {tmp_path / 'main'}" in err
+        assert not (tmp_path / "main").exists() and not (tmp_path / "b").exists()
+
+    def test_cli_mcp_command_refuses(self, tmp_path, monkeypatch, capsys):
+        """`llm-memex mcp` with the default fallback (no config at all)."""
+        from llm_memex import cli
+
+        monkeypatch.setattr("sys.argv", ["llm-memex", "mcp"])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        default = Path(os.environ["HOME"]) / ".memex" / "default"
+        assert str(default / "conversations.db") in err and "llm-memex import <source>" in err
+        assert not default.exists()
+
+    def test_no_primary_needs_one_existing_database(self, tmp_path, monkeypatch, capsys):
+        from llm_memex.mcp import startup_refusal
+
+        config = {"databases": {"a": {"path": str(tmp_path / "a")},
+                                "b": {"path": str(tmp_path / "b")}}}
+        assert "no configured database exists" in startup_refusal(config)
+        Database(str(tmp_path / "b")).close()
+        assert startup_refusal(config) is None
+        assert startup_refusal({"databases": {}}) == "llm-memex mcp: no database is configured"
+        assert "not defined" in startup_refusal({"primary": "x", "databases": config["databases"]})
+        assert "missing required 'path'" in startup_refusal({"databases": {"a": {}}})
+        assert not (tmp_path / "a").exists()
+
+    def test_hostile_path_is_shell_quoted(self, tmp_path):
+        """D13: a path in the suggested command is quoted, so pasting it runs
+        no part of the path."""
+        from llm_memex.mcp import startup_refusal
+
+        hostile = str(tmp_path / "x'; touch pwned; $(id)\nrm -rf ~")
+        line = startup_refusal({"primary": "p", "databases": {"p": {"path": hostile}}})
+        command = line.split("Create it first with: ", 1)[1]
+        assert shlex.split(command) == ["llm-memex", "import", "<source>", "--db", hostile]
+        assert not Path(hostile).exists()
+
+    def test_missing_secondary_is_skipped_and_reported(self, tmp_path, monkeypatch):
+        main = Database(str(tmp_path / "main"))
+        main.save_conversation(_conv("c1"))
+        main.close()
+        cfg = tmp_path / "config.yaml"
+        _write_config(cfg, "main", {"main": tmp_path / "main", "gone": tmp_path / "gone"})
+        monkeypatch.setenv("MEMEX_CONFIG", str(cfg))
+        from llm_memex.mcp import _load_server_config, startup_refusal
+
+        assert startup_refusal(_load_server_config()) is None
+        server = create_server()
+
+        async def session_calls(s):
+            stats = await call(s, "get_stats")
+            status = await call(s, "get_import_status")
+            error_text = await error(s, "get_stats", {"db": "gone"})
+            record = await call(s, "get_record", {"uri": "llm-memex://conversation/c1"})
+            return stats, status, error_text, record
+
+        stats, status, error_text, record = run(server, session_calls)
+        assert set(stats["databases"]) == {"main"} and stats["missing"] == ["gone"]
+        assert status["missing"] == ["gone"]
+        assert "does not exist yet" in error_text
+        assert "llm-memex import <source> --db <name>" in error_text
+        assert str(tmp_path) not in error_text
+        assert record["db"] == "main"
+        assert not (tmp_path / "gone").exists()
+
+    def test_a_database_removed_mid_session_is_an_error_not_a_crash(self, tmp_path):
+        import shutil
+
+        for name in ("a", "b"):
+            Database(str(tmp_path / name)).close()
+        registry = DatabaseRegistry({"primary": "a", "databases": {
+            "a": {"path": str(tmp_path / "a")}, "b": {"path": str(tmp_path / "b")}}},
+            create=False)
+        server = create_server(registry=registry)
+
+        async def session_calls(s):
+            shutil.rmtree(tmp_path / "b")
+            text = await error(s, "execute_sql", {"sql": "SELECT 1 AS one", "db": "b"})
+            rows = (await call(s, "execute_sql", {"sql": "SELECT 1 AS one"}))["rows"]
+            return text, rows
+
+        try:
+            text, rows = run(server, session_calls)
+        finally:
+            registry.close()
+        assert "not found" in text and str(tmp_path) not in text
+        assert rows == [{"one": 1}]
+        assert not (tmp_path / "b").exists()
+
+    def test_registry_create_false_creates_nothing(self, tmp_path):
+        registry = DatabaseRegistry({"databases": {"x": {"path": str(tmp_path / "x" / "y")}}},
+                                    create=False)
+        try:
+            assert registry.all_dbs() == {} and registry.missing == {"x": str(tmp_path / "x" / "y")}
+            with pytest.raises(ValueError, match="does not exist yet"):
+                registry.get_db("x")
+        finally:
+            registry.close()
+        assert not (tmp_path / "x").exists()

@@ -35,23 +35,55 @@ def load_config(config_path: str | None = None) -> Dict[str, Any]:
     return config
 
 
-class DatabaseRegistry:
-    """Manages multiple named Database instances."""
+# The file a database directory holds (Database(path) opens path/DB_FILE).
+DB_FILE = "conversations.db"
 
-    def __init__(self, config: Dict[str, Any]):
+
+def store_file(path: str) -> Optional[Path]:
+    """The SQLite file of a configured database *path*, or None for ``:memory:``."""
+    if path == ":memory:":
+        return None
+    return Path(os.path.expanduser(path)) / DB_FILE
+
+
+def store_exists(path: str) -> bool:
+    """True when the database at *path* has been created (``:memory:`` always is)."""
+    file = store_file(path)
+    return file is None or file.is_file()
+
+
+def entry_path(name: str, db_config: Any) -> str:
+    if not isinstance(db_config, dict):
+        raise ValueError(
+            f"database '{name}' config must be a mapping, "
+            f"got {type(db_config).__name__}"
+        )
+    if "path" not in db_config:
+        raise ValueError(f"database '{name}' is missing required 'path'")
+    return os.path.expanduser(db_config["path"])
+
+
+class DatabaseRegistry:
+    """Manages multiple named Database instances.
+
+    ``create=False`` (what ``llm-memex mcp`` uses, decision D12) opens only
+    the databases that exist: a configured database whose directory holds no
+    ``conversations.db`` yet is not created. It is listed in ``missing``
+    (name -> path), ``get_db`` reports it as missing, and the status tools
+    say so. ``create=True`` (the default) opens or creates every database.
+    """
+
+    def __init__(self, config: Dict[str, Any], *, create: bool = True):
         self.config = config
         self.primary = config.get("primary")
         self.sql_write = config.get("sql_write", False)
         self._dbs: Dict[str, Database] = {}
+        self.missing: Dict[str, str] = {}
         for name, db_config in config.get("databases", {}).items():
-            if not isinstance(db_config, dict):
-                raise ValueError(
-                    f"database '{name}' config must be a mapping, "
-                    f"got {type(db_config).__name__}"
-                )
-            if "path" not in db_config:
-                raise ValueError(f"database '{name}' is missing required 'path'")
-            path = os.path.expanduser(db_config["path"])
+            path = entry_path(name, db_config)
+            if not create and not store_exists(path):
+                self.missing[name] = path
+                continue
             # sql_write governs only raw execute_sql (Database.execute_agent_sql);
             # the structured write tools work unless the database itself is
             # configured read-only.
@@ -70,6 +102,12 @@ class DatabaseRegistry:
                     f"configured (available: {available}). Pass a name or set "
                     "a primary in the config."
                 )
+        if name in self.missing:
+            raise ValueError(
+                f"Database '{name}' is configured but does not exist yet (no "
+                f"{DB_FILE} in its directory); an import creates it: "
+                "llm-memex import <source> --db <name>"
+            )
         if name not in self._dbs:
             raise ValueError(f"Unknown database: {name}")
         return self._dbs[name]

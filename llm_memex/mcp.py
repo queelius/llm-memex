@@ -20,7 +20,9 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,7 +37,9 @@ from pydantic import Field, ValidationError
 
 from llm_memex import db as db_module
 from llm_memex import marginalia, read, records, schema_info
-from llm_memex.config import DatabaseRegistry, load_config
+from llm_memex.config import (
+    DatabaseRegistry, entry_path, load_config, store_exists, store_file,
+)
 from llm_memex.db import QueryLimitError
 from llm_memex.exporters.markdown import fork_line, fresh_branches
 from llm_memex.models import Message
@@ -269,6 +273,37 @@ def _load_server_config() -> dict:
     return config
 
 
+def startup_refusal(config: dict) -> str | None:
+    """Why ``llm-memex mcp`` must not start with *config*, as one line, or None.
+
+    Decision D12: the MCP server never creates its store. The primary
+    database (or, with no primary configured, at least one database) must
+    already exist; an import creates it. A missing secondary database is not
+    fatal: the server skips it and get_stats reports it. Paths in the line
+    are shell-quoted (D13).
+    """
+    databases = config.get("databases") or {}
+    try:
+        paths = {name: entry_path(name, entry)
+                 for name, entry in databases.items()}
+    except ValueError as e:
+        return "llm-memex mcp: invalid config: " + str(e).replace("\n", "\\n")
+    primary = config.get("primary")
+    if primary is not None and primary not in paths:
+        return (f"llm-memex mcp: the primary database {primary!r} is not "
+                "defined under databases in the llm-memex config")
+    candidates = [primary] if primary is not None else list(paths)
+    if not candidates:
+        return "llm-memex mcp: no database is configured"
+    if any(store_exists(paths[name]) for name in candidates):
+        return None
+    path = paths[candidates[0]]
+    which = (f"the primary database {primary!r} does not exist"
+             if primary is not None else "no configured database exists")
+    return (f"llm-memex mcp: {which}: no {shlex.quote(str(store_file(path)))}. "
+            f"Create it first with: llm-memex import <source> --db {shlex.quote(path)}")
+
+
 def _prepare(registry: DatabaseRegistry) -> None:
     """Cheap additive schema steps on every writable database (notes.archived_at)."""
     for name, database in registry.all_dbs().items():
@@ -281,7 +316,12 @@ def _prepare(registry: DatabaseRegistry) -> None:
 def _make_lifespan(config: dict):
     @asynccontextmanager
     async def server_lifespan(server):
-        registry = DatabaseRegistry(config)
+        # D12: open what exists, create nothing. main() refuses to start
+        # without the primary database; a secondary one that is missing is
+        # skipped here and reported by get_stats.
+        registry = DatabaseRegistry(config, create=False)
+        for name in registry.missing:
+            log.warning("database %s is configured but does not exist yet; skipped", name)
         _prepare(registry)
         try:
             yield {"registry": registry}
@@ -298,16 +338,18 @@ async def lifespan(server):
         yield state
 
 
-def create_server(db=None, sql_write=False, registry=None):
+def create_server(db=None, sql_write=False, registry=None, config=None):
     """Create the MCP server.
 
     Tests pass *db* (one database, named ``default``) or *registry* (a
-    DatabaseRegistry); either skips the config lifespan. ``sql_write``
-    registers ``execute_sql_write``; with neither injected it comes from the
-    config (``sql_write: true`` or ``MEMEX_SQL_WRITE=true``).
+    DatabaseRegistry); either skips the config lifespan. Otherwise the
+    lifespan opens the databases of *config* (default: the config file, as
+    the CLI resolves it). ``sql_write`` registers ``execute_sql_write``; with
+    neither injected it comes from the config (``sql_write: true`` or
+    ``MEMEX_SQL_WRITE=true``).
     """
     if db is None and registry is None:
-        config = _load_server_config()
+        config = config if config is not None else _load_server_config()
         sql_write = bool(config.get("sql_write"))
         server_lifespan = _make_lifespan(config)
     else:
@@ -378,6 +420,16 @@ def _databases(mcp, ctx, db_name=None) -> list:
     dbs = registry.all_dbs()
     order = records.resolution_order(dbs, registry.config.get("resolve_order"))
     return [(name, dbs[name]) for name in order]
+
+
+def _with_missing(result: dict, mcp, ctx, db_name=None) -> dict:
+    """Add ``missing`` (configured databases that do not exist yet, D12) to a
+    status result that covers every database."""
+    registry = _registry_for(mcp, ctx)
+    missing = sorted(getattr(registry, "missing", None) or ()) if db_name is None else []
+    if missing:
+        result["missing"] = missing
+    return result
 
 
 def _note_home(mcp, ctx, found: list):
@@ -945,7 +997,8 @@ def _register_read_tools(mcp: FastMCP):
         ctx: Context = None,
     ) -> dict[str, Any]:
         """Counts per database: conversations, messages, archived, sensitive,
-        starred, notes, date range, top sources, models and tags (cached 30 s)."""
+        starred, notes, date range, top sources, models and tags (cached 30 s).
+        "missing" lists configured databases that do not exist yet (skipped)."""
         registry = _registry_for(mcp, ctx)
         primary = registry.primary if registry is not None else "default"
         out = {}
@@ -954,7 +1007,7 @@ def _register_read_tools(mcp: FastMCP):
             entry["primary"] = name == primary
             entry["readonly"] = bool(database.readonly)
             out[name] = entry
-        return {"databases": out}
+        return _with_missing({"databases": out}, mcp, ctx, db)
 
     @mcp.tool(annotations=_READ)
     def get_import_status(
@@ -963,11 +1016,12 @@ def _register_read_tools(mcp: FastMCP):
     ) -> dict[str, Any]:
         """What each database imported, per importer: conversations, first and last
         import time, importer revisions and source layouts, and how many are stale
-        (imported by an older importer revision, so the next import re-reads them)."""
-        return {"databases": {
+        (imported by an older importer revision, so the next import re-reads them).
+        "missing" lists configured databases that do not exist yet (skipped)."""
+        return _with_missing({"databases": {
             name: _read_call(read.import_status, database)
             for name, database in _databases(mcp, ctx, db)
-        }}
+        }}, mcp, ctx, db)
 
     @mcp.tool(annotations=_READ)
     def list_changes(
@@ -1348,5 +1402,14 @@ def _register_resources(mcp: FastMCP):
 
 
 def main():
-    """Entry point for `llm-memex mcp`."""
-    create_server().run()
+    """Entry point for `llm-memex mcp`.
+
+    Refuses to start, before speaking MCP, when the primary database does
+    not exist (D12): one line on stderr and exit status 1.
+    """
+    config = _load_server_config()
+    refusal = startup_refusal(config)
+    if refusal is not None:
+        print(refusal, file=sys.stderr)
+        sys.exit(1)
+    create_server(config=config).run()
