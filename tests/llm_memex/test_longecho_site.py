@@ -376,3 +376,29 @@ def test_js_too_large_archive_shows_notice(tmp_path):
     assert "arkiv JSONL" in result["notice"]
     # shown once: in the picker, not repeated in the loading line behind it
     assert "too large" not in result["loading"]
+
+
+# -- SPA sources as package data ----------------------------------------------
+
+
+def test_spa_sources_are_package_data():
+    """The page's CSS/HTML/JS live in exporters/spa/ and ship in the wheel."""
+    tomllib = pytest.importorskip("tomllib")
+    from llm_memex.exporters import html_template
+
+    root = Path(html_template.__file__).resolve().parents[2]
+    config = tomllib.loads((root / "pyproject.toml").read_text())
+    assert "spa/*" in config["tool"]["setuptools"]["package-data"]["llm_memex.exporters"]
+    spa = Path(html_template.__file__).parent / "spa"
+    names = {p.name for p in spa.iterdir()}
+    assert {"core.js", "ui.js", "chat.js", "notes.js", "settings.js", "viewer_helpers.js",
+            "variables.css", "layout.css", "components.css", "structure.html"} <= names
+
+
+def test_spa_markers_are_filled_once():
+    from llm_memex.exporters import html_template
+
+    page = get_template("/*@spa:init_sql@*/ and /*@spa:schema_ddl@*/")
+    assert page.count("/*@spa:") == 2  # only the schema text's own copies
+    with pytest.raises(RuntimeError, match="markers"):
+        html_template._fill("core.js")

@@ -59,4 +59,4 @@ include = ["llm_memex*"]
 
 [tool.setuptools.package-data]
 "llm_memex.scripts" = ["patterns/*.txt"]
-"llm_memex.exporters" = ["vendored/*"]
+"llm_memex.exporters" = ["vendored/*", "spa/*"]
