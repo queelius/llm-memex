@@ -9,17 +9,19 @@
 # ~/.claude/projects and cleans ~/.claude/paste-cache; Codex moves threads
 # to ~/.codex/archived_sessions; Antigravity keeps transcripts only in its
 # own tree. These idempotent imports copy every session into local SQLite
-# databases so nothing is lost. Unchanged conversations are skipped, but
-# each run still parses every source file (no skip-before-parse yet), so a
-# run takes minutes, and a whole re-import after an IMPORTER_REVISION bump
-# can take an hour.
+# databases so nothing is lost. A source file whose path, size and mtime
+# match what the last import recorded is skipped without being read
+# ("N unchanged source(s) skipped without parsing" in the log), and an
+# import holds one conversation in memory at a time. A whole re-import
+# after an IMPORTER_REVISION bump still reads everything and can take an
+# hour.
 #
 # Steps (database names come from ~/.memex/config.yaml; a name missing
 # there is an error, never a new database under the current directory):
 #   claude_code          ~/.claude/projects, conversation only
 #   claude_code_full     ~/.claude/projects, full fidelity (tool calls, subagents)
-#   codex                ~/.codex/sessions and ~/.codex/archived_sessions, conversation only
-#   codex_full           the same two roots, full fidelity
+#   codex                ~/.codex (its sessions and archived_sessions), conversation only
+#   codex_full           the same, full fidelity
 #   claude_code_history  ~/.claude/history.jsonl, the user's prompts only
 #   copilot              ~/.config/Code/User, VS Code Copilot Chat
 #   agy                  ~/.gemini/antigravity-cli, Antigravity CLI transcripts
@@ -57,13 +59,14 @@
 #   BACKUP_NICE     0 runs imports at normal CPU and I/O priority
 #
 # Installing (Wave 3, Alex): merge the llm-memex branch into the live tree
-# first (this script relies on its --db checks), run it once by hand
-# against a scratch HOME as the R4 backup guard (set HOME, MEMEX_CONFIG
-# and TMPDIR to the scratch tree, as tests/llm_memex/test_backup_script.py
-# does; with no overrides it writes the live ~/.memex databases), then
-# point the cron entry (`crontab -l`) at it. The agy step loads every stored agy conversation on
-# each run (accumulating importer); expect it to add minutes until the
-# skip-before-parse work lands.
+# first (this script relies on its --db checks and skip-before-parse),
+# run `llm-memex migrate --db <name>` by hand for each database, then run
+# this script once by hand against a scratch HOME as the R4 backup guard
+# (set HOME, MEMEX_CONFIG and TMPDIR to the scratch tree, as
+# tests/llm_memex/test_backup_script.py does; with no overrides it writes
+# the live ~/.memex databases), then point the cron entry (`crontab -l`)
+# at it. The first run after the upgrade reads every source once to record
+# fingerprints; later runs skip unchanged files.
 #
 # llm-memex comes from the dedicated ~/.venvs/memex env, not the shared
 # ~/venv: rebuilding ~/venv on 2026-07-10 silently broke the old job for 98
@@ -216,18 +219,15 @@ done
 
 for step in codex codex_full; do
   wanted "$step" || continue
-  found=0
-  # Both roots: a thread archived before a backup saw it exists only under
-  # archived_sessions. Each import gathers the other segments of its
-  # threads from both roots, so a thread split across them is whole either
-  # way (and unchanged the second time).
-  for root in sessions archived_sessions; do
-    if [[ -d "$CODEX_HOME/$root" ]]; then
-      found=1
-      run_import "$step/$root" "$step" "$CODEX_HOME/$root" --format "$step"
-    fi
-  done
-  [[ $found -eq 1 ]] || skip "$step" "no $CODEX_HOME/sessions or archived_sessions"
+  # One import of the Codex home reads exactly its sessions and
+  # archived_sessions trees (a thread archived before a backup saw it
+  # exists only under archived_sessions) and assembles a thread split
+  # across them whole.
+  if [[ -d "$CODEX_HOME/sessions" || -d "$CODEX_HOME/archived_sessions" ]]; then
+    run_import "$step" "$step" "$CODEX_HOME" --format "$step"
+  else
+    skip "$step" "no $CODEX_HOME/sessions or archived_sessions"
+  fi
 done
 
 if wanted claude_code_history; then

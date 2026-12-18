@@ -168,9 +168,7 @@ def test_full_run_imports_every_source_and_writes_status(scratch, tmp_path):
     assert isinstance(status["duration_s"], int)
     names = [s["name"] for s in status["steps"]]
     assert names == [
-        "claude_code", "claude_code_full",
-        "codex/sessions", "codex/archived_sessions",
-        "codex_full/sessions", "codex_full/archived_sessions",
+        "claude_code", "claude_code_full", "codex", "codex_full",
         "claude_code_history", "copilot", "agy",
     ]
     for step in status["steps"]:
@@ -182,18 +180,22 @@ def test_full_run_imports_every_source_and_writes_status(scratch, tmp_path):
         assert f"-- {name}: ok in " in log
     assert not list(home.glob("llm-memex-backup.*"))  # temp dir removed
 
-    # A second run changes nothing and still succeeds.
+    # A second run changes nothing, reads no session file and succeeds.
     first_finished = status["finished_at"]
-    result = _run(home, _wrapper(tmp_path), BACKUP_STEPS="codex agy")
+    result = _run(home, _wrapper(tmp_path),
+                  BACKUP_STEPS="claude_code claude_code_full codex codex_full agy")
     assert result.returncode == 0
     log = (home / ".memex" / "backup-agents.log").read_text()
     assert log.count("===== backup run @ ") == 2
     second = log.split("===== backup run @ ")[2]
     assert second.count("Imported 0 conversation(s) (1 unchanged)") == 3
+    assert second.count("Imported 0 conversation(s) (2 unchanged)") == 2
+    assert second.count("1 unchanged source(s) skipped without parsing") == 3
+    assert second.count("2 unchanged source(s) skipped without parsing") == 2
     status = json.loads((home / ".memex" / "backup-status.json").read_text())
     assert status["finished_at"] >= first_finished
     assert [s["name"] for s in status["steps"]] == [
-        "codex/sessions", "codex/archived_sessions", "agy"]
+        "claude_code", "claude_code_full", "codex", "codex_full", "agy"]
 
 
 def _notify_spy(tmp_path):
@@ -276,7 +278,7 @@ def test_a_failed_step_does_not_stop_the_others_or_claim_success(scratch, tmp_pa
     result = _run(home, _wrapper(tmp_path, fail_format="codex"))
     assert result.returncode == 1
     log = (home / ".memex" / "backup-agents.log").read_text()
-    assert "-- codex/sessions: FAILED with exit 3" in log
+    assert "-- codex: FAILED with exit 3" in log
     assert "-- agy: ok in " in log  # later steps still ran
     assert _ids(home, "agy") == {"uuid-agy-1"}
     assert "ERROR: backup failed with exit 1" in log
@@ -292,7 +294,7 @@ def test_missing_optional_sources_are_skipped(scratch, tmp_path):
     assert result.returncode == 0
     status = json.loads((home / ".memex" / "backup-status.json").read_text())
     assert [(s["name"], s["status"]) for s in status["steps"]] == [
-        ("codex/sessions", "ok"), ("copilot", "skipped"), ("agy", "skipped")]
+        ("codex", "ok"), ("copilot", "skipped"), ("agy", "skipped")]
 
 
 def test_an_unconfigured_database_name_fails_loudly(scratch, tmp_path):

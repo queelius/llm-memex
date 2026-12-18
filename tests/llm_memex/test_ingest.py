@@ -842,3 +842,20 @@ class TestUtc:
         b = openai.import_path(str(f))[0]
         assert a.created_at == b.created_at == a.updated_at
         assert a.created_at.isoformat() == "2026-01-01T00:00:00+00:00"
+
+
+class TestCodexHome:
+    def test_a_codex_home_reads_only_its_two_session_trees(self, tmp_path):
+        from llm_memex.importers import codex
+
+        home = tmp_path / ".codex"
+        _codex_thread(home, "th-live")
+        archived = _codex_thread(home, "th-arch")
+        (home / "archived_sessions").mkdir()
+        archived.rename(home / "archived_sessions" / archived.name)
+        stray = _codex_thread(tmp_path / "elsewhere", "th-stray")
+        (home / "log").mkdir()
+        stray.rename(home / "log" / stray.name)  # a rollout outside the trees
+        assert codex.detect(str(home))
+        ids = sorted(c.id for c in codex.import_path(str(home)))
+        assert ids == ["th-arch", "th-live"]
