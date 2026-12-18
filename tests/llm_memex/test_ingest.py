@@ -589,6 +589,40 @@ class TestAuthoredDataSurvives:
             assert texts["sess-0-m0"] == "[REDACTED]"
             assert db.load_conversation("sess-0").title == "My title"
 
+    def test_a_redaction_from_before_the_mark_survives_a_changed_source(
+        self, projects, tmp_path
+    ):
+        """A redaction `run redact` made before content_edited_at existed has
+        no mark, only the original_content enrichment it always stored. A
+        re-import of a changed source must not bring the secret back."""
+        from llm_memex.models import text_block
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            original = db.load_conversation("sess-0").messages["sess-0-m0"].content
+            db.conn.execute(
+                "INSERT INTO enrichments (conversation_id,type,value,source,created_at) "
+                "VALUES ('sess-0','original_content',?,'redact','2026-06-01 09:00:00')",
+                (json.dumps({"message_id": "sess-0-m0", "content": original}),))
+            db.update_message_content("sess-0", "sess-0-m0", [text_block("[REDACTED]")])
+            db.conn.execute(  # as the code before the mark left it
+                "UPDATE messages SET metadata=json_remove(metadata, '$.content_edited_at') "
+                "WHERE conversation_id='sess-0' AND id='sess-0-m0'")
+            db.conn.commit()
+        _session(projects / "-w-proj" / "sess-0.jsonl", "sess-0", 1, start=4)
+        code, out, _ = _cli("import", projects, "--db", db_dir)
+        assert "Imported 1 conversation(s)" in out
+        with Database(str(db_dir)) as db:
+            msg = db.load_conversation("sess-0").messages["sess-0-m0"]
+            assert _texts(db, "sess-0")["sess-0-m0"] == "[REDACTED]"
+            assert msg.metadata["content_edited_at"] == "2026-06-01T09:00:00.000000Z"
+            fts = [r["text"] for r in db.conn.execute(
+                "SELECT text FROM messages_fts WHERE conversation_id='sess-0' "
+                "AND message_id='sess-0-m0'")]
+            assert fts == ["[REDACTED]"]
+            assert "sess-0-m5" in _texts(db, "sess-0")
+
     def test_readding_a_removed_tag_forgets_the_removal(self, projects, tmp_path):
         db_dir = tmp_path / "db"
         _cli("import", projects, "--db", db_dir)

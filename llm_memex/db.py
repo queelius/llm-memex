@@ -1504,15 +1504,39 @@ class Database:
         ).fetchone()
         if row is None:
             return None
-        authored = [
-            _row_message(r) for r in self.conn.execute(
-                "SELECT * FROM messages WHERE conversation_id=? AND ("
-                f"json_extract(metadata, '$.{ORIGIN_KEY}') = 'user' OR "
-                f"json_extract(metadata, '$.{EDITED_KEY}') IS NOT NULL) "
-                "ORDER BY created_at, rowid",
-                (conv_id,),
-            ).fetchall()
-        ]
+        # A redaction made before content_edited_at existed carries no mark,
+        # but `run redact` always stored the original beside it, as an
+        # original_content enrichment naming the message: those messages
+        # count as edited, and the next save writes the mark.
+        redacted: Dict[str, str] = {}
+        for r in self.conn.execute(
+            "SELECT value, created_at FROM enrichments "
+            "WHERE conversation_id=? AND type='original_content'", (conv_id,),
+        ):
+            try:
+                mid = json.loads(r["value"]).get("message_id")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(mid, str):
+                stamp = _utc_whole(r["created_at"])
+                redacted.setdefault(mid, utc_stamp(stamp) if stamp else utc_stamp())
+        marks = (
+            " OR id IN (SELECT json_extract(value, '$.message_id') FROM enrichments"
+            " WHERE conversation_id=? AND type='original_content' AND json_valid(value))"
+            if redacted else ""
+        )
+        authored = []
+        for r in self.conn.execute(
+            "SELECT * FROM messages WHERE conversation_id=? AND ("
+            f"json_extract(metadata, '$.{ORIGIN_KEY}') = 'user' OR "
+            f"json_extract(metadata, '$.{EDITED_KEY}') IS NOT NULL{marks}) "
+            "ORDER BY created_at, rowid",
+            (conv_id, conv_id) if redacted else (conv_id,),
+        ).fetchall():
+            msg = _row_message(r)
+            if msg.id in redacted and not msg.metadata.get(EDITED_KEY):
+                msg.metadata = {**msg.metadata, EDITED_KEY: redacted[msg.id]}
+            authored.append(msg)
         return OwnedState(
             title=row["title_user"],
             metadata=json.loads(row["metadata_user"]) if row["metadata_user"] else {},
