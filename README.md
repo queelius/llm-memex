@@ -136,7 +136,7 @@ re-importing or deleting conversations.
 
 ## Arkiv round trip
 
-An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download archive" button) keeps only the text of each message, as a linear chain. It has no tool calls, thinking, media, branches, flags or provenance. (The importer keeps branches when a record names its parent in `metadata.parent_id`.) To bring notes and new messages from a bundle back into a database that already holds those conversations, always merge:
+An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download archive" button) keeps only the text of each message, as a linear chain. It has no tool calls, thinking, media, branches, flags or provenance. (The importer keeps branches when a record names its parent in `metadata.parent_id`, but neither the exporter nor the viewer writes that field yet, so importing a bundle into a new database flattens each branched conversation. A merge leaves the messages a database already holds, and their parents, as they were.) To bring notes and new messages from a bundle back into a database that already holds those conversations, always merge:
 
 ```bash
 llm-memex import llm-memex-2026-12-17.jsonl.gz --merge

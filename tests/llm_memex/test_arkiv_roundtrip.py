@@ -331,6 +331,43 @@ class TestDetectRejects:
 
 # ── notes round-trip ───────────────────────────────────────────
 
+class TestBranchesInBundles:
+    """What a bundle does to a branched conversation, as README.md says: the
+    exporter writes no ``metadata.parent_id``, so importing into a new
+    database flattens the tree, while a merge leaves the messages a database
+    already holds, and their parents, as they were."""
+
+    @staticmethod
+    def _branched() -> Conversation:
+        t = datetime(2026, 4, 22, 9, 0, 0)
+        conv = Conversation(id="br", created_at=t, updated_at=t, title="B",
+                            source="openai")
+        conv.add_message(Message(id="r", role="user", content=[text_block("root")],
+                                 created_at=t))
+        for n, mid in enumerate(("a1", "a2"), start=1):
+            conv.add_message(Message(
+                id=mid, role="assistant", content=[text_block(f"answer {mid}")],
+                parent_id="r", created_at=t.replace(second=n)))
+        return conv
+
+    def test_new_database_flattens_a_merge_keeps_the_tree(self, tmp_path):
+        out = tmp_path / "bundle"
+        arkiv_export([self._branched()], str(out))
+        records = [json.loads(line) for line in
+                   (out / "conversations.jsonl").read_text().splitlines()]
+        assert records and all("parent_id" not in r["metadata"] for r in records)
+
+        (fresh,) = arkiv_import(str(out))
+        assert fresh.messages["a2"].parent_id == "a1"  # one chain in time order
+
+        with Database(str(tmp_path / "db")) as db:
+            db.save_conversation(self._branched())
+            assert db.merge_conversation(fresh)["added_messages"] == 0
+            kept = db.load_conversation("br")
+        assert {m: kept.messages[m].parent_id for m in ("r", "a1", "a2")} == {
+            "r": None, "a1": "r", "a2": "r"}
+
+
 class TestMergeMode:
     """--merge preserves existing conversation state and adds only new
     messages + tags. This is the round-trip mode for HTML-SPA annotations."""
