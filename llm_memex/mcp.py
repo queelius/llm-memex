@@ -249,8 +249,9 @@ def _hard_delete_enabled() -> bool:
 # --------------------------------------------------------------------------
 
 
-def _load_server_config() -> dict:
-    """The llm-memex config, resolved as the CLI does.
+def _resolve_server_config() -> tuple[dict, bool]:
+    """The llm-memex config, resolved as the CLI does, and whether it is the
+    fallback (no config was found). Logs nothing.
 
     1. MEMEX_CONFIG (if set and the file exists); 2. ~/.memex/config.yaml;
     3. MEMEX_DATABASE_PATH (single database); 4. ~/.memex/default.
@@ -261,26 +262,43 @@ def _load_server_config() -> dict:
         if default_yaml.exists():
             config_path = str(default_yaml)
     config = load_config(config_path)
-    if not config.get("databases"):
-        fallback = Path.home() / ".memex" / "default"
-        config["databases"] = {"default": {"path": str(fallback)}}
-        config["primary"] = "default"
-        log.warning(
-            "No llm-memex config found. Using fallback database at %s. "
-            "Set MEMEX_CONFIG or create ~/.memex/config.yaml to configure.",
-            fallback,
-        )
+    if config.get("databases"):
+        return config, False
+    config["databases"] = {"default": {"path": str(_fallback_path())}}
+    config["primary"] = "default"
+    return config, True
+
+
+def _fallback_path() -> Path:
+    return Path.home() / ".memex" / "default"
+
+
+def _warn_fallback() -> None:
+    log.warning(
+        "No llm-memex config found. Using fallback database at %s. "
+        "Set MEMEX_CONFIG or create ~/.memex/config.yaml to configure.",
+        _fallback_path(),
+    )
+
+
+def _load_server_config() -> dict:
+    """The llm-memex config (see _resolve_server_config); warns when it is
+    the fallback."""
+    config, fallback = _resolve_server_config()
+    if fallback:
+        _warn_fallback()
     return config
 
 
-def startup_refusal(config: dict) -> str | None:
+def startup_refusal(config: dict, *, fallback: bool = False) -> str | None:
     """Why ``llm-memex mcp`` must not start with *config*, as one line, or None.
 
     Decision D12: the MCP server never creates its store. The primary
     database (or, with no primary configured, at least one database) must
     already exist; an import creates it. A missing secondary database is not
     fatal: the server skips it and get_stats reports it. Paths in the line
-    are shell-quoted (D13).
+    are shell-quoted (D13). *fallback* says no config was found, so the
+    line also says that (the one line replaces the fallback warning).
     """
     databases = config.get("databases") or {}
     try:
@@ -300,6 +318,10 @@ def startup_refusal(config: dict) -> str | None:
     path = paths[candidates[0]]
     which = (f"the primary database {primary!r} does not exist"
              if primary is not None else "no configured database exists")
+    if fallback:
+        which = ("no llm-memex config was found (set MEMEX_CONFIG or create "
+                 f"~/.memex/config.yaml), and the fallback database {primary!r} "
+                 "does not exist")
     return (f"llm-memex mcp: {which}: no {shlex.quote(str(store_file(path)))}. "
             f"Create it first with: llm-memex import <source> --db {shlex.quote(path)}")
 
@@ -1412,11 +1434,15 @@ def main():
     """Entry point for `llm-memex mcp`.
 
     Refuses to start, before speaking MCP, when the primary database does
-    not exist (D12): one line on stderr and exit status 1.
+    not exist (D12): one line on stderr and exit status 1. With no config
+    that line says so; the fallback warning is logged only when the server
+    does start.
     """
-    config = _load_server_config()
-    refusal = startup_refusal(config)
+    config, fallback = _resolve_server_config()
+    refusal = startup_refusal(config, fallback=fallback)
     if refusal is not None:
         print(refusal, file=sys.stderr)
         sys.exit(1)
+    if fallback:
+        _warn_fallback()
     create_server(config=config).run()

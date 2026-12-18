@@ -62,7 +62,7 @@ llm-memex export ./archive --format longecho --owner "Your Name"   # resilient a
 llm-memex mcp
 ```
 
-The server never creates a database. If the primary one does not exist yet, `llm-memex mcp` prints one line naming it and the import that creates it, and exits with status 1; import something first.
+The server never creates a database. If the primary one does not exist yet, `llm-memex mcp` prints one line naming it and the import that creates it, and exits with status 1; import something first. With no config at all, that line also says no config was found and names the fallback, `~/.memex/default`.
 
 **Scripts:**
 ```bash

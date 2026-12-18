@@ -9,6 +9,8 @@ import json
 import os
 import shlex
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
@@ -1380,8 +1382,45 @@ class TestStoreNeverCreated:
         assert exc.value.code == 1
         err = capsys.readouterr().err
         default = Path(os.environ["HOME"]) / ".memex" / "default"
+        assert err.count("\n") == 1  # one line, which also says no config was found
+        assert "no llm-memex config was found" in err and "'default'" in err
         assert str(default / "conversations.db") in err and "llm-memex import <source>" in err
         assert not default.exists()
+
+    def test_no_config_refusal_is_one_line_in_a_real_process(self, tmp_path):
+        """D12 as a user sees it: a real `llm-memex mcp` with no config and an
+        empty HOME prints exactly one stderr line (not the fallback warning
+        and then the refusal), nothing on stdout, and creates nothing."""
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("MEMEX_CONFIG", "MEMEX_DATABASE_PATH")}
+        env["HOME"] = str(tmp_path)
+        proc = subprocess.run(
+            [sys.executable, "-m", "llm_memex", "mcp"], env=env,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 1 and proc.stdout == ""
+        assert proc.stderr.count("\n") == 1, proc.stderr
+        assert proc.stderr.startswith("llm-memex mcp: no llm-memex config was found")
+        assert "Create it first with: llm-memex import <source> --db " in proc.stderr
+        assert list(tmp_path.iterdir()) == []
+
+    def test_fallback_warning_is_logged_when_the_server_starts(
+            self, monkeypatch, caplog):
+        """With no config but an existing fallback database the server starts,
+        and only then is the fallback warning logged."""
+        from llm_memex import mcp as mcp_module
+
+        Database(str(Path(os.environ["HOME"]) / ".memex" / "default")).close()
+        started = []
+
+        class _Server:
+            def run(self):
+                started.append(True)
+
+        monkeypatch.setattr(mcp_module, "create_server", lambda config: _Server())
+        with caplog.at_level("WARNING", logger="llm_memex.mcp"):
+            mcp_module.main()
+        assert started == [True]
+        assert "No llm-memex config found" in caplog.text
 
     def test_no_primary_needs_one_existing_database(self, tmp_path, monkeypatch, capsys):
         from llm_memex.mcp import startup_refusal
