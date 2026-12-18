@@ -1,0 +1,460 @@
+"""Import policy: how an importer's read becomes stored conversations.
+
+The CLI (``llm-memex import``) reads a source with an importer and hands the
+conversations to :func:`save_conversations`. Everything that decides what a
+re-import may change lives here, not in the CLI: the unchanged checks, the
+fold of a stored copy into a shorter or truncated read
+(:func:`keep_missing_messages`), the parent rules, the arkiv note side
+channels and the refusal of lossy overwrites.
+"""
+from __future__ import annotations
+
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional, Tuple
+
+
+class ImportRefused(Exception):
+    """An import that would replace stored conversations with a lossy copy."""
+
+
+def take_arkiv_notes(conv):
+    """Pop the arkiv importer's note side channels off *conv*; return note rows.
+
+    The arkiv importer carries message notes on
+    ``msg.metadata["_arkiv_notes"]`` and conversation notes on
+    ``conv.metadata["_arkiv_conversation_notes"]``. Both are popped here,
+    before any save or merge, so they never reach the stored metadata JSON
+    (where a note's text would outlive its deletion from ``notes`` and
+    travel in a ``--no-notes`` export). The returned rows go to
+    ``Database.merge_notes`` once the conversation is stored.
+    """
+    notes = []
+    for msg in conv.messages.values():
+        arkiv_notes = msg.metadata.pop("_arkiv_notes", None) if msg.metadata else None
+        for n in arkiv_notes or []:
+            if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
+                continue
+            notes.append({
+                "id": n["id"],
+                "conversation_id": conv.id,
+                "message_id": msg.id,
+                "target_kind": "message",
+                "text": n["text"],
+            })
+    # Conversation-level notes (no message_id). merge_notes defaults
+    # target_kind="conversation" when message_id is absent.
+    conv_notes = (
+        conv.metadata.pop("_arkiv_conversation_notes", None) if conv.metadata else None
+    )
+    for n in conv_notes or []:
+        if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
+            continue
+        notes.append({
+            "id": n["id"],
+            "conversation_id": conv.id,
+            "text": n["text"],
+        })
+    return notes
+
+
+def materialize_arkiv_notes(conv, db):
+    """Pop *conv*'s arkiv note side channels and INSERT OR IGNORE them into
+    the notes table (idempotent on re-imports). The conversation must
+    already be stored."""
+    notes = take_arkiv_notes(conv)
+    if notes:
+        db.merge_notes(notes)
+
+
+def _dt_utc_naive(dt: datetime | None) -> datetime | None:
+    """Normalize a datetime to naive UTC so loaded (naive) and imported
+    (aware) timestamps can be compared without TypeError."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _dt_sec(dt: datetime | None) -> str | None:
+    """Second-resolution UTC timestamp string matching db._fmt_dt."""
+    norm = _dt_utc_naive(dt)
+    return norm.strftime("%Y-%m-%d %H:%M:%S") if norm is not None else None
+
+
+def _is_truncated_message(msg) -> bool:
+    """True when a message was produced from a truncated transcript record."""
+    meta = msg.metadata or {}
+    return bool(meta.get("truncated_fields") or meta.get("is_truncated"))
+
+
+def _keep_existing_content(old, new):
+    """True when the stored message should keep its content: its media was
+    already copied in, the new read is a truncated version of an untruncated
+    stored message, or the new read has nothing readable to replace it."""
+    if any(b.get("type") == "media" and str(b.get("url", "")).startswith("assets/")
+           for b in old.content):
+        return True
+    if _is_truncated_message(new) and not _is_truncated_message(old):
+        return True
+    return not any(b.get("type") != "text" or (b.get("text") or "").strip()
+                   for b in new.content)
+
+
+def _is_subsequence(short, long) -> bool:
+    """True when every item of *short* appears in *long*, in order."""
+    it = iter(long)
+    return all(any(item == other for other in it) for item in short)
+
+
+def keep_parts_of_gone_sources(conv, db, unreadable) -> int:
+    """Keep stored content blocks whose side source is gone (llm-A-B3).
+
+    *unreadable* maps message id to the number of parts the importer could
+    not read because their source no longer exists (Claude Code's
+    ``paste-cache`` files, which it cleans). For each such message already
+    stored, the stored blocks are kept when they are the incoming blocks
+    plus at most that many more, in order: exactly the parts that went
+    missing, never "whichever copy has more blocks". Returns how many
+    messages kept stored content.
+    """
+    kept = 0
+    for msg_id, gone in (unreadable or {}).items():
+        new = conv.messages.get(msg_id)
+        if new is None or not isinstance(gone, int) or gone <= 0:
+            continue
+        stored = db.get_message_content(conv.id, msg_id)
+        if stored is None:
+            continue
+        extra = len(stored) - len(new.content)
+        if 0 < extra <= gone and _is_subsequence(new.content, stored):
+            new.content = stored
+            kept += 1
+    return kept
+
+
+def keep_stored_parent(old, new, incoming) -> bool:
+    """Whether a re-read message keeps its stored parent (llm-A-B6).
+
+    The incoming parent wins when both it and the stored parent are messages
+    of the incoming read: that is the importer's current reading of the tree,
+    and an importer fix that corrects structure must reach the store. The
+    stored parent stays when the incoming read cannot speak for it: the
+    incoming parent is None or absent from the read (a truncated or shorter
+    snapshot), or the stored parent is a message the source no longer
+    delivers (an export that re-links the tree around nodes it omits, as
+    ChatGPT's ``openai-export/2`` does), so the tree around preserved
+    messages stays whole.
+    """
+    if new.parent_id == old.parent_id:
+        return True
+    if new.parent_id is None or new.parent_id not in incoming:
+        return True
+    return old.parent_id is not None and old.parent_id not in incoming
+
+
+def undo_parent_cycles(messages, retaken) -> None:
+    """Revert incoming parents that would close a cycle with stored ones.
+
+    *retaken* maps message id to its stored parent for every message whose
+    parent was taken from the incoming read; reverted entries are popped.
+    Mixing two readings of a tree can close a loop that neither had. On
+    each loop, the incoming parents are reverted to the stored ones, which
+    formed a tree; an incoming parent that only leads into a loop is kept.
+
+    Linear in the number of messages when there is no loop: a walk stops at
+    any message an earlier walk already settled, so a chain whose every
+    parent moved (an importer fix) costs one pass, not one walk to the root
+    per message.
+    """
+    if not retaken:
+        return
+    settled = set()  # messages known to reach a root, or an unfixable loop
+    for start in list(retaken):
+        path, index = [], {}
+        current = start
+        while current is not None and current not in settled:
+            msg = messages.get(current)
+            if msg is None:  # parent outside the conversation: a root
+                break
+            if current in index:  # the walk ran into a loop
+                loop = path[index[current]:]
+                undo = [loop_id for loop_id in loop if loop_id in retaken]
+                if not undo:  # a loop in one reading alone: not ours to fix
+                    break
+                for loop_id in undo:
+                    messages[loop_id].parent_id = retaken.pop(loop_id)
+                del path[index[current]:]
+                for loop_id in loop:
+                    del index[loop_id]
+                continue  # walk on from the loop's entry, reverted parents
+            index[current] = len(path)
+            path.append(current)
+            current = msg.parent_id
+        settled.update(path)
+
+
+def keep_missing_messages(conv, db) -> bool:
+    """Fold the stored copy of *conv* into it, for a source that may omit what
+    an earlier export held or re-deliver a shorter/truncated snapshot.
+
+    Stored messages the source no longer has stay, stored messages keep their
+    parents where the incoming read cannot speak for them (see
+    :func:`keep_stored_parent`), so the tree around preserved messages stays
+    whole while an importer fix can still correct the tree, untruncated
+    stored messages are not downgraded by truncated copies, and conversation
+    timestamps never shrink past the preserved messages.
+
+    Returns True when *conv* was a strict subset or truncated downgrade of the
+    stored copy (no messages added or changed, and at least one stored message
+    was preserved or protected from truncation).
+    """
+    existing = db.load_conversation(conv.id)
+    if existing is None:
+        return False
+    incoming = conv.messages
+    conv.messages, conv.root_ids, conv._children = {}, [], {}
+    missing_from_incoming = 0
+    kept_richer_existing = 0
+    added_or_changed = 0
+    retaken = {}  # message id -> stored parent, where the incoming parent won
+    merged = {}
+    for msg_id, old in existing.messages.items():
+        new = incoming.get(msg_id)
+        if new is None:
+            missing_from_incoming += 1
+            merged[msg_id] = old
+            continue
+        if keep_stored_parent(old, new, incoming):
+            new.parent_id = old.parent_id
+        else:
+            retaken[msg_id] = old.parent_id
+        if _keep_existing_content(old, new):
+            new.content = old.content
+            if _is_truncated_message(new) and not _is_truncated_message(old):
+                new.metadata = dict(old.metadata)
+                kept_richer_existing += 1
+        merged[msg_id] = new
+    for msg_id, new in incoming.items():
+        if msg_id not in existing.messages:
+            added_or_changed += 1
+            merged[msg_id] = new
+    undo_parent_cycles(merged, retaken)
+    for msg_id, msg in merged.items():
+        old = existing.messages.get(msg_id)
+        if old is not None and msg is not old and (
+            msg.role != old.role
+            or msg.parent_id != old.parent_id
+            or msg.content != old.content
+            or msg.model != old.model
+            or msg.metadata != old.metadata
+            or _dt_sec(msg.created_at) != _dt_sec(old.created_at)
+        ):
+            added_or_changed += 1
+        conv.add_message(msg)
+    old_upd, new_upd = _dt_utc_naive(existing.updated_at), _dt_utc_naive(conv.updated_at)
+    if old_upd is not None and (new_upd is None or old_upd > new_upd):
+        conv.updated_at = existing.updated_at
+    old_cre, new_cre = _dt_utc_naive(existing.created_at), _dt_utc_naive(conv.created_at)
+    if old_cre is not None and (new_cre is None or old_cre < new_cre):
+        conv.created_at = existing.created_at
+    return (missing_from_incoming > 0 or kept_richer_existing > 0) and added_or_changed == 0
+
+
+def link_existing_parent(conv, db) -> None:
+    """Link *conv* to its parent conversation when that parent already exists
+    in *db* (e.g. a single-file child import after its parent was archived)."""
+    meta_parent = (
+        conv.metadata.get("parent_conversation_id")
+        or conv.metadata.get("parent_thread_id")
+    )
+    if not isinstance(meta_parent, str) or not meta_parent or meta_parent == conv.id:
+        return
+    exists = db.conn.execute(
+        "SELECT 1 FROM conversations WHERE id=?", (meta_parent,)
+    ).fetchone()
+    if exists is not None:
+        conv.parent_conversation_id = meta_parent
+
+
+def refuse_lossy_overwrite(convs, db, importer, *, merge=False,
+                           force=False) -> None:
+    """Raise ImportRefused when a lossy source would replace stored data.
+
+    An importer module that sets ``REPLACES_EXISTING = False`` reads a lossy
+    copy (the arkiv importer: text only, one linear chain, no tool calls,
+    media or provenance). Without --merge or --force it may add new
+    conversations but never replace stored ones, so the whole import is
+    refused before anything is written.
+    """
+    if importer is None or getattr(importer, "REPLACES_EXISTING", True):
+        return
+    if merge or force:
+        return
+    existing = db.existing_conversation_ids([c.id for c in convs])
+    if not existing:
+        return
+    name = getattr(importer, "__name__", "this").rsplit(".", 1)[-1]
+    raise ImportRefused(
+        f"{len(existing)} of {len(convs)} conversation(s) in this {name} "
+        f"import already exist in {db.db_path}. The {name} format is a lossy "
+        f"copy (text only: no branches, tool calls, media or provenance), so "
+        f"importing it would replace the stored conversations. Use --merge "
+        f"to add only new conversations, messages, tags and notes, or "
+        f"--force to replace them anyway."
+    )
+
+
+def save_conversations(convs, db, *, source_dir: Path,
+                       asset_dir: Optional[Path], force: bool = False,
+                       merge: bool = False, copy_assets: bool = True,
+                       importer=None) -> Tuple[int, int]:
+    """Save imported conversations to *db*. Returns (imported, unchanged).
+
+    *source_dir* is the base for asset resolution; *asset_dir* is where
+    media is copied (``<database dir>/assets``). *importer* is the importer
+    module that produced *convs*, when known (see
+    :func:`refuse_lossy_overwrite`).
+
+    Behavior modes:
+      - default:  upsert each changed conversation (``save_conversation``:
+                  the row is updated in place, messages, FTS rows and
+                  provenance are rewritten from the source; notes, tags,
+                  user flags and enrichments survive). Conversations whose
+                  timestamps, message count, importer revision and source
+                  hash all match the stored copy are skipped as unchanged.
+                  An importer with ``REPLACES_EXISTING = False`` (arkiv) is
+                  refused when any of its conversations already exist.
+      - force:    bypass the unchanged check and the arkiv refusal.
+      - merge:    for each conversation, keep existing DB state and only
+                  INSERT OR IGNORE new messages + tags. Preserves
+                  enrichments and provenance. This is the round-trip mode
+                  for merging SPA-added annotations back into the primary DB.
+    In every mode, notes carried by an arkiv bundle are taken off the
+    conversation before it is saved and written to ``notes`` after.
+    """
+    from llm_memex.assets import resolve_source_assets, copy_assets as _copy
+
+    convs = list(convs)
+    refuse_lossy_overwrite(convs, db, importer, merge=merge, force=force)
+    imported = 0
+    unchanged = 0
+    for conv in convs:
+        # Before any save: arkiv notes must never be serialized into the
+        # stored metadata JSON (llm-A-M1, llm-B-M1).
+        pending_notes = take_arkiv_notes(conv)
+        if merge:
+            # Merge mode: preserve existing state, add only new messages and
+            # tags.
+            #
+            # Pop _provenance BEFORE merge so a newly created conversation
+            # (merge falls through to save_conversation) does not serialize
+            # the internal provenance dict into the metadata JSON. Platform
+            # importers (claude_code_full/openai/anthropic) set _provenance
+            # and may carry media; the documented arkiv round-trip sets
+            # neither, so the asset pipeline + provenance write only run when
+            # provenance is present. Without this, --merge with a platform
+            # importer silently lost provenance and left media as absolute
+            # paths / base64.
+            prov = conv.metadata.pop("_provenance", None)
+            if prov and copy_assets and prov.get("copy_assets", True):
+                resolve_source_assets(conv, source_dir, prov.get("source_type", ""))
+                _copy(conv, asset_dir)
+            if conv.parent_conversation_id is None:
+                link_existing_parent(conv, db)
+            stats = db.merge_conversation(conv)
+            if prov and stats["created_conversation"]:
+                db.save_provenance(
+                    conv.id,
+                    source_type=prov.get("source_type", "unknown"),
+                    source_file=prov.get("source_file"),
+                    source_id=prov.get("source_id"),
+                    source_hash=prov.get("source_hash"),
+                    importer_version=prov.get("importer_version"),
+                    source_format=prov.get("source_format"),
+                )
+            if stats["created_conversation"] or stats["added_messages"] or stats["added_tags"]:
+                imported += 1
+            else:
+                unchanged += 1
+            if pending_notes:
+                db.merge_notes(pending_notes)
+            continue
+
+        # Skip-if-unchanged check (bypass with force). With provenance, a
+        # row read by an older importer revision or a different source_hash
+        # counts as changed.
+        prov = conv.metadata.pop("_provenance", None)
+        preserved_superset = False
+        if prov and prov.get("keep_missing_messages"):
+            preserved_superset = keep_missing_messages(conv, db)
+        prov_check = (
+            {"source_type": prov.get("source_type", "unknown"),
+             "importer_version": prov.get("importer_version"),
+             "source_hash": prov.get("source_hash")}
+            if prov else {}
+        )
+        if not force and (
+            db.conversation_unchanged(
+                conv.id, conv.updated_at, conv.message_count, **prov_check
+            )
+            or (
+                preserved_superset
+                and db.conversation_unchanged(
+                    conv.id, conv.updated_at, conv.message_count,
+                    source_type=prov_check.get("source_type"),
+                    importer_version=prov_check.get("importer_version"),
+                )
+            )
+        ):
+            unchanged += 1
+            if pending_notes:
+                db.merge_notes(pending_notes)
+            continue
+
+        if prov and prov.get("unreadable_parts"):
+            keep_parts_of_gone_sources(conv, db, prov["unreadable_parts"])
+        if copy_assets and (not prov or prov.get("copy_assets", True)):
+            source_type = prov.get("source_type", "") if prov else ""
+            resolve_source_assets(conv, source_dir, source_type)
+            _copy(conv, asset_dir)
+        if conv.parent_conversation_id is None:
+            link_existing_parent(conv, db)
+        # save_conversation does a full replace of the conversation's child
+        # rows (it DELETEs enrichments). Enrichments are derived OR
+        # user-authored (summary/topic/importance/excerpt set via
+        # update_conversations), and the importer never carries them, so a
+        # routine re-import of an active conversation would silently wipe
+        # them. Capture them before the replace and re-insert after, exactly
+        # as provenance is re-written below.
+        existing_enrichments = db.get_enrichments(conv.id)
+        db.save_conversation(conv)
+        if existing_enrichments:
+            db.save_enrichments(conv.id, existing_enrichments)
+        if prov:
+            db.save_provenance(
+                conv.id,
+                source_type=prov.get("source_type", "unknown"),
+                source_file=prov.get("source_file"),
+                source_id=prov.get("source_id"),
+                source_hash=prov.get("source_hash"),
+                importer_version=prov.get("importer_version"),
+                source_format=prov.get("source_format"),
+            )
+        if pending_notes:
+            db.merge_notes(pending_notes)
+        imported += 1
+
+        # Progress to stderr (every 50 conversations)
+        if len(convs) > 10 and (imported + unchanged) % 50 == 0:
+            print(f"\rImporting: {imported + unchanged}/{len(convs)} "
+                  f"conversations ({imported} imported, {unchanged} unchanged)...",
+                  end="", file=sys.stderr, flush=True)
+
+    # Clear progress line
+    if len(convs) > 10 and (imported + unchanged) > 0:
+        print("\r" + " " * 79 + "\r", end="", file=sys.stderr, flush=True)
+
+    return (imported, unchanged)
