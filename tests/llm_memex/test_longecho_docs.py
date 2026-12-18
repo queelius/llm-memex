@@ -23,7 +23,7 @@ from llm_memex.exporters._longecho_docs import (
     summarize,
     write_sha256sums,
 )
-from llm_memex.exporters._snapshot import strip_fts5_and_vacuum
+from llm_memex.exporters._snapshot import take_snapshot
 from llm_memex.models import Conversation, Message, text_block
 
 
@@ -92,9 +92,15 @@ def test_summarize_empty_database(tmp_path):
     }
 
 
+def _published(tmp_path):
+    """A published projection of the seed database (journal_mode=DELETE)."""
+    snap = tmp_path / "published.db"
+    take_snapshot(_seed_db(tmp_path), snap, include_notes=True, include_archived=False)
+    return snap
+
+
 def test_summarize_does_not_switch_to_wal(tmp_path):
-    db_path = _seed_db(tmp_path)
-    strip_fts5_and_vacuum(db_path)  # leaves journal_mode=DELETE
+    db_path = _published(tmp_path)
     summarize(db_path)
     with sqlite3.connect(db_path) as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
@@ -179,8 +185,7 @@ def test_readme_left_out_reflects_options():
 
 
 def test_readme_queries_run(tmp_path):
-    db_path = _seed_db(tmp_path)
-    strip_fts5_and_vacuum(db_path)
+    db_path = _published(tmp_path)
     assert len(README_QUERIES) == 2
     rendered = render_root_readme(_summary())
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:

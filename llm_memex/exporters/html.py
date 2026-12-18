@@ -6,11 +6,11 @@ import sqlite3
 from pathlib import Path
 from typing import List
 
-from llm_memex.db import Database
 from llm_memex.exporters._snapshot import (
     check_destination,
     copy_retained_assets,
     gzip_file,
+    publication_schema,
     report_left_out,
     take_snapshot,
 )
@@ -88,8 +88,9 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> int:
     Emitted files:
     - ``index.html``                     the single-page application
     - ``sql-wasm.js``, ``sql-wasm.wasm`` vendored sql.js (no CDN dependency)
-    - ``conversations.db.gz``            gzipped copy of the source database
-      with FTS5 stripped (if ``db_path`` provided). The SPA fetches this
+    - ``conversations.db.gz``            gzipped published projection of the
+      source database (if ``db_path`` provided; see
+      ``_snapshot.take_snapshot``). The SPA fetches this
       transparently and decompresses via ``DecompressionStream('gzip')``
       — no library dependency on the reader side.
     - ``assets/``                        media referenced by retained messages
@@ -117,6 +118,9 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> int:
         include_sensitive : bool, optional
             Keep conversations and messages marked sensitive (default False).
             How many were left out is printed to stderr.
+        include_host_paths : bool, optional
+            Keep provenance source paths and the stored metadata (cwd,
+            workspace URIs, ...) in the database (default False).
     """
     out_dir = Path(path)
     db_path = kwargs.get("db_path")
@@ -143,15 +147,24 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> int:
     include_archived = kwargs.get("include_archived", False)
     # Same for conversations (and messages) the user marked sensitive.
     include_sensitive = kwargs.get("include_sensitive", False)
+    # And for paths and workspace details from the owner's machine.
+    include_host_paths = kwargs.get("include_host_paths", False)
 
-    # Extract schema DDL from the database if available
+    # Build the published database first: the librarian's schema text
+    # describes it, never the source (which may hold other tables).
     schema_ddl = ""
+    count = 0
     if has_db:
-        try:
-            with Database(str(Path(db_path).parent), readonly=True) as db:
-                schema_ddl = db.get_schema()
-        except Exception:
-            pass
+        dest_db = out_dir / "conversations.db"
+        report = take_snapshot(
+            Path(db_path), dest_db, include_notes=include_notes,
+            include_archived=include_archived, include_sensitive=include_sensitive,
+            include_host_paths=include_host_paths,
+        )
+        report_left_out(report)
+        schema_ddl = publication_schema(dest_db)
+        with contextlib.closing(sqlite3.connect(dest_db)) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
 
     # Write index.html (utf-8 explicit: the template contains non-ASCII, so a
     # non-UTF-8 default locale would otherwise raise UnicodeEncodeError).
@@ -165,16 +178,8 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> int:
         if src.exists():
             shutil.copy2(src, out_dir / filename)
 
-    # Copy DB (stripping FTS5 shadow tables), optionally gzip, and copy assets
+    # Copy the media the published messages reference, then gzip the DB.
     if has_db:
-        dest_db = out_dir / "conversations.db"
-        report = take_snapshot(
-            Path(db_path), dest_db, include_notes=include_notes,
-            include_archived=include_archived, include_sensitive=include_sensitive,
-        )
-        report_left_out(report)
-        with contextlib.closing(sqlite3.connect(dest_db)) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
         copy_retained_assets(dest_db, Path(db_path).parent / "assets", out_dir / "assets")
         if compress_db:
             gzip_file(dest_db, out_dir / "conversations.db.gz")
@@ -182,5 +187,4 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> int:
             # The browser tries gzip first; an older bundle must not mask the
             # new snapshot or keep excluded data available beside it.
             (out_dir / "conversations.db.gz").unlink(missing_ok=True)
-        return count
-    return 0
+    return count
