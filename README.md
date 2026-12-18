@@ -171,7 +171,7 @@ llm-memex export ./public --format html              # includes notes
 llm-memex export ./public --format html --no-notes   # strips notes
 ```
 
-A `--no-notes` bundle keeps an empty notes table, so its readers can still add notes. In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB or the arkiv archive.
+A `--no-notes` bundle keeps an empty notes table, so its readers can still add notes. In the HTML SPA, click the pencil icon on any message or conversation header to add a note inline. Notes persist in the browser's sql.js copy and are included when you download the DB or the arkiv archive. Deleting a note in the viewer archives it rather than dropping the row, and the arkiv download carries every note field, including `updated_at` and, for a deleted note, `archived_at`, so edits and deletions made in a copy can be told apart from the original.
 
 ## Multi-Database Config
 

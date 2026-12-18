@@ -16,6 +16,10 @@ contract asks of a record kind on top of it, without changing ``db.py``:
   it), so the column never holds two forms.
 - **Tombstones.** A hard delete writes ``(uri, kind, deleted_at)`` into a
   ``tombstones`` table, created on first use.
+- **Round trip.** Exports carry every note field (:func:`export_payload`;
+  the HTML viewer's download emits the same keys), and :func:`merge_notes`
+  merges them back by id, last writer wins on ``updated_at``. A deletion
+  made elsewhere arrives as ``archived_at``; a merge never restores.
 
 Notes keep their storage shape: one target per note (a conversation, or one
 message of it). As a URI, a message target is the conversation URI with a
@@ -335,3 +339,238 @@ def count(database: Database, *, include_archived: bool = False,
     return database.execute_sql(
         f"SELECT COUNT(*) AS n FROM notes WHERE {where}", tuple(params)
     )[0]["n"]
+
+
+# ---------------------------------------------------------------- round trip
+#
+# A note travels in an arkiv record (the Python exporter, the HTML viewer's
+# "download arkiv") with every field it has, and comes back through
+# ``merge_notes``. Both builders emit the same keys in the same order.
+
+EXPORT_FIELDS = (
+    "id", "text", "kind", "created_at", "updated_at", "anchor_start",
+    "anchor_end", "anchor_hash", "parent_note_id", "archived_at",
+)
+
+
+def export_payload(row: Dict[str, Any]) -> Dict[str, Any]:
+    """A note as an arkiv record carries it: each of ``EXPORT_FIELDS`` that
+    has a value (an absent key means NULL)."""
+    return {k: row[k] for k in EXPORT_FIELDS if row.get(k) is not None}
+
+
+def rows_for_export(
+    database: Database, conversation_id: str, *, include_archived: bool,
+) -> List[Dict[str, Any]]:
+    """Every note on one conversation, in (created_at, rowid) order."""
+    archived = ""
+    if not include_archived and has_archived_column(database):
+        archived = " AND archived_at IS NULL"
+    return database.execute_sql(
+        f"SELECT {_select_columns(database)} FROM notes WHERE conversation_id = ?"
+        f"{archived} ORDER BY created_at, rowid",
+        (conversation_id,),
+    )
+
+
+def _instant(value: Any, *, whole_seconds: bool = True) -> Optional[datetime]:
+    """A stored or incoming time as an aware UTC instant.
+
+    Naive values are the legacy column form (local time); ``Z`` and offsets
+    are honored. None when absent or unreadable. Whole seconds by default,
+    because the legacy form has no fraction: a time must compare equal to
+    itself after a store and a re-export.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if text[-1:] in ("Z", "z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    dt = dt.astimezone(timezone.utc)
+    return dt.replace(microsecond=0) if whole_seconds else dt
+
+
+def _legacy(instant: datetime) -> str:
+    """An instant in the legacy column form (local time, whole seconds)."""
+    return _fmt_dt(instant.astimezone().replace(tzinfo=None))
+
+
+def _c17(instant: datetime) -> str:
+    return instant.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parents_first(notes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order *notes* so a reply follows its parent when both are present
+    (otherwise input order; a repeated id is kept, in place)."""
+    first_by_id: Dict[str, Dict[str, Any]] = {}
+    for note in notes:
+        first_by_id.setdefault(note["id"], note)
+    placed: set = set()
+    ordered: List[Dict[str, Any]] = []
+
+    def visit(note: Dict[str, Any], path: set) -> None:
+        if id(note) in placed or id(note) in path:
+            return
+        parent = first_by_id.get(note.get("parent_note_id"))
+        if parent is not None:
+            visit(parent, path | {id(note)})
+        placed.add(id(note))
+        ordered.append(note)
+
+    for note in notes:
+        visit(note, set())
+    return ordered
+
+
+def merge_notes(database: Database, notes: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Merge incoming notes (from an arkiv import) by id, last writer wins.
+
+    Each note needs ``id``, ``conversation_id`` and non-empty ``text``; the
+    other ``EXPORT_FIELDS`` plus ``message_id`` and ``target_kind`` are
+    optional. Rules:
+
+    - A new id is inserted with every field it brings (times stored in the
+      column's legacy form, ``archived_at`` in the C17 form). Its target
+      conversation must exist. A reply whose parent is in neither the batch
+      nor the database is kept as a top-level note (``detached``).
+    - A known id changes only when the incoming ``updated_at`` is later than
+      the stored one (whole seconds): text, kind and the anchor fields it
+      carries are taken, and ``updated_at`` moves forward. Identity fields
+      (target, parent, ``created_at``) never change.
+    - An incoming ``archived_at`` archives a known note when it wins; nothing
+      here ever restores an archived note (restore is an explicit edit), so
+      an older bundle cannot bring back what was deleted.
+
+    Returns counts: added, updated, archived, unchanged, skipped, detached.
+    """
+    counts = {"added": 0, "updated": 0, "archived": 0, "unchanged": 0,
+              "skipped": 0, "detached": 0}
+    valid = []
+    for note in notes or []:
+        if (isinstance(note, dict) and isinstance(note.get("id"), str) and note["id"]
+                and isinstance(note.get("conversation_id"), str)
+                and isinstance(note.get("text"), str) and note["text"]):
+            valid.append(note)
+        else:
+            counts["skipped"] += 1
+    if not valid:
+        return counts
+    if any(n.get("archived_at") for n in valid):
+        has_archived = ensure_archived_column(database)
+    else:
+        has_archived = has_archived_column(database)
+    conn = database.conn
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    try:
+        for note in _parents_first(valid):
+            _merge_one(conn, database, note, has_archived, now, counts)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return counts
+
+
+def _merge_one(conn, database, note, has_archived, now, counts) -> None:
+    nid = note["id"]
+    row = conn.execute(
+        f"SELECT {_select_columns(database)} FROM notes WHERE id = ?", (nid,)
+    ).fetchone()
+    incoming_updated = _instant(note.get("updated_at"))
+    incoming_archived = (
+        _instant(note.get("archived_at"), whole_seconds=False) if has_archived else None
+    )
+    kind = note.get("kind") if isinstance(note.get("kind"), str) and note["kind"] else None
+
+    if row is None:
+        cid = note["conversation_id"]
+        if conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:
+            counts["skipped"] += 1
+            return
+        message_id = note.get("message_id") if isinstance(note.get("message_id"), str) else None
+        target_kind = note.get("target_kind")
+        if target_kind not in ("message", "conversation"):
+            target_kind = "message" if message_id else "conversation"
+        parent = note.get("parent_note_id") if isinstance(note.get("parent_note_id"), str) else None
+        if parent and conn.execute("SELECT 1 FROM notes WHERE id = ?", (parent,)).fetchone() is None:
+            parent = None
+            counts["detached"] += 1
+        created = _instant(note.get("created_at")) or incoming_updated or now
+        updated = incoming_updated or created
+        columns = ["id", "target_kind", "conversation_id", "message_id", "text",
+                   "created_at", "updated_at", "kind", "anchor_start", "anchor_end",
+                   "anchor_hash", "parent_note_id"]
+        values = [nid, target_kind, cid, message_id, note["text"], _legacy(created),
+                  _legacy(updated), kind or "freeform", _int_or_none(note.get("anchor_start")),
+                  _int_or_none(note.get("anchor_end")),
+                  note.get("anchor_hash") if isinstance(note.get("anchor_hash"), str) else None,
+                  parent]
+        if has_archived:
+            columns.append("archived_at")
+            values.append(_c17(incoming_archived) if incoming_archived else None)
+        conn.execute(
+            f"INSERT INTO notes ({', '.join(columns)}) VALUES ({', '.join('?' * len(values))})",
+            values,
+        )
+        _reindex(conn, nid, cid, message_id, note["text"])
+        counts["added"] += 1
+        return
+
+    stored_updated = _instant(row["updated_at"])
+    if incoming_updated is None or (stored_updated is not None
+                                    and incoming_updated <= stored_updated):
+        counts["unchanged"] += 1
+        return
+    changes: Dict[str, Any] = {}
+    if note["text"] != row["text"]:
+        changes["text"] = note["text"]
+    if kind is not None and kind != row["kind"]:
+        changes["kind"] = kind
+    for key in ("anchor_start", "anchor_end"):
+        if key in note and _int_or_none(note[key]) != row[key]:
+            changes[key] = _int_or_none(note[key])
+    if "anchor_hash" in note and note["anchor_hash"] != row["anchor_hash"]:
+        changes["anchor_hash"] = note["anchor_hash"] if isinstance(note["anchor_hash"], str) else None
+    archiving = incoming_archived is not None and row["archived_at"] is None
+    if archiving:
+        changes["archived_at"] = _c17(incoming_archived)
+    visible = bool(changes)
+    changes["updated_at"] = _legacy(incoming_updated)
+    conn.execute(
+        f"UPDATE notes SET {', '.join(f'{k} = ?' for k in changes)} WHERE id = ?",
+        (*changes.values(), nid),
+    )
+    if "text" in changes:
+        _reindex(conn, nid, row["conversation_id"], row["message_id"], changes["text"])
+    if archiving:
+        counts["archived"] += 1
+    if visible and set(changes) - {"archived_at", "updated_at"}:
+        counts["updated"] += 1
+    elif not visible:
+        counts["unchanged"] += 1
+
+
+def _reindex(conn, note_id: str, conversation_id, message_id, text: str) -> None:
+    """Keep ``notes_fts`` in step (absent in a published copy: tolerated)."""
+    try:
+        conn.execute("DELETE FROM notes_fts WHERE note_id = ?", (note_id,))
+        conn.execute(
+            "INSERT INTO notes_fts (note_id, conversation_id, message_id, text) "
+            "VALUES (?, ?, ?, ?)",
+            (note_id, conversation_id, message_id, text),
+        )
+    except sqlite3.OperationalError:
+        pass

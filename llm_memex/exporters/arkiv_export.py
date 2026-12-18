@@ -18,6 +18,7 @@ from typing import Any, Dict, Iterable, Iterator, List
 
 from arkiv import records_to_jsonl, write_bundle
 
+from llm_memex import marginalia
 from llm_memex.exporters._snapshot import report_sensitive_kept
 from llm_memex.models import Conversation
 
@@ -36,13 +37,20 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     Parameters
     ----------
     include_notes : bool
-        Include message-level notes in record metadata (default True).
+        Include notes (message notes inline, conversation notes on a carrier
+        record) with every field they have (default True).
+    include_archived : bool
+        Include archived notes, which carry their ``archived_at`` (default
+        False).
     db : Database | None
         Database instance for querying notes.
     """
     include_notes = kwargs.get("include_notes", True)
     db = kwargs.get("db")
-    records = _build_records(conversations, include_notes=include_notes, db=db)
+    records = _build_records(
+        conversations, include_notes=include_notes, db=db,
+        include_archived_notes=kwargs.get("include_archived", False),
+    )
     report_sensitive_kept(conversations, "arkiv")
 
     write_bundle(path, {
@@ -60,6 +68,7 @@ def write_directory(
     *,
     include_notes: bool = True,
     db: Any = None,
+    include_archived_notes: bool = True,
 ) -> int:
     """Stream *conversations* into an arkiv directory bundle; return their count.
 
@@ -81,9 +90,10 @@ def write_directory(
             nonlocal num_conversations, record_count
             for conv in conversations:
                 num_conversations += 1
-                chunk = list(
-                    _conversation_records(conv, include_notes=include_notes, db=db)
-                )
+                chunk = list(_conversation_records(
+                    conv, include_notes=include_notes, db=db,
+                    include_archived_notes=include_archived_notes,
+                ))
                 # records_to_jsonl concatenates per-record lines, so chunks
                 # concatenate to exactly what one call over all records yields.
                 fh.write(records_to_jsonl(chunk))
@@ -107,11 +117,15 @@ def _build_records(
     *,
     include_notes: bool = True,
     db: Any = None,
+    include_archived_notes: bool = True,
 ) -> List[Dict[str, Any]]:
     """Convert conversations to arkiv records (one per message)."""
     records: List[Dict[str, Any]] = []
     for conv in conversations:
-        records.extend(_conversation_records(conv, include_notes=include_notes, db=db))
+        records.extend(_conversation_records(
+            conv, include_notes=include_notes, db=db,
+            include_archived_notes=include_archived_notes,
+        ))
     return records
 
 
@@ -120,18 +134,24 @@ def _conversation_records(
     *,
     include_notes: bool = True,
     db: Any = None,
+    include_archived_notes: bool = True,
 ) -> Iterator[Dict[str, Any]]:
     """Yield the arkiv records of one conversation (one per message, plus a
     carrier record when it has conversation-level notes)."""
-    # Pre-fetch message-level notes for this conversation
+    # Notes of this conversation, each with every field it has (see
+    # marginalia.export_payload), so an edit or a delete survives the trip.
     msg_notes: Dict[str, List[Dict[str, Any]]] = {}
+    conv_notes: List[Dict[str, Any]] = []
     if include_notes and db:
-        for note in db.get_notes(
-            conversation_id=conv.id, target_kind="message"
+        for note in marginalia.rows_for_export(
+            db, conv.id, include_archived=include_archived_notes
         ):
-            mid = note.get("message_id")
-            if mid:
-                msg_notes.setdefault(mid, []).append(note)
+            if note.get("target_kind") == "message":
+                if note.get("message_id"):
+                    msg_notes.setdefault(note["message_id"], []).append(
+                        marginalia.export_payload(note))
+            elif note.get("id") and note.get("text"):
+                conv_notes.append(marginalia.export_payload(note))
 
     conv_tags = conv.tags
     for msg in conv.messages.values():
@@ -161,9 +181,7 @@ def _conversation_records(
         # Attach message-level notes
         notes_for_msg = msg_notes.get(msg.id, [])
         if notes_for_msg:
-            metadata["notes"] = [
-                {"id": n["id"], "text": n["text"]} for n in notes_for_msg
-            ]
+            metadata["notes"] = notes_for_msg
 
         yield {
             "mimetype": "text/plain",
@@ -176,30 +194,20 @@ def _conversation_records(
     # published SPA, where chat is off) have no message_id, so they were
     # never emitted by the per-message loop and silently lost on the
     # round-trip. Emit one carrier record per conversation that has them.
-    if include_notes and db:
-        conv_notes = [
-            n
-            for n in db.get_notes(
-                conversation_id=conv.id, target_kind="conversation"
-            )
-            if n.get("id") and n.get("text")
-        ]
-        if conv_notes:
-            carrier_meta: Dict[str, Any] = {
-                "conversation_id": conv.id,
-                "target_kind": "conversation",
-                "conversation_notes": [
-                    {"id": n["id"], "text": n["text"]} for n in conv_notes
-                ],
-            }
-            if conv.title:
-                carrier_meta["conversation_title"] = conv.title
-            yield {
-                "mimetype": "text/plain",
-                "content": conv.title or conv.id,
-                "timestamp": conv.created_at.isoformat(),
-                "metadata": carrier_meta,
-            }
+    if conv_notes:
+        carrier_meta: Dict[str, Any] = {
+            "conversation_id": conv.id,
+            "target_kind": "conversation",
+            "conversation_notes": conv_notes,
+        }
+        if conv.title:
+            carrier_meta["conversation_title"] = conv.title
+        yield {
+            "mimetype": "text/plain",
+            "content": conv.title or conv.id,
+            "timestamp": conv.created_at.isoformat(),
+            "metadata": carrier_meta,
+        }
 
 
 def _compute_schema(
@@ -352,7 +360,10 @@ def _readme_bytes(num_conversations: int) -> bytes:
         "conversations. This bundle keeps only the text of each message, as a",
         "linear chain: no tool calls, thinking, media, branches, flags or",
         "provenance. `--merge` adds what is new (messages, tags, notes) and",
-        "leaves everything the database already holds in place.",
+        "leaves everything the database already holds in place. Each note",
+        "carries all its fields (kind, times, anchors, the note it replies to,",
+        "and `archived_at` when it was deleted), so an edit or a deletion made",
+        "where the bundle was annotated can be told apart from the original.",
         "",
     ]
     return "\n".join(lines).encode("utf-8")

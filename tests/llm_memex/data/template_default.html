@@ -1624,7 +1624,7 @@ function renderWelcomeStats() {
   var total = query("SELECT COUNT(*) AS n FROM conversations")[0].n;
   var msgs = query("SELECT COUNT(*) AS n FROM messages")[0].n;
   var notes = 0;
-  try { notes = query("SELECT COUNT(*) AS n FROM notes")[0].n; } catch (e) {}
+  try { notes = query("SELECT COUNT(*) AS n FROM notes WHERE archived_at IS NULL")[0].n; } catch (e) {}
   var span = query("SELECT MIN(created_at) AS a, MAX(updated_at) AS b FROM conversations")[0];
 
   stats.appendChild(card(fmt(total), "conversations"));
@@ -1722,7 +1722,7 @@ function loadConversations() {
 
   var sql, params = [];
 
-  var notesCol = ", (SELECT COUNT(*) FROM notes n WHERE n.conversation_id = c.id) AS note_count";
+  var notesCol = ", (SELECT COUNT(*) FROM notes n WHERE n.conversation_id = c.id AND n.archived_at IS NULL) AS note_count";
   if (searchTerm) {
     sql = "SELECT DISTINCT c.id, c.title, c.source, c.model, c.message_count, c.updated_at, c.starred_at" + notesCol + " FROM conversations c JOIN messages m ON m.conversation_id = c.id WHERE m.content LIKE '%' || ? || '%'";
     params.push(searchTerm);
@@ -2226,7 +2226,7 @@ function openMarginalia() {
     "SELECT n.id, n.conversation_id, n.message_id, n.target_kind, n.text, n.kind, n.created_at, "
     + "c.title as conv_title, c.source as conv_source "
     + "FROM notes n LEFT JOIN conversations c ON c.id = n.conversation_id "
-    + "ORDER BY n.created_at DESC"
+    + "WHERE n.archived_at IS NULL ORDER BY n.created_at DESC"
   );
 
   var container = clearModeContent();
@@ -2483,10 +2483,11 @@ function goHome() {
 /* Notes cache: { conversation_id: [note, ...] } */
 var notesCache = {};
 
-/** Make sure the loaded database has a notes table, so saving a note
-  * and downloading arkiv work on every archive: a --no-notes bundle
-  * from before notes were kept as an empty table, or a pre-notes DB
-  * opened from disk. Only the in-memory copy changes. */
+/** Make sure the loaded database has a notes table with archived_at,
+  * so saving, deleting (archiving) a note and downloading arkiv work
+  * on every archive: a --no-notes bundle from before notes were kept
+  * as an empty table, a bundle from before notes could be archived, or
+  * a pre-notes DB opened from disk. Only the in-memory copy changes. */
 function ensureNotesTable() {
   try {
     db.run(
@@ -2498,16 +2499,25 @@ function ensureNotesTable() {
       + " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL,"
       + " kind TEXT NOT NULL DEFAULT 'freeform',"
       + " anchor_start INTEGER, anchor_end INTEGER, anchor_hash TEXT,"
-      + " parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE)"
+      + " parent_note_id TEXT REFERENCES notes(id) ON DELETE CASCADE,"
+      + " archived_at DATETIME)"
     );
   } catch (e) {
     console.warn("could not create the notes table:", e.message);
+  }
+  var hasArchived = false;
+  try {
+    var cols = query("SELECT name FROM pragma_table_info('notes')");
+    for (var i = 0; i < cols.length; i++) if (cols[i].name === "archived_at") hasArchived = true;
+    if (!hasArchived) db.run("ALTER TABLE notes ADD COLUMN archived_at DATETIME");
+  } catch (e) {
+    console.warn("could not add notes.archived_at:", e.message);
   }
 }
 
 function loadNotesForConversation(convId) {
   try {
-    var rows = query("SELECT id, target_kind, conversation_id, message_id, text, created_at, updated_at FROM notes WHERE conversation_id = ?", [convId]);
+    var rows = query("SELECT id, target_kind, conversation_id, message_id, text, created_at, updated_at FROM notes WHERE conversation_id = ? AND archived_at IS NULL", [convId]);
     notesCache[convId] = rows;
     return rows;
   } catch (e) {
@@ -2642,12 +2652,21 @@ function saveNote(targetKind, convId, msgId, text, noteId) {
   }
 }
 
+/** Deleting a note archives it (soft delete): the row stays, with
+  * archived_at and updated_at set, so the arkiv download carries the
+  * deletion back to the owner's archive instead of losing it. */
 function deleteNoteUI(noteId, btn) {
   if (!confirm("Delete this note?")) return;
-  tryExec("DELETE FROM notes_fts WHERE note_id = ?", [noteId]);
-  exec("DELETE FROM notes WHERE id = ?", [noteId]);
+  archiveNote(noteId);
   var noteDiv = btn.closest(".note");
   if (noteDiv) noteDiv.remove();
+}
+
+function archiveNote(noteId) {
+  var now = new Date().toISOString();
+  exec("UPDATE notes SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
+    [now, now, noteId]);
+  tryExec("DELETE FROM notes_fts WHERE note_id = ?", [noteId]);
 }
 
 function editNote(noteId, btn) {
@@ -3314,6 +3333,20 @@ function _queryNotes(sql) {
   try { return query(sql); } catch (e) { return []; }
 }
 
+/* A note as an arkiv record carries it: every field that has a value,
+   archived (deleted) notes included, so an edit or a delete made here
+   merges back. Same keys, same order as marginalia.export_payload. */
+var NOTE_EXPORT_FIELDS = ["id", "text", "kind", "created_at", "updated_at",
+  "anchor_start", "anchor_end", "anchor_hash", "parent_note_id", "archived_at"];
+function _notePayload(row) {
+  var out = {};
+  for (var i = 0; i < NOTE_EXPORT_FIELDS.length; i++) {
+    var k = NOTE_EXPORT_FIELDS[i];
+    if (row[k] !== null && row[k] !== undefined) out[k] = row[k];
+  }
+  return out;
+}
+
 /** Build one arkiv record per text-bearing message. Record shape matches
   * llm_memex/exporters/arkiv_export.py exactly so the Python importer
   * accepts the output without any special-case code. */
@@ -3339,14 +3372,14 @@ function _buildArkivRecords() {
      so the message id alone would hand a note to every conversation
      that shares it. */
   var noteRows = _queryNotes(
-    "SELECT id, conversation_id, message_id, text FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL"
+    "SELECT * FROM notes WHERE target_kind = 'message' AND message_id IS NOT NULL ORDER BY created_at, rowid"
   );
   var notesByMsg = {};
   for (var ni = 0; ni < noteRows.length; ni++) {
     var nr = noteRows[ni];
     var nkey = nr.conversation_id + "\u0001" + nr.message_id;
     if (!notesByMsg[nkey]) notesByMsg[nkey] = [];
-    notesByMsg[nkey].push({ id: nr.id, text: nr.text });
+    notesByMsg[nkey].push(_notePayload(nr));
   }
   var msgs = query(
     "SELECT conversation_id, id, role, content, model, created_at FROM messages ORDER BY conversation_id, created_at"
@@ -3384,14 +3417,14 @@ function _buildArkivRecords() {
      one carrier record per conversation so they round-trip; mirrors
      arkiv_export._build_records on the Python side. */
   var convNoteRows = _queryNotes(
-    "SELECT id, conversation_id, text FROM notes WHERE target_kind = 'conversation'"
+    "SELECT * FROM notes WHERE target_kind = 'conversation' ORDER BY created_at, rowid"
   );
   var convNotesById = {};
   for (var cni = 0; cni < convNoteRows.length; cni++) {
     var cnr = convNoteRows[cni];
     if (!cnr.id || !cnr.text) continue;
     if (!convNotesById[cnr.conversation_id]) convNotesById[cnr.conversation_id] = [];
-    convNotesById[cnr.conversation_id].push({ id: cnr.id, text: cnr.text });
+    convNotesById[cnr.conversation_id].push(_notePayload(cnr));
   }
   for (var cid in convNotesById) {
     if (!convNotesById.hasOwnProperty(cid)) continue;
