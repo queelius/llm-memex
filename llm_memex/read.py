@@ -25,7 +25,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from arkiv.kit.fts import fts_literal, fts_terms, quote_term
 from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 
-from llm_memex.db import Database
+from llm_memex.db import Database, _fmt_dt, _parse_dt
 from llm_memex.marginalia import conversation_uri
 
 # Bounds a tool documents in its description (contract C23).
@@ -473,6 +473,146 @@ def context_window(
         "has_before": has_before,
         "has_after": has_after,
     }
+
+
+# --------------------------------------------------------------------------
+# One conversation: metadata and paths
+# --------------------------------------------------------------------------
+
+
+def conversation_metadata(
+    database: Database, conversation_id: str, conv: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """A conversation's metadata with boolean flags, tags, enrichments and
+    provenance; None when it does not exist.
+
+    With *conv* (an already loaded ``Conversation``) its fields are used;
+    without, only the ``conversations`` row is read (no message content), so
+    a write tool can report the result of its change cheaply. Both give the
+    same dict.
+    """
+    if conv is None:
+        rows = database.execute_sql(
+            "SELECT * FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        count = database.execute_sql(
+            "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
+            (conversation_id,),
+        )[0]["n"]
+        meta = {
+            "id": row["id"],
+            "title": row["title"],
+            "source": row["source"],
+            "model": row["model"],
+            "summary": row["summary"],
+            "message_count": count,
+            "created_at": _fmt_dt(_parse_dt(row["created_at"]) or datetime.now()),
+            "updated_at": _fmt_dt(_parse_dt(row["updated_at"]) or datetime.now()),
+            "parent_conversation_id": row["parent_conversation_id"],
+            "starred": row["starred_at"] is not None,
+            "pinned": row["pinned_at"] is not None,
+            "archived": row["archived_at"] is not None,
+            "sensitive": bool(row["sensitive"]),
+            "metadata": json.loads(row["metadata"]) if row["metadata"] else {},
+        }
+    else:
+        meta = {
+            "id": conv.id,
+            "title": conv.title,
+            "source": conv.source,
+            "model": conv.model,
+            "summary": conv.summary,
+            "message_count": conv.message_count,
+            "created_at": _fmt_dt(conv.created_at),
+            "updated_at": _fmt_dt(conv.updated_at),
+            "parent_conversation_id": conv.parent_conversation_id,
+            "starred": conv.starred_at is not None,
+            "pinned": conv.pinned_at is not None,
+            "archived": conv.archived_at is not None,
+            "sensitive": conv.sensitive,
+            "metadata": conv.metadata,
+        }
+    tags = [
+        t["tag"] for t in database.execute_sql(
+            "SELECT tag FROM tags WHERE conversation_id=?", (conversation_id,)
+        )
+    ]
+    # Key order as get_conversation has always returned it.
+    ordered = {k: meta[k] for k in (
+        "id", "title", "source", "model", "summary", "message_count",
+        "created_at", "updated_at", "parent_conversation_id", "starred",
+        "pinned", "archived", "sensitive")}
+    ordered["tags"] = tags
+    ordered["metadata"] = meta["metadata"]
+    ordered["enrichments"] = database.get_enrichments(conversation_id)
+    ordered["provenance"] = database.get_provenance(conversation_id)
+    return ordered
+
+
+def path_summaries(conv: Any) -> List[Dict[str, Any]]:
+    """Every path of a loaded conversation: index, length, first and last
+    message (as ``Database.list_paths`` returns them, without a reload)."""
+    result = []
+    for i, path in enumerate(conv.get_all_paths()):
+        first = path[0] if path else None
+        last = path[-1] if path else None
+        result.append({
+            "index": i,
+            "message_count": len(path),
+            "first_message": {
+                "id": first.id, "role": first.role, "preview": first.get_text()[:100],
+            } if first else None,
+            "last_message": {
+                "id": last.id, "role": last.role, "preview": last.get_text()[:100],
+            } if last else None,
+            "leaf_id": last.id if last else None,
+        })
+    return result
+
+
+def path_messages(
+    conv: Any, *, path_index: Optional[int] = None,
+    leaf_message_id: Optional[str] = None, offset: int = 0,
+    limit: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """One path's messages of a loaded conversation, sliced (as
+    ``Database.get_path_messages`` returns them, without a reload).
+
+    The path ends at *leaf_message_id*, else it is path *path_index*, else
+    the first path. Raises ReadError for an unknown leaf or index.
+    """
+    if leaf_message_id:
+        path = conv.get_path(leaf_message_id)
+        if path is None:
+            raise ReadError(f"Message not found: {leaf_message_id}")
+    else:
+        paths = conv.get_all_paths()
+        if path_index is not None:
+            if path_index < 0 or path_index >= len(paths):
+                raise ReadError(f"Path index out of range: {path_index}")
+            path = paths[path_index]
+        else:
+            path = paths[0] if paths else []
+    if offset:
+        path = path[offset:]
+    if limit is not None:
+        path = path[:limit]
+    return [
+        {
+            "id": m.id,
+            "role": m.role,
+            "content": m.content,
+            "parent_id": m.parent_id,
+            "model": m.model,
+            "created_at": _fmt_dt(m.created_at),
+            "sensitive": m.sensitive,
+            "metadata": m.metadata,
+        }
+        for m in path
+    ]
 
 
 # --------------------------------------------------------------------------

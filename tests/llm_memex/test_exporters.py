@@ -385,3 +385,21 @@ class TestSensitiveInterchange:
 
         json_export.export(self._convs()[:1], str(tmp_path / "out.json"))
         assert capsys.readouterr().err == ""
+
+
+def test_markdown_branches_show_shared_messages_once(tmp_path):
+    from llm_memex.exporters.markdown import export as md_export
+
+    now = datetime(2024, 6, 15)
+    conv = Conversation(id="c1", created_at=now, updated_at=now, title="Branch")
+    conv.add_message(Message(id="m1", role="user", content=[text_block("start here")]))
+    conv.add_message(Message(id="m2a", role="assistant", content=[text_block("reply A")], parent_id="m1"))
+    conv.add_message(Message(id="m3a", role="user", content=[text_block("follow A")], parent_id="m2a"))
+    conv.add_message(Message(id="m3b", role="user", content=[text_block("follow B")], parent_id="m2a"))
+    out = tmp_path / "out.md"
+    md_export([conv], str(out))
+    content = out.read_text()
+    assert content.count("start here") == 1 and content.count("**assistant**: reply A") == 1
+    assert "## Branch 2" in content
+    assert "*Continues after assistant message m2a: reply A*" in content
+    assert content.index("follow A") < content.index("## Branch 2") < content.index("follow B")

@@ -857,3 +857,83 @@ class TestNotesArchivedColumn:
             assert again.get_notes(conversation_id="c1")[0]["text"] == "old note"
         finally:
             again.close()
+
+
+# --------------------------------------------------------------------------
+# One load per call (llm-P2) and branches shown once (llm-P8)
+# --------------------------------------------------------------------------
+
+
+def _branching(cid="br"):
+    conv = Conversation(id=cid, created_at=T0, updated_at=T0, title="Fork")
+    conv.add_message(Message(id="r", role="user", content=[text_block("shared root")],
+                             created_at=T0))
+    conv.add_message(Message(id="a", role="assistant", content=[text_block("answer one")],
+                             parent_id="r", created_at=T0 + timedelta(seconds=1)))
+    conv.add_message(Message(id="b", role="assistant", content=[text_block("answer two")],
+                             parent_id="r", created_at=T0 + timedelta(seconds=2)))
+    return conv
+
+
+class TestOneLoadAndBranches:
+    def _count_loads(self, db, monkeypatch):
+        calls = []
+        real = db.load_conversation
+
+        def counting(cid):
+            calls.append(cid)
+            return real(cid)
+
+        monkeypatch.setattr(db, "load_conversation", counting)
+        return calls
+
+    def test_get_conversation_loads_once_in_every_mode(self, db, monkeypatch):
+        db.save_conversation(_branching())
+        server = create_server(db=db)
+        calls = self._count_loads(db, monkeypatch)
+        meta = one(server, "get_conversation", {"id": "br"})
+        assert len(calls) == 1 and len(meta["paths"]) == 2
+        assert meta["paths"][1]["last_message"]["id"] == "b"
+        page = one(server, "get_conversation", {"id": "br", "path_index": 1})
+        assert len(calls) == 2 and [m["id"] for m in page["messages"]] == ["r", "b"]
+        page = one(server, "get_conversation", {"id": "br", "leaf_message_id": "a"})
+        assert len(calls) == 3 and [m["id"] for m in page["messages"]] == ["r", "a"]
+        one(server, "get_conversation", {"id": "br", "format": "markdown"})
+        assert len(calls) == 4
+
+    def test_write_tools_do_not_load_messages(self, db, monkeypatch):
+        server = create_server(db=db)
+        before = one(server, "get_conversation", {"id": "c1"})
+        calls = self._count_loads(db, monkeypatch)
+        out = one(server, "update_conversations", {"ids": ["c1"], "starred": True})
+        appended = one(server, "append_message", {
+            "conversation_id": "c1", "role": "user",
+            "content": [{"type": "text", "text": "more"}], "parent_message_id": "c1-m3"})
+        assert calls == []
+        meta = out["updated"][0]
+        assert meta["starred"] is True and meta["message_count"] == 3
+        assert list(meta) == [k for k in before if k != "paths"]
+        assert appended["conversation"]["message_count"] == 4
+        missing = one(server, "update_conversations", {"ids": ["nope"], "starred": True})
+        assert missing["updated"] == [] and missing["errors"][0]["id"] == "nope"
+
+    def test_row_metadata_equals_loaded_metadata(self, db):
+        from llm_memex import read
+
+        db.update_conversation("c1", starred=True, add_tags=["x"])
+        loaded = read.conversation_metadata(db, "c1", db.load_conversation("c1"))
+        assert read.conversation_metadata(db, "c1") == loaded
+        assert read.conversation_metadata(db, "missing") is None
+
+    def test_markdown_shows_a_shared_start_once(self, db):
+        db.save_conversation(_branching())
+        server = create_server(db=db)
+        md = one(server, "get_conversation", {"id": "br", "format": "markdown"})
+        assert md.count("**user**: shared root") == 1
+        assert "## Path 0" in md and "## Path 1" in md
+        assert "*Continues after user message r: shared root*" in md
+        assert md.index("answer one") < md.index("## Path 1") < md.index("answer two")
+        whole = one(server, "get_conversation",
+                    {"id": "br", "format": "markdown", "path_index": 1})
+        assert "shared root" in whole and "answer two" in whole and "answer one" not in whole
+        assert "## Path" not in whole

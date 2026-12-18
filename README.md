@@ -75,7 +75,7 @@ llm-memex run enrich_trivial --apply
 | Antigravity CLI (agy) | Yes    | -      | Prefers the full transcript per conversation. Keeps step order, repeated indices, tool arguments and parent references. |
 | Claude Code history   | Yes    | -      | `~/.claude/history.jsonl`: the user's prompts only, grouped by session (or project and day before session ids existed) |
 | GitHub Copilot Chat   | Yes    | -      | VS Code chat sessions (JSON snapshots and JSONL operation logs), conversation-only |
-| Markdown              | -      | Yes    | |
+| Markdown              | -      | Yes    | Branches: the first path whole, then each later branch's new messages after the message it continues from |
 | JSON                  | -      | Yes    | |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
 | Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange; re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
@@ -203,7 +203,7 @@ Read tools:
 - `search(query, ...)`: ranked message search (bm25) with snippets. Every word must match, each taken literally; if nothing does, the words are retried with OR and the result says `"fallback": "or"`. `raw_fts=true` passes FTS5 syntax through. Filters: conversation, role, source, date range, archived. Pages of at most 100 hits with `next_cursor`.
 - `get_context(uri)`: the messages before and after one message, as text with tool calls summarized.
 - `list_conversations(...)`: newest first, filtered by source, model, tag, title, words, flags, and created or updated date ranges; pages of at most 200 with `next_cursor`.
-- `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown or json.
+- `get_conversation(id, ...)`: one conversation's paths, a path's messages (pages of 200 by default, at most 1000, with `has_more` and `next_offset`), or the whole conversation as markdown (each later path shows only its new messages; `path_index` gives one path whole) or json.
 - `list_marginalia(target_uri, since, limit, offset)`: notes, oldest first, archived ones only with `include_archived`.
 - `get_stats` and `get_import_status`: counts per database, and per importer the import times, importer revisions and how many conversations a newer importer would re-read.
 

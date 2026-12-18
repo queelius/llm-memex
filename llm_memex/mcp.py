@@ -34,7 +34,8 @@ from pydantic import Field
 
 from llm_memex import marginalia, read, records, schema_info
 from llm_memex.config import DatabaseRegistry, load_config
-from llm_memex.db import QueryLimitError, _fmt_dt
+from llm_memex.db import QueryLimitError
+from llm_memex.exporters.markdown import fork_line, fresh_branches
 from llm_memex.models import Message
 
 __all__ = ["create_server", "main", "ToolError", "RECORD_KINDS"]
@@ -386,31 +387,7 @@ def _extract_text(content) -> str:
 
 def _conv_metadata(conv, db) -> dict:
     """Conversation metadata with boolean flags, tags, enrichments, provenance."""
-    tags = [
-        t["tag"]
-        for t in db.execute_sql(
-            "SELECT tag FROM tags WHERE conversation_id=?", (conv.id,)
-        )
-    ]
-    return {
-        "id": conv.id,
-        "title": conv.title,
-        "source": conv.source,
-        "model": conv.model,
-        "summary": conv.summary,
-        "message_count": conv.message_count,
-        "created_at": _fmt_dt(conv.created_at),
-        "updated_at": _fmt_dt(conv.updated_at),
-        "parent_conversation_id": conv.parent_conversation_id,
-        "starred": conv.starred_at is not None,
-        "pinned": conv.pinned_at is not None,
-        "archived": conv.archived_at is not None,
-        "sensitive": conv.sensitive,
-        "tags": tags,
-        "metadata": conv.metadata,
-        "enrichments": db.get_enrichments(conv.id),
-        "provenance": db.get_provenance(conv.id),
-    }
+    return read.conversation_metadata(db, conv.id, conv)
 
 
 def _parse_target(uri: str):
@@ -445,6 +422,29 @@ def _note_id(id_or_uri: str) -> str:
 def _note_holder(mcp, ctx, note_id: str, db_name=None):
     found = records.holders(_databases(mcp, ctx, db_name), "marginalia", note_id)
     return found[0] if found else None
+
+
+def _markdown(conv, path_index=None) -> str:
+    """A conversation as Markdown: one path whole when *path_index* is
+    given; otherwise every path, each later one showing only the messages
+    no earlier path showed, after the message it continues from."""
+    lines = [f"# {conv.title or conv.id}\n"]
+    if path_index is not None:
+        paths = conv.get_all_paths()
+        if path_index < 0 or path_index >= len(paths):
+            raise ToolError(f"Path index out of range: {path_index}")
+        for msg in paths[path_index]:
+            lines.append(f"**{msg.role}**: {msg.get_content_md()}\n")
+        return "\n".join(lines)
+    branches = list(fresh_branches(conv))
+    for index, parent, fresh in branches:
+        if len(branches) > 1:
+            lines.append(f"\n## Path {index}\n")
+            if index:
+                lines.append(fork_line(parent) + "\n")
+        for msg in fresh:
+            lines.append(f"**{msg.role}**: {msg.get_content_md()}\n")
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -643,29 +643,14 @@ def _register_read_tools(mcp: FastMCP):
                         for m in conv.messages.values()
                     ],
                 }, indent=2)
-            paths = conv.get_all_paths()
-            if path_index is not None:
-                if path_index < 0 or path_index >= len(paths):
-                    raise ToolError(f"Path index out of range: {path_index}")
-                paths = [paths[path_index]]
-            lines = [f"# {conv.title or conv.id}\n"]
-            for i, path in enumerate(paths):
-                if len(paths) > 1:
-                    lines.append(f"\n## Path {i}\n")
-                for msg in path:
-                    lines.append(f"**{msg.role}**: {msg.get_content_md()}\n")
-            return "\n".join(lines)
+            return _markdown(conv, path_index)
 
         if path_index is not None or leaf_message_id is not None:
             page = _PATH_PAGE_DEFAULT if limit is None else max(1, min(limit, _PATH_PAGE_MAX))
-            try:
-                messages = database.get_path_messages(
-                    id, path_index=path_index,
-                    leaf_message_id=leaf_message_id,
-                    offset=offset, limit=page + 1,
-                )
-            except ValueError as e:
-                raise ToolError(_scrub(str(e)))
+            messages = _read_call(
+                read.path_messages, conv, path_index=path_index,
+                leaf_message_id=leaf_message_id, offset=offset, limit=page + 1,
+            )
             has_more = len(messages) > page
             messages = messages[:page]
             return {
@@ -676,7 +661,7 @@ def _register_read_tools(mcp: FastMCP):
             }
 
         meta = _conv_metadata(conv, database)
-        meta["paths"] = database.list_paths(id)
+        meta["paths"] = read.path_summaries(conv)
         return meta
 
     @mcp.tool(structured_output=False, annotations=_READ)
@@ -958,8 +943,10 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
                         database.delete_enrichment(cid, e["type"], e["value"])
                 if add_enrichments:
                     database.save_enrichments(cid, add_enrichments)
-                conv = database.load_conversation(cid)
-                updated.append(_conv_metadata(conv, database))
+                meta = read.conversation_metadata(database, cid)
+                if meta is None:
+                    raise ValueError(f"Conversation not found: {cid}")
+                updated.append(meta)
             except (ValueError, sqlite3.OperationalError) as e:
                 errors.append({"id": cid, "error": _scrub(str(e))})
         return {"updated": updated, "errors": errors}
@@ -998,11 +985,10 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
         )
         try:
             database.append_message(conversation_id, msg)
-            conv = database.load_conversation(conversation_id)
             return {
                 "message_id": msg_id,
                 "uri": marginalia.conversation_uri(conversation_id, msg_id),
-                "conversation": _conv_metadata(conv, database),
+                "conversation": read.conversation_metadata(database, conversation_id),
             }
         except ValueError as e:
             raise ToolError(_scrub(str(e)))
