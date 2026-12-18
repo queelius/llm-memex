@@ -305,17 +305,21 @@ def _cmd_import(args):
                     _print_import_result(n_imp, n_unch, db_path)
         elif file_path.is_dir():
             # Try importers directly on the directory first
-            found = _auto_import_with_module(
-                str(file_path), args.format, exit_on_fail=False, importers=importers
-            )
+            found = _find_importer(str(file_path), args.format, importers,
+                                   exit_on_fail=False)
+            result = None
             if found is not None:
-                # An importer claimed the directory
-                module, convs = found
+                # An importer claimed the directory (or --format named one);
+                # if it cannot read it, fall back to the tree walk.
+                name, module = found
                 with Database(db_path) as db:
-                    n_imp, n_unch = _save_convs(
-                        convs, file_path, args, db, importer=module
+                    result = _import_with(
+                        name, module, file_path, args, db, exit_on_fail=False
                     )
-                    _print_import_result(n_imp, n_unch, db_path)
+                    if result is not None:
+                        _print_import_result(*result, db_path)
+            if result is not None:
+                pass
             elif args.recursive:
                 _import_tree(file_path, args, db_path, importers)
             else:
@@ -415,13 +419,54 @@ def _import_one(file_path, args, db, exit_on_miss=False, importers=None):
     Returns (imported_count, unchanged_count).
     If exit_on_miss=True, calls sys.exit(1) when no importer matches.
     """
-    found = _auto_import_with_module(
-        str(file_path), args.format, exit_on_fail=exit_on_miss, importers=importers
-    )
+    found = _find_importer(str(file_path), args.format, importers,
+                           exit_on_fail=exit_on_miss)
     if found is None:
         return (0, 0)
-    module, convs = found
-    return _save_convs(convs, file_path, args, db, importer=module)
+    name, module = found
+    return _import_with(name, module, file_path, args, db,
+                        exit_on_fail=exit_on_miss) or (0, 0)
+
+
+def _import_with(name, module, file_path, args, db, *, exit_on_fail):
+    """Import *file_path* with one importer. Returns (imported, unchanged),
+    or None when the importer failed to read the source.
+
+    An importer with ``iter_items`` is streamed: unchanged sources are
+    skipped before parsing and one conversation is held at a time (see
+    :func:`llm_memex.ingest.import_items`). Others return the whole list
+    from ``import_path``. A failure to read the source exits when
+    *exit_on_fail*, otherwise it is a warning and returns None.
+    """
+    if not hasattr(module, "iter_items"):
+        convs = _run_import_path(name, module, str(file_path), exit_on_fail)
+        if convs is None:
+            return None
+        return _save_convs(convs, file_path, args, db, importer=module)
+
+    from llm_memex.ingest import SourceError, import_items
+
+    source_dir = file_path if file_path.is_dir() else file_path.parent
+    try:
+        imported, unchanged, not_parsed = import_items(
+            module.iter_items(str(file_path)), db,
+            importer_version=_importer_version(name, module),
+            source_dir=source_dir,
+            asset_dir=Path(_db_path(args)) / "assets",
+            force=bool(getattr(args, "force", False)),
+            merge=bool(getattr(args, "merge", False)),
+            copy_assets=not getattr(args, "no_copy_assets", False),
+        )
+    except SourceError as e:
+        if exit_on_fail:
+            print(f"Error: failed to import {file_path}: {e}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Warning: failed to import {file_path}: {e}", file=sys.stderr)
+        return None
+    if not_parsed:
+        print(f"{not_parsed} unchanged source(s) skipped without parsing",
+              file=sys.stderr)
+    return (imported, unchanged)
 
 
 def _discover_formats(directory, user_directory, required_attrs, strip_suffix=""):
@@ -535,6 +580,19 @@ def _auto_import_with_module(file_path, format_name=None, exit_on_fail=True,
     *importers* is a table from :func:`_discover_importers`; pass it to
     avoid re-discovering (re-executing every importer module) per file.
     """
+    found = _find_importer(file_path, format_name, importers,
+                           exit_on_fail=exit_on_fail)
+    if found is None:
+        return None
+    name, module = found
+    convs = _run_import_path(name, module, file_path, exit_on_fail)
+    return None if convs is None else (module, convs)
+
+
+def _find_importer(file_path, format_name, importers=None, *, exit_on_fail=True):
+    """The ``(name, module)`` that reads *file_path*: *format_name* when
+    given, else the first importer whose ``detect`` claims it. None (or an
+    exit, with *exit_on_fail*) when no importer matches."""
     if importers is None:
         importers = _discover_importers()
     if format_name:
@@ -543,9 +601,7 @@ def _auto_import_with_module(file_path, format_name=None, exit_on_fail=True,
                   f"Available: {', '.join(sorted(importers))}",
                   file=sys.stderr)
             sys.exit(1)
-        module = importers[format_name]["module"]
-        convs = _run_import_path(format_name, module, file_path, exit_on_fail)
-        return None if convs is None else (module, convs)
+        return format_name, importers[format_name]["module"]
     # Preferred order: the full-fidelity importers win over their
     # conversation-only twins when both detect (each pair shares one detect
     # function, so otherwise the alphabetically-earlier skeleton would win).
@@ -558,9 +614,7 @@ def _auto_import_with_module(file_path, format_name=None, exit_on_fail=True,
         if info is None:
             continue
         if info["module"].detect(file_path):
-            module = info["module"]
-            convs = _run_import_path(name, module, file_path, exit_on_fail)
-            return None if convs is None else (module, convs)
+            return name, info["module"]
     if exit_on_fail:
         print(f"Error: no importer found for {file_path}", file=sys.stderr)
         sys.exit(1)

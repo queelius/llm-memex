@@ -12,7 +12,9 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterable, Iterator, Optional, Tuple
+
+from llm_memex.importers import Item
 
 
 class ImportRefused(Exception):
@@ -275,8 +277,39 @@ def link_existing_parent(conv, db) -> None:
     exists = db.conn.execute(
         "SELECT 1 FROM conversations WHERE id=?", (meta_parent,)
     ).fetchone()
-    if exists is not None:
+    if exists is not None and not _stored_descendant(db, meta_parent, conv.id):
         conv.parent_conversation_id = meta_parent
+
+
+def _stored_descendant(db, conv_id: str, ancestor: str, limit: int = 10_000) -> bool:
+    """True when the stored parent chain from *conv_id* reaches *ancestor*.
+
+    Linking *ancestor* under *conv_id* would then close a cycle (two
+    subagents naming each other, imported one at a time).
+    """
+    seen = set()
+    cur: Optional[str] = conv_id
+    while cur is not None and cur not in seen and len(seen) < limit:
+        if cur == ancestor:
+            return True
+        seen.add(cur)
+        row = db.conn.execute(
+            "SELECT parent_conversation_id FROM conversations WHERE id=?", (cur,)
+        ).fetchone()
+        cur = row["parent_conversation_id"] if row is not None else None
+    return False
+
+
+def drop_dangling_parent(conv, db) -> None:
+    """Unset a parent link whose parent is not stored, or that would close
+    a cycle. ``parent_conversation_id`` is a foreign key; the metadata keeps
+    the parent's id either way."""
+    pid = conv.parent_conversation_id
+    if pid is None:
+        return
+    row = db.conn.execute("SELECT 1 FROM conversations WHERE id=?", (pid,)).fetchone()
+    if row is None or pid == conv.id or _stored_descendant(db, pid, conv.id):
+        conv.parent_conversation_id = None
 
 
 def refuse_lossy_overwrite(convs, db, importer, *, merge=False,
@@ -324,6 +357,164 @@ def _source_unchanged(conv, prov, db) -> bool:
     )
 
 
+class _Saver:
+    """Saves one conversation at a time under one set of import options."""
+
+    def __init__(self, db, *, source_dir: Path, asset_dir: Optional[Path],
+                 force: bool, merge: bool, copy_assets: bool) -> None:
+        self.db = db
+        self.source_dir = source_dir
+        self.asset_dir = asset_dir
+        self.force = force
+        self.merge = merge
+        self.copy_assets = copy_assets
+        self.imported = 0
+        self.unchanged = 0
+        self.not_parsed = 0  # unchanged items skipped before parsing
+        self.streaming = False  # set by import_items
+
+    @property
+    def seen(self) -> int:
+        return self.imported + self.unchanged
+
+    def _assets(self, conv, prov) -> None:
+        from llm_memex.assets import copy_assets, resolve_source_assets
+
+        if not self.copy_assets or (prov and not prov.get("copy_assets", True)):
+            return
+        if self.merge and not prov:
+            return  # the arkiv round trip carries no media to resolve
+        resolve_source_assets(
+            conv, self.source_dir, prov.get("source_type", "") if prov else "",
+        )
+        copy_assets(conv, self.asset_dir)
+
+    def _provenance(self, conv_id, prov, fingerprint) -> None:
+        self.db.save_provenance(
+            conv_id,
+            source_type=prov.get("source_type", "unknown"),
+            source_file=prov.get("source_file"),
+            source_id=prov.get("source_id"),
+            source_hash=prov.get("source_hash"),
+            importer_version=prov.get("importer_version"),
+            source_format=prov.get("source_format"),
+            source_fingerprint=fingerprint,
+        )
+
+    def _unchanged(self, conv, prov, fingerprint, pending_notes) -> str:
+        self.unchanged += 1
+        if fingerprint is not None and prov:
+            # Parsed, yet unchanged (a touched file, or the first run that
+            # computes fingerprints): remember the fingerprint so the next
+            # run skips this source before parsing it.
+            self.db.set_source_fingerprint(
+                conv.id, prov.get("source_type", "unknown"), fingerprint,
+            )
+        if pending_notes:
+            self.db.merge_notes(pending_notes)
+        return "unchanged"
+
+    def save(self, conv, *, fingerprint: Optional[str] = None) -> str:
+        """Save *conv*; returns ``"imported"`` or ``"unchanged"``."""
+        db = self.db
+        # Before any save: arkiv notes must never be serialized into the
+        # stored metadata JSON (llm-A-M1, llm-B-M1).
+        pending_notes = take_arkiv_notes(conv)
+        # Pop _provenance BEFORE any save so it is never serialized into the
+        # metadata JSON; it is written to the provenance table instead.
+        prov = conv.metadata.pop("_provenance", None)
+        if self.merge:
+            # Merge mode: preserve existing state, add only new messages and
+            # tags. Platform importers (claude_code_full/openai/anthropic)
+            # set _provenance and may carry media; the documented arkiv
+            # round trip sets neither, so the asset pipeline and provenance
+            # write only run when provenance is present.
+            self._assets(conv, prov)
+            if self.streaming:
+                drop_dangling_parent(conv, db)
+            if conv.parent_conversation_id is None:
+                link_existing_parent(conv, db)
+            stats = db.merge_conversation(conv)
+            if prov and stats["created_conversation"]:
+                self._provenance(conv.id, prov, fingerprint)
+            if pending_notes:
+                db.merge_notes(pending_notes)
+            if stats["created_conversation"] or stats["added_messages"] or stats["added_tags"]:
+                self.imported += 1
+                return "imported"
+            self.unchanged += 1
+            return "unchanged"
+
+        # Skip-if-unchanged checks (bypass with force). With provenance, a
+        # row read by an older importer revision or a different source_hash
+        # counts as changed.
+        if not self.force and _source_unchanged(conv, prov, db):
+            return self._unchanged(conv, prov, fingerprint, pending_notes)
+        preserved_superset = False
+        if prov and prov.get("keep_missing_messages"):
+            preserved_superset = keep_missing_messages(conv, db)
+        prov_check = (
+            {"source_type": prov.get("source_type", "unknown"),
+             "importer_version": prov.get("importer_version"),
+             "source_hash": prov.get("source_hash")}
+            if prov else {}
+        )
+        if not self.force and (
+            db.conversation_unchanged(
+                conv.id, conv.updated_at, conv.message_count, **prov_check
+            )
+            or (
+                preserved_superset
+                and db.conversation_unchanged(
+                    conv.id, conv.updated_at, conv.message_count,
+                    source_type=prov_check.get("source_type"),
+                    importer_version=prov_check.get("importer_version"),
+                )
+            )
+        ):
+            return self._unchanged(conv, prov, fingerprint, pending_notes)
+
+        if prov and prov.get("unreadable_parts"):
+            keep_parts_of_gone_sources(conv, db, prov["unreadable_parts"])
+        self._assets(conv, prov)
+        if self.streaming:
+            # One conversation at a time: the importer could not link this
+            # child against its batch, so check the stored parent instead.
+            drop_dangling_parent(conv, db)
+        if conv.parent_conversation_id is None:
+            link_existing_parent(conv, db)
+        # save_conversation does a full replace of the conversation's child
+        # rows (it DELETEs enrichments). Enrichments are derived OR
+        # user-authored (summary/topic/importance/excerpt set via
+        # update_conversations), and the importer never carries them, so a
+        # routine re-import of an active conversation would silently wipe
+        # them. Capture them before the replace and re-insert after, exactly
+        # as provenance is re-written below.
+        existing_enrichments = db.get_enrichments(conv.id)
+        db.save_conversation(conv)
+        if existing_enrichments:
+            db.save_enrichments(conv.id, existing_enrichments)
+        if prov:
+            self._provenance(conv.id, prov, fingerprint)
+        if pending_notes:
+            db.merge_notes(pending_notes)
+        self.imported += 1
+        return "imported"
+
+    def progress(self, total: Optional[int] = None) -> None:
+        """Progress to stderr, every 50 conversations."""
+        if self.seen % 50:
+            return
+        of = f"/{total}" if total else ""
+        print(f"\rImporting: {self.seen}{of} conversations "
+              f"({self.imported} imported, {self.unchanged} unchanged)...",
+              end="", file=sys.stderr, flush=True)
+
+    def clear_progress(self) -> None:
+        if self.seen >= 50:
+            print("\r" + " " * 79 + "\r", end="", file=sys.stderr, flush=True)
+
+
 def save_conversations(convs, db, *, source_dir: Path,
                        asset_dir: Optional[Path], force: bool = False,
                        merge: bool = False, copy_assets: bool = True,
@@ -339,12 +530,13 @@ def save_conversations(convs, db, *, source_dir: Path,
       - default:  upsert each changed conversation (``save_conversation``:
                   the row is updated in place, messages, FTS rows and
                   provenance are rewritten from the source; notes, tags,
-                  user flags and enrichments survive). Conversations whose
-                  timestamps, message count, importer revision and source
-                  hash all match the stored copy are skipped as unchanged.
+                  user flags and enrichments survive). A conversation whose
+                  importer revision and source hash match the stored
+                  provenance, or whose timestamps, message count, revision
+                  and hash all match, is skipped as unchanged.
                   An importer with ``REPLACES_EXISTING = False`` (arkiv) is
                   refused when any of its conversations already exist.
-      - force:    bypass the unchanged check and the arkiv refusal.
+      - force:    bypass the unchanged checks and the arkiv refusal.
       - merge:    for each conversation, keep existing DB state and only
                   INSERT OR IGNORE new messages + tags. Preserves
                   enrichments and provenance. This is the round-trip mode
@@ -352,131 +544,71 @@ def save_conversations(convs, db, *, source_dir: Path,
     In every mode, notes carried by an arkiv bundle are taken off the
     conversation before it is saved and written to ``notes`` after.
     """
-    from llm_memex.assets import resolve_source_assets, copy_assets as _copy
-
     convs = list(convs)
     refuse_lossy_overwrite(convs, db, importer, merge=merge, force=force)
-    imported = 0
-    unchanged = 0
+    saver = _Saver(db, source_dir=source_dir, asset_dir=asset_dir, force=force,
+                   merge=merge, copy_assets=copy_assets)
+    show = len(convs) > 10
     for conv in convs:
-        # Before any save: arkiv notes must never be serialized into the
-        # stored metadata JSON (llm-A-M1, llm-B-M1).
-        pending_notes = take_arkiv_notes(conv)
-        if merge:
-            # Merge mode: preserve existing state, add only new messages and
-            # tags.
-            #
-            # Pop _provenance BEFORE merge so a newly created conversation
-            # (merge falls through to save_conversation) does not serialize
-            # the internal provenance dict into the metadata JSON. Platform
-            # importers (claude_code_full/openai/anthropic) set _provenance
-            # and may carry media; the documented arkiv round-trip sets
-            # neither, so the asset pipeline + provenance write only run when
-            # provenance is present. Without this, --merge with a platform
-            # importer silently lost provenance and left media as absolute
-            # paths / base64.
-            prov = conv.metadata.pop("_provenance", None)
-            if prov and copy_assets and prov.get("copy_assets", True):
-                resolve_source_assets(conv, source_dir, prov.get("source_type", ""))
-                _copy(conv, asset_dir)
-            if conv.parent_conversation_id is None:
-                link_existing_parent(conv, db)
-            stats = db.merge_conversation(conv)
-            if prov and stats["created_conversation"]:
-                db.save_provenance(
-                    conv.id,
-                    source_type=prov.get("source_type", "unknown"),
-                    source_file=prov.get("source_file"),
-                    source_id=prov.get("source_id"),
-                    source_hash=prov.get("source_hash"),
-                    importer_version=prov.get("importer_version"),
-                    source_format=prov.get("source_format"),
-                )
-            if stats["created_conversation"] or stats["added_messages"] or stats["added_tags"]:
-                imported += 1
-            else:
-                unchanged += 1
-            if pending_notes:
-                db.merge_notes(pending_notes)
-            continue
+        saver.save(conv)
+        if show:
+            saver.progress(len(convs))
+    if show:
+        saver.clear_progress()
+    return (saver.imported, saver.unchanged)
 
-        # Skip-if-unchanged check (bypass with force). With provenance, a
-        # row read by an older importer revision or a different source_hash
-        # counts as changed.
-        prov = conv.metadata.pop("_provenance", None)
-        if not force and _source_unchanged(conv, prov, db):
-            unchanged += 1
-            if pending_notes:
-                db.merge_notes(pending_notes)
-            continue
-        preserved_superset = False
-        if prov and prov.get("keep_missing_messages"):
-            preserved_superset = keep_missing_messages(conv, db)
-        prov_check = (
-            {"source_type": prov.get("source_type", "unknown"),
-             "importer_version": prov.get("importer_version"),
-             "source_hash": prov.get("source_hash")}
-            if prov else {}
-        )
-        if not force and (
-            db.conversation_unchanged(
-                conv.id, conv.updated_at, conv.message_count, **prov_check
-            )
-            or (
-                preserved_superset
-                and db.conversation_unchanged(
-                    conv.id, conv.updated_at, conv.message_count,
-                    source_type=prov_check.get("source_type"),
-                    importer_version=prov_check.get("importer_version"),
-                )
-            )
-        ):
-            unchanged += 1
-            if pending_notes:
-                db.merge_notes(pending_notes)
-            continue
 
-        if prov and prov.get("unreadable_parts"):
-            keep_parts_of_gone_sources(conv, db, prov["unreadable_parts"])
-        if copy_assets and (not prov or prov.get("copy_assets", True)):
-            source_type = prov.get("source_type", "") if prov else ""
-            resolve_source_assets(conv, source_dir, source_type)
-            _copy(conv, asset_dir)
-        if conv.parent_conversation_id is None:
-            link_existing_parent(conv, db)
-        # save_conversation does a full replace of the conversation's child
-        # rows (it DELETEs enrichments). Enrichments are derived OR
-        # user-authored (summary/topic/importance/excerpt set via
-        # update_conversations), and the importer never carries them, so a
-        # routine re-import of an active conversation would silently wipe
-        # them. Capture them before the replace and re-insert after, exactly
-        # as provenance is re-written below.
-        existing_enrichments = db.get_enrichments(conv.id)
-        db.save_conversation(conv)
-        if existing_enrichments:
-            db.save_enrichments(conv.id, existing_enrichments)
-        if prov:
-            db.save_provenance(
-                conv.id,
-                source_type=prov.get("source_type", "unknown"),
-                source_file=prov.get("source_file"),
-                source_id=prov.get("source_id"),
-                source_hash=prov.get("source_hash"),
-                importer_version=prov.get("importer_version"),
-                source_format=prov.get("source_format"),
-            )
-        if pending_notes:
-            db.merge_notes(pending_notes)
-        imported += 1
+class SourceError(Exception):
+    """An importer failed while enumerating its source (not while saving)."""
 
-        # Progress to stderr (every 50 conversations)
-        if len(convs) > 10 and (imported + unchanged) % 50 == 0:
-            print(f"\rImporting: {imported + unchanged}/{len(convs)} "
-                  f"conversations ({imported} imported, {unchanged} unchanged)...",
-                  end="", file=sys.stderr, flush=True)
 
-    # Clear progress line
-    if len(convs) > 10 and (imported + unchanged) > 0:
-        print("\r" + " " * 79 + "\r", end="", file=sys.stderr, flush=True)
+def _enumerate(items: Iterable[Item]) -> Iterator[Item]:
+    """*items*, with any error the importer raises wrapped in SourceError."""
+    it = iter(items)
+    while True:
+        try:
+            item = next(it)
+        except StopIteration:
+            return
+        except Exception as e:
+            raise SourceError(str(e)) from e
+        yield item
 
-    return (imported, unchanged)
+
+def import_items(items: Iterable[Item], db, *, importer_version: Optional[str],
+                 source_dir: Path, asset_dir: Optional[Path],
+                 force: bool = False, merge: bool = False,
+                 copy_assets: bool = True) -> Tuple[int, int, int]:
+    """Import an importer's ``iter_items`` stream, one conversation at a time.
+
+    An item whose stat fingerprint and importer revision match the stored
+    provenance is counted unchanged without calling ``item.load()``, so its
+    source is never read (llm-A-P1). Every other item is loaded, saved with
+    the same rules as :func:`save_conversations`, and dropped before the
+    next one is read (llm-A-B2). Merge mode loads every item.
+
+    Returns (imported, unchanged, not_parsed); *not_parsed* counts the
+    unchanged items skipped before parsing. Raises :class:`SourceError` when
+    the importer fails while enumerating.
+    """
+    saver = _Saver(db, source_dir=source_dir, asset_dir=asset_dir, force=force,
+                   merge=merge, copy_assets=copy_assets)
+    saver.streaming = True
+    for item in _enumerate(items):
+        if (not force and not merge and item.fingerprint is not None
+                and item.source_type is not None
+                and db.fingerprint_unchanged(item.id, item.source_type,
+                                             importer_version, item.fingerprint)):
+            saver.unchanged += 1
+            saver.not_parsed += 1
+        else:
+            conv = item.load()
+            if conv is not None:
+                prov = conv.metadata.get("_provenance")
+                if isinstance(prov, dict):
+                    prov.setdefault("importer_version", importer_version)
+                saver.save(conv, fingerprint=item.fingerprint)
+                del conv
+        saver.progress()
+    saver.clear_progress()
+    return (saver.imported, saver.unchanged, saver.not_parsed)

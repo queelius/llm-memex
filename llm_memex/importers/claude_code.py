@@ -8,9 +8,9 @@ assistant text responses. Tool use, thinking blocks, progress events, and file
 snapshots are stripped. Metadata records the mode as "conversation_only" so a
 future full-fidelity importer (claude_code_full) can coexist.
 """
-from pathlib import Path
-from typing import List
+from typing import Iterator, List
 
+from llm_memex.importers import Item, load_all
 from llm_memex.models import Conversation, Message, text_block
 from llm_memex.importers._claude_code_common import (
     detect,  # re-exported as public API
@@ -18,7 +18,7 @@ from llm_memex.importers._claude_code_common import (
     parse_records,
     extract_session_metadata,
     build_conversation,
-    import_directory,
+    iter_session_items,
     unique_message_id,
     MessageTreeBuilder,
 )
@@ -32,12 +32,15 @@ IMPORTER_REVISION = 2
 def import_path(path: str) -> List[Conversation]:
     """Import a Claude Code JSONL session file or directory of sessions.
 
-    If path is a directory, finds all .jsonl files recursively and imports each.
+    If path is a directory, finds all .jsonl files recursively and imports
+    each (subagent transcripts are skipped).
     """
-    p = Path(path)
-    if p.is_dir():
-        return import_directory(path, _import_single)
-    return _import_single(path)
+    return load_all(iter_items(path))
+
+
+def iter_items(path: str) -> Iterator[Item]:
+    """One item per session file; an unchanged file is never parsed."""
+    return iter_session_items(path, _import_single, "claude_code")
 
 
 def _import_single(path: str) -> List[Conversation]:

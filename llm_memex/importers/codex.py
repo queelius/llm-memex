@@ -58,11 +58,18 @@ import re
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from llm_memex.importers import parse_timestamp
+from llm_memex.importers import (
+    Item,
+    link_batch_parents,
+    load_all,
+    parents_first,
+    parse_timestamp,
+    stat_fingerprint,
+)
 from llm_memex.models import (
     Conversation,
     Message,
@@ -319,10 +326,17 @@ def detect_file(path: str) -> bool:
 
 
 def detect(path: str) -> bool:
-    """A Codex rollout file, or a directory containing any."""
+    """A Codex rollout file, a directory containing any, or a Codex home.
+
+    For a Codex home (a directory holding ``sessions/`` or
+    ``archived_sessions/``) only those two trees are looked at.
+    """
     p = Path(path)
     if p.is_dir():
-        return any(detect_file(str(f)) for f in _iter_rollout_files(p))
+        roots = _session_roots(p) or [p]
+        return any(
+            detect_file(str(f)) for root in roots for f in _iter_rollout_files(root)
+        )
     return detect_file(path)
 
 
@@ -397,18 +411,48 @@ def _probe_thread_id(
 ) -> Optional[str]:
     """Thread id from *path*'s header record, read once per file.
 
-    When *headers* is given, the header of a ``.jsonl.zst`` file is kept
-    there (keyed by ``str(path)``) for :func:`_load_segments`, so each
-    compressed file spawns ``zstd`` for its header once, not twice. Plain
-    files are cheap to re-read and are not kept.
+    When *headers* is given, each file's header (reduced by
+    :func:`_slim_header`) is kept there, keyed by ``str(path)``, for
+    :func:`_load_segments` and :func:`iter_items`: a compressed file spawns
+    ``zstd`` for its header once, and a thread's parent link is known
+    without reading the thread.
     """
     key = path.resolve()
     if key not in known_tids:
         first = _first_record(str(path))
-        if headers is not None and _is_zst(str(path)):
-            headers[str(path)] = first
+        if headers is not None:
+            headers[str(path)] = _slim_header(first)
         known_tids[key] = _thread_id_from(first)
     return known_tids[key]
+
+
+# Header fields the importer reads (layout detection, thread metadata). A
+# session_meta record also carries the base instructions, often tens of KB;
+# the header cache keeps only these, so holding one per file stays small.
+_HEADER_META_KEYS = ("id", "timestamp", "cwd", "git", "cli_version",
+                     "source", "originator")
+
+
+def _slim_header(first: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """*first* reduced to what :func:`_layout`, :func:`_header_meta` and
+    :func:`_load_segments` read; None stays None."""
+    if first is None:
+        return None
+    layout = _layout(first)
+    if layout == LAYOUT_2:
+        payload = first["payload"]
+        slim: Dict[str, Any] = {
+            "type": "session_meta",
+            "payload": {k: payload[k] for k in _HEADER_META_KEYS if k in payload},
+        }
+        if "ordinal" in first:
+            slim["ordinal"] = first["ordinal"]
+        return slim
+    if layout == LAYOUT_1:
+        slim = {k: first[k] for k in _HEADER_META_KEYS if k in first}
+        slim["instructions"] = None  # its presence marks layout 1
+        return slim
+    return first
 
 
 def _group_rollouts(
@@ -633,7 +677,7 @@ def _load_segments(
     keys: Counter = Counter()
     for path in paths:
         if headers is not None and path in headers:
-            first = headers.pop(path)  # read while grouping (zstd spawned once)
+            first = headers.get(path)  # read while grouping (zstd spawned once)
         else:
             first = _first_record(path)
         layout = _layout(first) if first is not None else None
@@ -1068,58 +1112,28 @@ def _import_thread(
     return conv
 
 
-def _parents_first(convs: List[Conversation]) -> List[Conversation]:
-    """Link subagents to parents present in this import; parents come first.
+def _assemble(p: Path) -> Tuple[Dict[str, List[str]], Dict[str, str],
+                                Dict[str, Optional[Dict[str, Any]]]]:
+    """Group the rollout files under *p* into whole threads.
 
-    ``parent_conversation_id`` is a foreign key, so a child may only point at
-    a conversation saved before it. A parent missing from the import (its
-    file was pruned) leaves the link unset here; ``metadata.parent_thread_id``
-    still records it, and a link made by an earlier import is kept (the DB
-    upsert does not clear it).
+    Returns ``(threads, corrupt_threads, headers)``: segment paths per
+    thread id in chronological order, threads with an unreadable segment,
+    and the slim header of every file read. When *p* lies inside a Codex
+    home, the other segments of each thread found under *p* are gathered
+    from both ``sessions`` and ``archived_sessions`` without decompressing
+    unrelated sessions. A Codex home itself (a directory holding
+    ``sessions/`` or ``archived_sessions/``) reads exactly those two roots.
     """
-    by_id = {c.id: c for c in convs}
-    for c in convs:
-        parent = c.metadata.get("parent_thread_id")
-        if parent in by_id and parent != c.id:
-            c.parent_conversation_id = parent
-    ordered: List[Conversation] = []
-    placed: set = set()
-
-    def place(c: Conversation, trail: frozenset) -> None:
-        if c.id in placed:
-            return
-        parent = by_id.get(c.parent_conversation_id or "")
-        if parent is not None and parent.id in trail:
-            c.parent_conversation_id = None  # cycle: drop the link, keep the row
-        elif parent is not None:
-            place(parent, trail | {c.id})
-        placed.add(c.id)
-        ordered.append(c)
-
-    for c in convs:
-        place(c, frozenset())
-    return ordered
-
-
-def import_path(path: str, *, full: bool = False) -> List[Conversation]:
-    """Import one rollout file, or every rollout file under a directory.
-
-    *full* keeps tool calls, reasoning summaries and inter-agent messages
-    (the ``codex_full`` importer); the default keeps the conversation only.
-
-    Threads are always assembled whole: when *path* lies inside a Codex
-    home (``<home>/sessions/...`` or ``<home>/archived_sessions/...``), the
-    other segments of each thread found under *path* are gathered from both
-    trees without decompressing unrelated sessions.
-    """
-    p = Path(path)
-    skipped: Counter = Counter()
-    files = list(_iter_rollout_files(p)) if p.is_dir() else [p]
     known_tids: Dict[Path, Optional[str]] = {}
     headers: Dict[str, Optional[Dict[str, Any]]] = {}
+    roots = _session_roots(p) if p.is_dir() else []
+    if roots:  # a Codex home: only its session trees, never the rest
+        files = [f for root in roots for f in _iter_rollout_files(root)]
+    else:
+        files = list(_iter_rollout_files(p)) if p.is_dir() else [p]
     threads, corrupt_threads = _group_rollouts(files, known_tids, headers)
-    home = _codex_home(p)
-    if home is not None and threads:
+    home = p if roots else _codex_home(p)
+    if home is not None and threads and not roots:
         target_tids = set(threads)
         p_resolved = p.resolve()
         seen_resolved = {f.resolve() for f in files}
@@ -1143,7 +1157,32 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
             corrupt_threads = {
                 tid: c for tid, c in all_corrupt.items() if tid in target_tids
             }
-    convs: List[Conversation] = []
+    return threads, corrupt_threads, headers
+
+
+def _spawn_parent(header: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The parent thread id a subagent's header names, if any."""
+    if header is None or _layout(header) is None:
+        return None
+    sub = _subagent(_header_meta(header).get("source"))
+    spawn = sub.get("thread_spawn") if sub else None
+    pid = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+    return pid if isinstance(pid, str) and pid else None
+
+
+def iter_items(path: str, *, full: bool = False) -> Iterator[Item]:
+    """One :class:`Item` per thread under *path*, parents first.
+
+    The fingerprint covers every segment's path, size and mtime, the
+    thread's ``session_index.jsonl`` title and the mode, so a thread whose
+    files and title are unchanged is never decompressed or parsed.
+    """
+    p = Path(path)
+    skipped: Counter = Counter()
+    threads, corrupt_threads, headers = _assemble(p)
+    source_type = "codex_full" if full else "codex"
+    loaded = {"convs": 0}
+    items: List[Item] = []
     for tid, paths in threads.items():
         if tid in corrupt_threads:
             skipped["<thread failed>"] += 1
@@ -1152,18 +1191,59 @@ def import_path(path: str, *, full: bool = False) -> List[Conversation]:
                 tid, corrupt_threads[tid],
             )
             continue
-        try:
-            conv = _import_thread(paths, skipped, full, headers)
-        except Exception as e:  # one malformed thread must not sink the batch
-            skipped["<thread failed>"] += 1
-            logger.warning("Skipping Codex thread %s (%s): %s", tid, paths[0], e)
-            continue
-        if conv is not None:
-            convs.append(conv)
+        title = _thread_name(paths[0], tid)
+        items.append(Item(
+            id=tid,
+            source_type=source_type,
+            fingerprint=stat_fingerprint(paths, source_type, title),
+            parent_id=_spawn_parent(headers.get(paths[0])),
+            load=partial(_load_thread, tid, paths, skipped, full, headers, loaded),
+        ))
+
+    def _drop(item: Item) -> None:
+        item.parent_id = None
+
+    yield from parents_first(
+        items, key=lambda i: i.id, parent=lambda i: i.parent_id, drop_parent=_drop,
+    )
     if skipped:
         logger.info(
-            "Codex%s import: %d conversation(s); skipped records by type: %s",
+            "Codex%s import: %d thread(s), %d read; skipped records by type: %s",
             " (full)" if full else "",
-            len(convs), dict(skipped.most_common()),
+            len(items), loaded["convs"], dict(skipped.most_common()),
         )
-    return _parents_first(convs)
+
+
+def _load_thread(
+    tid: str,
+    paths: List[str],
+    skipped: Counter,
+    full: bool,
+    headers: Dict[str, Optional[Dict[str, Any]]],
+    loaded: Dict[str, int],
+) -> Optional[Conversation]:
+    try:
+        conv = _import_thread(paths, skipped, full, headers)
+    except Exception as e:  # one malformed thread must not sink the batch
+        skipped["<thread failed>"] += 1
+        logger.warning("Skipping Codex thread %s (%s): %s", tid, paths[0], e)
+        return None
+    finally:
+        for seg in paths:  # read once; free the cached headers
+            headers.pop(seg, None)
+    if conv is not None:
+        loaded["convs"] += 1
+    return conv
+
+
+def import_path(path: str, *, full: bool = False) -> List[Conversation]:
+    """Import one rollout file, every rollout file under a directory, or a
+    Codex home's ``sessions`` and ``archived_sessions``.
+
+    *full* keeps tool calls, reasoning summaries and inter-agent messages
+    (the ``codex_full`` importer); the default keeps the conversation only.
+    Threads are always assembled whole (see :func:`_assemble`). Subagents
+    are linked to parents in the same import; parents come first.
+    """
+    convs = load_all(iter_items(path, full=full))
+    return link_batch_parents(convs, "parent_thread_id")

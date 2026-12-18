@@ -9,10 +9,11 @@ enables auditing tool usage, replaying sessions, and analyzing thinking patterns
 """
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
+from llm_memex.importers import Item, load_all, stat_fingerprint
 from llm_memex.models import (
     Conversation, Message,
     media_block, text_block, thinking_block, tool_use_block, tool_result_block,
@@ -23,7 +24,7 @@ from llm_memex.importers._claude_code_common import (
     parse_records,
     extract_session_metadata,
     build_conversation,
-    import_directory,
+    iter_session_items,
     find_subagent_files,
     extract_agent_id,
     unique_message_id,
@@ -46,10 +47,44 @@ def import_path(path: str) -> List[Conversation]:
     For each parent session, also imports its subagent files with parent links.
     Parents are returned before children to satisfy FK ordering.
     """
-    p = Path(path)
-    if p.is_dir():
-        return _import_directory_with_subagents(path)
-    return _import_single_with_subagents(path)
+    return load_all(iter_items(path))
+
+
+def iter_items(path: str) -> Iterator[Item]:
+    """One item per session file, each followed by its subagents' items.
+
+    Every item's fingerprint is its own file's path, size and mtime, so an
+    unchanged session or subagent transcript is never parsed. A subagent is
+    read only when its parent session has messages (or was not re-read
+    because it is unchanged).
+    """
+    return iter_session_items(
+        path, _import_single, "claude_code_full", with_subagents=_subagent_items,
+    )
+
+
+def _subagent_items(session_file: Path, session_id: str,
+                    parent_state: Dict[str, Any]) -> Iterator[Item]:
+    """Items for the subagent files of one session (see ``iter_items``)."""
+    for sub_path in find_subagent_files(str(session_file)):
+        agent_id = extract_agent_id(sub_path)
+
+        def load(sub_path=sub_path) -> Optional[Conversation]:
+            if parent_state.get("empty"):
+                return None  # as before: no subagents without their session
+            try:
+                return _import_subagent(sub_path, session_id)
+            except Exception as e:
+                logger.warning("Skipping subagent %s: %s", sub_path, e)
+                return None
+
+        yield Item(
+            id=f"{session_id}:{agent_id}",
+            source_type="claude_code_full",
+            fingerprint=stat_fingerprint([sub_path], "claude_code_full"),
+            parent_id=session_id,
+            load=load,
+        )
 
 
 def _convert_media_block(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -322,43 +357,3 @@ def _import_subagent(subagent_path: Path, parent_session_id: str) -> Optional[Co
         conv.tags.append(extra_tag)
 
     return conv
-
-
-def _attach_subagents(result: List[Conversation], parent: Conversation, source_file: str) -> None:
-    """Import subagent files for a parent session and append to result list."""
-    for sub_path in find_subagent_files(source_file):
-        try:
-            child = _import_subagent(sub_path, parent.id)
-            if child:
-                result.append(child)
-        except Exception as e:
-            logger.warning("Skipping subagent %s: %s", sub_path, e)
-
-
-def _import_single_with_subagents(path: str) -> List[Conversation]:
-    """Import a single session file plus its subagents."""
-    parents = _import_single(path)
-    if not parents:
-        return []
-
-    parent = parents[0]
-    result = [parent]
-    _attach_subagents(result, parent, path)
-    return result
-
-
-def _import_directory_with_subagents(path: str) -> List[Conversation]:
-    """Import a directory of sessions, including subagents for each parent.
-
-    Parents are returned before children to satisfy FK ordering.
-    """
-    parents = import_directory(path, _import_single, skip_subagents=True)
-
-    result = []
-    for parent in parents:
-        result.append(parent)
-        source_file = parent.metadata.get("_provenance", {}).get("source_file")
-        if source_file:
-            _attach_subagents(result, parent, source_file)
-
-    return result

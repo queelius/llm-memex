@@ -113,3 +113,188 @@ class TestSkipBeforeFold:
         code, out, _ = _cli("import", projects, "--format", "claude_code_full",
                             "--db", db_dir)
         assert code == 0 and "Imported 3 conversation(s)" in out
+
+
+def _codex_thread(root: Path, tid: str, *, parent: str | None = None,
+                  turns: int = 1) -> Path:
+    """A layout-2 Codex rollout for thread *tid* under *root* (a Codex home)."""
+    day = root / "sessions" / "2026" / "07" / "01"
+    day.mkdir(parents=True, exist_ok=True)
+    source = (
+        {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}}
+        if parent else "cli"
+    )
+    records = [{
+        "timestamp": "2026-07-01T10:00:00Z", "type": "session_meta", "ordinal": 0,
+        "payload": {"id": tid, "timestamp": "2026-07-01T10:00:00Z", "cwd": "/w",
+                    "originator": "codex-tui", "cli_version": "0.150.0",
+                    "source": source, "instructions": "x" * 2000},
+    }]
+    for i in range(turns):
+        for role, kind in (("user", "input_text"), ("assistant", "output_text")):
+            records.append({
+                "timestamp": f"2026-07-01T10:00:{len(records):02d}Z",
+                "type": "response_item", "ordinal": len(records),
+                "payload": {"type": "message", "role": role,
+                            "content": [{"type": kind, "text": f"synthetic {role} {i}"}]},
+            })
+    path = day / f"rollout-2026-07-01T10-00-00-{tid}.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    return path
+
+
+class TestSkipBeforeParse:
+    """llm-A-P1: an unchanged source file is not read at all."""
+
+    def _forbid(self, monkeypatch, module, *names):
+        def boom(*a, **k):
+            raise AssertionError("parsed an unchanged source")
+        for name in names:
+            monkeypatch.setattr(module, name, boom)
+
+    def test_claude_code_unchanged_rerun_does_not_parse(self, projects, tmp_path,
+                                                         monkeypatch):
+        from llm_memex.importers import claude_code_full as ccf
+
+        db_dir = tmp_path / "db"
+        sub = projects / "-w-proj" / "sess-0" / "subagents" / "agent-a1.jsonl"
+        _session(sub, "sess-0")  # a subagent transcript of sess-0
+        code, out, _ = _cli("import", projects, "--db", db_dir)
+        assert code == 0 and "Imported 4 conversation(s)" in out
+        self._forbid(monkeypatch, ccf, "_import_single", "_import_subagent")
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert code == 0, err
+        assert "Imported 0 conversation(s) (4 unchanged)" in out
+        assert "4 unchanged source(s) skipped without parsing" in err
+
+    def test_a_touched_file_is_parsed_once_then_skipped(self, projects, tmp_path,
+                                                        monkeypatch):
+        import os
+        from llm_memex.importers import claude_code_full as ccf
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        f = projects / "-w-proj" / "sess-2.jsonl"
+        st = f.stat()
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert "Imported 0 conversation(s) (3 unchanged)" in out
+        assert "2 unchanged source(s) skipped without parsing" in err
+        self._forbid(monkeypatch, ccf, "_import_single")
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert code == 0 and "3 unchanged source(s) skipped without parsing" in err
+
+    def test_fingerprints_backfill_on_a_db_from_before_them(self, projects, tmp_path,
+                                                            monkeypatch):
+        from llm_memex.importers import claude_code_full as ccf
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            db.conn.execute("UPDATE provenance SET source_fingerprint=NULL")
+            db.conn.commit()
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert "(3 unchanged)" in out and "skipped without parsing" not in err
+        self._forbid(monkeypatch, ccf, "_import_single")
+        code, out, err = _cli("import", projects, "--db", db_dir)
+        assert code == 0 and "3 unchanged source(s) skipped without parsing" in err
+
+    def test_force_parses_everything(self, projects, tmp_path):
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        code, out, err = _cli("import", projects, "--db", db_dir, "--force")
+        assert "Imported 3 conversation(s)" in out
+        assert "skipped without parsing" not in err
+
+    def test_codex_unchanged_threads_are_not_read(self, tmp_path, monkeypatch):
+        from llm_memex.importers import codex as codex_mod
+
+        home = tmp_path / ".codex"
+        _codex_thread(home, "th-parent")
+        _codex_thread(home, "th-child", parent="th-parent")
+        db_dir = tmp_path / "db"
+        code, out, err = _cli("import", home, "--format", "codex_full", "--db", db_dir)
+        assert code == 0 and "Imported 2 conversation(s)" in out, err
+        with Database(str(db_dir), readonly=True) as db:
+            child = db.load_conversation("th-child")
+            assert child.parent_conversation_id == "th-parent"
+        self._forbid(monkeypatch, codex_mod, "_import_thread")
+        code, out, err = _cli("import", home, "--format", "codex_full", "--db", db_dir)
+        assert code == 0 and "(2 unchanged)" in out
+        assert "2 unchanged source(s) skipped without parsing" in err
+
+    def test_codex_index_title_change_reimports(self, tmp_path):
+        home = tmp_path / ".codex"
+        _codex_thread(home, "th-a")
+        db_dir = tmp_path / "db"
+        _cli("import", home, "--format", "codex_full", "--db", db_dir)
+        (home / "session_index.jsonl").write_text(
+            json.dumps({"id": "th-a", "thread_name": "Renamed thread"}) + "\n"
+        )
+        code, out, _ = _cli("import", home, "--format", "codex_full", "--db", db_dir)
+        assert "Imported 1 conversation(s)" in out
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("th-a").title == "Renamed thread"
+
+    def test_a_child_saved_before_its_parent_is_left_unlinked_then_linked(
+        self, tmp_path
+    ):
+        home = tmp_path / ".codex"
+        _codex_thread(home, "th-child", parent="th-parent")
+        db_dir = tmp_path / "db"
+        _cli("import", home, "--format", "codex_full", "--db", db_dir)
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("th-child").parent_conversation_id is None
+        _codex_thread(home, "th-parent")
+        _cli("import", home, "--format", "codex_full", "--db", db_dir, "--force")
+        with Database(str(db_dir), readonly=True) as db:
+            assert db.load_conversation("th-child").parent_conversation_id == "th-parent"
+
+
+class TestItemHelpers:
+    def test_stat_fingerprint_changes_with_size_mtime_and_side_inputs(self, tmp_path):
+        import os
+        from llm_memex.importers import stat_fingerprint
+
+        f = tmp_path / "a.jsonl"
+        f.write_text("x")
+        fp = stat_fingerprint([f], "t")
+        assert fp.startswith("stat1:") and fp == stat_fingerprint([f], "t")
+        assert stat_fingerprint([f], "t", "title") != fp
+        st = f.stat()
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+        assert stat_fingerprint([f], "t") != fp
+        assert stat_fingerprint([tmp_path / "missing"], "t") is None
+
+    def test_parents_first_is_iterative_and_breaks_cycles(self):
+        from llm_memex.importers import parents_first
+
+        n = 20_000  # deeper than the recursion limit
+        nodes = [{"id": f"n{i}", "parent": f"n{i - 1}" if i else None}
+                 for i in reversed(range(n))]
+        ordered = parents_first(nodes, key=lambda d: d["id"],
+                                parent=lambda d: d["parent"],
+                                drop_parent=lambda d: d.update(parent=None))
+        assert [d["id"] for d in ordered] == [f"n{i}" for i in range(n)]
+
+        a = {"id": "a", "parent": "b"}
+        b = {"id": "b", "parent": "a"}
+        ordered = parents_first([a, b], key=lambda d: d["id"],
+                                parent=lambda d: d["parent"],
+                                drop_parent=lambda d: d.update(parent=None))
+        assert [d["id"] for d in ordered] == ["b", "a"]
+        assert b["parent"] is None and a["parent"] == "b"
+
+
+class TestAdditiveColumns:
+    def test_opening_an_old_db_adds_the_fingerprint_column(self, tmp_path):
+        db_dir = tmp_path / "db"
+        with Database(str(db_dir)) as db:
+            db.conn.execute("ALTER TABLE provenance DROP COLUMN source_fingerprint")
+            db.conn.commit()
+        with Database(str(db_dir), readonly=True) as db:  # read-only: no change
+            cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(provenance)")}
+            assert "source_fingerprint" not in cols
+        with Database(str(db_dir)) as db:
+            cols = {r["name"] for r in db.conn.execute("PRAGMA table_info(provenance)")}
+            assert "source_fingerprint" in cols

@@ -34,10 +34,18 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from functools import partial
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 from urllib.parse import unquote, urlparse
 
-from llm_memex.importers import parse_timestamp
+from llm_memex.importers import (
+    Item,
+    link_batch_parents,
+    load_all,
+    parents_first,
+    parse_timestamp,
+    stat_fingerprint,
+)
 from llm_memex.models import (
     Conversation,
     Message,
@@ -874,38 +882,6 @@ def _import_transcript_file(
     return conv
 
 
-def _parents_first(convs: List[Conversation]) -> List[Conversation]:
-    """Link child conversations to parents present in this import; parents first.
-
-    ``parent_conversation_id`` is a foreign key, so a child may only set the
-    column when its parent is saved before it. ``metadata.parent_conversation_id``
-    always preserves the parent ID even when the parent is missing.
-    """
-    by_id = {c.id: c for c in convs}
-    for c in convs:
-        parent = c.metadata.get("parent_conversation_id")
-        if isinstance(parent, str) and parent in by_id and parent != c.id:
-            c.parent_conversation_id = parent
-
-    ordered: List[Conversation] = []
-    placed: Set[str] = set()
-
-    def place(c: Conversation, trail: frozenset) -> None:
-        if c.id in placed:
-            return
-        parent = by_id.get(c.parent_conversation_id or "")
-        if parent is not None and parent.id in trail:
-            c.parent_conversation_id = None  # cycle: drop FK link, keep metadata & row
-        elif parent is not None:
-            place(parent, trail | {c.id})
-        placed.add(c.id)
-        ordered.append(c)
-
-    for c in convs:
-        place(c, frozenset())
-    return ordered
-
-
 def _import_target(
     target: _TranscriptTarget,
     summaries: Dict[str, _SummaryRow],
@@ -938,43 +914,80 @@ def _import_target(
     return None
 
 
-def import_path(path: str) -> List[Conversation]:
-    """Import an agy root, brain/session/logs directory, or single transcript file."""
+def iter_items(path: str) -> Iterator[Item]:
+    """One item per conversation UUID under *path*, parents first.
+
+    The fingerprint covers the transcript files (full and truncated), their
+    sizes and mtimes, and the conversation's summary row, so an unchanged
+    conversation is never parsed. The summaries DB is read once.
+    """
     p = Path(path)
     targets = _discover_targets(p)
     if not targets:
-        return []
-
+        return
     summaries = _load_summaries(_find_root(p))
     skipped: Counter = Counter()
-    convs: List[Conversation] = []
+    totals = {"convs": 0, "messages": 0, "failed": 0}
+    items: List[Item] = []
     seen_conv_ids: Set[str] = set()
-    failed = 0
-
     for target in targets:
         if target.conversation_id in seen_conv_ids:
             continue
         seen_conv_ids.add(target.conversation_id)
-        try:
-            conv = _import_target(target, summaries, skipped)
-        except Exception:
-            failed += 1
-            skipped["<conversation failed>"] += 1
-            continue
-        if conv is not None:
-            convs.append(conv)
+        summary = summaries.get(target.conversation_id)
+        files = [f for f in (target.full_path, target.truncated_path) if f is not None]
+        items.append(Item(
+            id=target.conversation_id,
+            source_type="agy",
+            fingerprint=stat_fingerprint(
+                files, "agy", summary.hash_payload() if summary else None,
+            ),
+            parent_id=summary.parent_conversation_id if summary else None,
+            load=partial(_load_target, target, summaries, skipped, totals),
+        ))
 
-    total_messages = sum(c.message_count for c in convs)
-    if failed:
+    def _drop(item: Item) -> None:
+        item.parent_id = None
+
+    yield from parents_first(
+        items, key=lambda i: i.id, parent=lambda i: i.parent_id, drop_parent=_drop,
+    )
+    if totals["failed"]:
         logger.warning(
             "Antigravity import: %d conversation(s) failed to import",
-            failed,
+            totals["failed"],
         )
-    if skipped or convs:
+    if skipped or totals["convs"]:
         logger.info(
             "Antigravity import: %d conversation(s), %d message(s); counts: %s",
-            len(convs),
-            total_messages,
+            totals["convs"],
+            totals["messages"],
             dict(skipped.most_common()),
         )
-    return _parents_first(convs)
+
+
+def _load_target(
+    target: _TranscriptTarget,
+    summaries: Dict[str, _SummaryRow],
+    skipped: Counter,
+    totals: Dict[str, int],
+) -> Optional[Conversation]:
+    try:
+        conv = _import_target(target, summaries, skipped)
+    except Exception:
+        totals["failed"] += 1
+        skipped["<conversation failed>"] += 1
+        return None
+    if conv is not None:
+        totals["convs"] += 1
+        totals["messages"] += conv.message_count
+    return conv
+
+
+def import_path(path: str) -> List[Conversation]:
+    """Import an agy root, brain/session/logs directory, or single transcript file.
+
+    Children are linked to parents in the same import; parents come first.
+    """
+    convs = load_all(iter_items(path))
+    return link_batch_parents(convs, "parent_conversation_id")

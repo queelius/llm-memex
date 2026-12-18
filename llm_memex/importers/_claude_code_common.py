@@ -8,8 +8,9 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Any, Set
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set
 
+from llm_memex.importers import Item, stat_fingerprint
 from llm_memex.models import Conversation, Message
 
 logger = logging.getLogger(__name__)
@@ -87,18 +88,19 @@ class MessageTreeBuilder:
         return None  # whole ancestor chain skipped: treat as a root
 
 
-def detect_file(path: str) -> bool:
-    """Check if a single file is a Claude Code JSONL session transcript.
+def sniff_session_id(path: str) -> Optional[str]:
+    """The session id of a Claude Code JSONL transcript, or None if it is not one.
 
     Checks the first few records for a sessionId and a known event type.
     Some sessions start with file-history-snapshot records before the first
-    conversation event, so we scan up to 10 lines.
+    conversation event, so we scan up to 10 lines. The first sessionId seen
+    is the one :func:`extract_session_metadata` makes the conversation id.
     """
     try:
         if not path.endswith(".jsonl"):
-            return False
+            return None
         has_known_type = False
-        has_session_id = False
+        session_id = None
         # errors="replace" tolerates corrupt (non-UTF8) bytes; the per-line JSON
         # try/except then skips any line the replacement made unparseable.
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -112,15 +114,22 @@ def detect_file(path: str) -> bool:
                     record = json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
+                if not isinstance(record, dict):
+                    continue
                 if record.get("type") in KNOWN_EVENT_TYPES:
                     has_known_type = True
-                if record.get("sessionId"):
-                    has_session_id = True
-                if has_known_type and has_session_id:
-                    return True
-        return False
+                if session_id is None and record.get("sessionId"):
+                    session_id = record["sessionId"]
+                if has_known_type and session_id is not None:
+                    return session_id if isinstance(session_id, str) else str(session_id)
+        return None
     except (IOError, OSError):
-        return False
+        return None
+
+
+def detect_file(path: str) -> bool:
+    """Check if a single file is a Claude Code JSONL session transcript."""
+    return sniff_session_id(path) is not None
 
 
 def detect(path: str) -> bool:
@@ -298,49 +307,6 @@ def build_conversation(
     return conv
 
 
-def import_directory(
-    path: str,
-    import_fn: Callable[[str], List[Conversation]],
-    skip_subagents: bool = True,
-) -> List[Conversation]:
-    """Walk a directory, detect Claude Code JSONL files, and import each.
-
-    Args:
-        path: Directory path to scan.
-        import_fn: Function that imports a single JSONL file, returning List[Conversation].
-        skip_subagents: If True (default), skip files in subagents/ directories.
-    """
-    p = Path(path)
-    convs = []
-    n_detected = 0
-    n_subagent = 0
-    n_empty = 0
-    n_errored = 0
-    for jsonl in sorted(p.rglob("*.jsonl")):
-        if skip_subagents and any(part == "subagents" for part in jsonl.parts):
-            n_subagent += 1
-            continue
-        if not detect_file(str(jsonl)):
-            continue
-        n_detected += 1
-        try:
-            result = import_fn(str(jsonl))
-        except Exception as e:
-            n_errored += 1
-            logger.warning("Skipping %s: %s", jsonl, e)
-            continue
-        if result:
-            convs.extend(result)
-        else:
-            n_empty += 1
-    logger.info(
-        "Directory import: %d detected, %d with messages, "
-        "%d empty, %d subagent skipped, %d errored",
-        n_detected, len(convs), n_empty, n_subagent, n_errored,
-    )
-    return convs
-
-
 def find_subagent_files(session_path: str) -> List[Path]:
     """Find subagent JSONL files for a session.
 
@@ -359,3 +325,72 @@ def find_subagent_files(session_path: str) -> List[Path]:
 def extract_agent_id(subagent_path: Path) -> str:
     """Extract the agent ID from a subagent file path (stem of the filename)."""
     return subagent_path.stem
+
+
+def iter_session_items(
+    path: str,
+    import_fn: Callable[[str], List[Conversation]],
+    source_type: str,
+    *,
+    with_subagents: Optional[Callable[[Path, str, Dict[str, Any]], Iterator[Item]]] = None,
+) -> Iterator[Item]:
+    """One :class:`Item` per session file under *path* (or *path* itself).
+
+    The item id is the session id read from the file's first lines, and its
+    fingerprint is the file's path, size and mtime, so an unchanged session
+    is never parsed. *with_subagents* yields a session's subagent items
+    right after it (parents first). A session that fails to parse is logged
+    and skipped, never fatal to the batch.
+    """
+    p = Path(path)
+    counts = {"detected": 0, "convs": 0, "empty": 0, "subagent": 0, "errored": 0}
+
+    def load(file: Path, state: Dict[str, Any]) -> Optional[Conversation]:
+        try:
+            result = import_fn(str(file))
+        except Exception as e:
+            counts["errored"] += 1
+            logger.warning("Skipping %s: %s", file, e)
+            state["empty"] = True
+            return None
+        if not result:
+            counts["empty"] += 1
+            state["empty"] = True
+            return None
+        counts["convs"] += 1
+        return result[0]
+
+    if p.is_dir():
+        files = []
+        for jsonl in sorted(p.rglob("*.jsonl")):
+            if any(part == "subagents" for part in jsonl.parts):
+                counts["subagent"] += 1
+                continue
+            files.append(jsonl)
+    else:
+        files = [p]
+    for file in files:
+        sid = sniff_session_id(str(file))
+        if sid is None:
+            if p.is_dir():
+                continue
+            # A named file is read even when its first lines are odd, as
+            # import_path always did; without a session id it cannot be
+            # skipped before parsing.
+            fingerprint = None
+            sid = file.stem
+        else:
+            fingerprint = stat_fingerprint([file], source_type)
+        counts["detected"] += 1
+        state: Dict[str, Any] = {}
+        yield Item(id=sid, source_type=source_type, fingerprint=fingerprint,
+                   load=lambda f=file, st=state: load(f, st))
+        if with_subagents is not None:
+            yield from with_subagents(file, sid, state)
+    if p.is_dir():
+        logger.info(
+            "Directory import: %d detected, %d with messages read, "
+            "%d empty, %d subagent skipped, %d errored",
+            counts["detected"], counts["convs"], counts["empty"],
+            counts["subagent"], counts["errored"],
+        )

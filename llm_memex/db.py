@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS provenance (
     imported_at DATETIME NOT NULL,
     importer_version TEXT,
     source_format TEXT,
+    source_fingerprint TEXT,
     PRIMARY KEY (conversation_id, source_type)
 );
 CREATE TABLE IF NOT EXISTS notes (
@@ -363,6 +364,19 @@ def _migrate_to_v8(conn):
     conn.commit()
 
 
+# Cheap additive steps run when a writable connection opens a DB of any
+# version: each is an ALTER TABLE ... ADD COLUMN (a schema-only change, no
+# row is rewritten) or a CREATE ... IF NOT EXISTS of an empty object. Fresh
+# databases get the same columns from SCHEMA_SQL. Read-only connections
+# skip them, so code reading these columns must tolerate their absence.
+_ADDITIVE_COLUMNS = (
+    # (table, column, declaration)
+    # The stat fingerprint of the files an importer read (iter_items): lets
+    # an unchanged source be skipped before it is parsed.
+    ("provenance", "source_fingerprint", "TEXT"),
+)
+
+
 MIGRATIONS: Dict[int, callable] = {
     1: _migrate_to_v2,
     2: _migrate_to_v3,
@@ -570,6 +584,7 @@ class Database:
         # Dedicated read-only connection for agent-supplied SQL, opened on
         # first use; see execute_agent_sql.
         self._agent_conn: Optional[sqlite3.Connection] = None
+        self._tx_depth = 0
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = _dict_factory
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -622,6 +637,25 @@ class Database:
         else:
             # DB with version table: apply any pending migrations
             self._apply_migrations()
+        if not self.readonly:
+            self._ensure_additive()
+
+    def _columns(self, table: str) -> set:
+        return {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+
+    def _ensure_additive(self) -> None:
+        """Run the cheap additive steps (see ``_ADDITIVE_COLUMNS``)."""
+        changed = False
+        cols: Dict[str, set] = {}
+        for table, column, decl in _ADDITIVE_COLUMNS:
+            if table not in cols:
+                cols[table] = self._columns(table)
+            if column not in cols[table]:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                cols[table].add(column)
+                changed = True
+        if changed:
+            self.conn.commit()
 
     def _create_missing_tables(self):
         """Create tables that don't yet exist, without touching existing tables.
@@ -669,6 +703,30 @@ class Database:
             self.conn.execute(
                 "UPDATE schema_version SET version=?", (current,)
             )
+            self.conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Group writes into one transaction, committed once at the end.
+
+        Write methods called inside commit nothing themselves; an exception
+        rolls the whole group back. Nested blocks join the outermost one.
+        """
+        self._tx_depth += 1
+        try:
+            yield self
+        except BaseException:
+            self._tx_depth -= 1
+            if self._tx_depth == 0 and self.conn is not None:
+                self.conn.rollback()
+            raise
+        self._tx_depth -= 1
+        if self._tx_depth == 0:
+            self.conn.commit()
+
+    def _commit(self) -> None:
+        """Commit, unless inside :meth:`transaction` (which commits at its end)."""
+        if self._tx_depth == 0:
             self.conn.commit()
 
     def __enter__(self):
@@ -881,6 +939,37 @@ class Database:
             and row["importer_version"] == importer_version
             and row["source_hash"] == source_hash
         )
+
+    def fingerprint_unchanged(self, conv_id: str, source_type: str,
+                              importer_version: Optional[str],
+                              fingerprint: str) -> bool:
+        """True when *conv_id* was last imported from files with this stat
+        fingerprint by this importer revision: the import skips it without
+        reading the source (llm-A-P1)."""
+        if importer_version is None:
+            return False
+        row = self.conn.execute(
+            "SELECT importer_version, source_fingerprint FROM provenance "
+            "WHERE conversation_id=? AND source_type=?",
+            (conv_id, source_type),
+        ).fetchone()
+        return (
+            row is not None
+            and row["importer_version"] == importer_version
+            and row["source_fingerprint"] == fingerprint
+        )
+
+    def set_source_fingerprint(self, conv_id: str, source_type: str,
+                               fingerprint: Optional[str]) -> None:
+        """Record the stat fingerprint of a source found unchanged after
+        parsing (a touched file, or the first run after an upgrade), so the
+        next run skips it before parsing."""
+        self.conn.execute(
+            "UPDATE provenance SET source_fingerprint=? "
+            "WHERE conversation_id=? AND source_type=?",
+            (fingerprint, conv_id, source_type),
+        )
+        self._commit()
 
     def existing_conversation_ids(self, ids: List[str]) -> set:
         """The subset of *ids* that are stored conversations."""
@@ -1922,21 +2011,23 @@ class Database:
         source_hash: str | None = None,
         importer_version: str | None = None,
         source_format: str | None = None,
+        source_fingerprint: str | None = None,
     ) -> None:
         now = imported_at or _fmt_dt(datetime.now())
         try:
             self.conn.execute(
                 "INSERT OR REPLACE INTO provenance "
                 "(conversation_id,source_type,source_file,source_id,"
-                "source_hash,imported_at,importer_version,source_format) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "source_hash,imported_at,importer_version,source_format,"
+                "source_fingerprint) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     conversation_id, source_type, source_file,
                     source_id, source_hash, now, importer_version,
-                    source_format,
+                    source_format, source_fingerprint,
                 ),
             )
-            self.conn.commit()
+            self._commit()
         except Exception:
             self.conn.rollback()
             raise
