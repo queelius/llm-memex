@@ -148,10 +148,20 @@ _SPA_PACKAGE = "llm_memex.exporters"
 _MARKER = re.compile(r"/\*@spa:([a-z_]+)@\*/")
 
 
+# Parts followed by a blank line on the page. The files end in exactly one
+# newline (so they stay clean text files); the separator is added here.
+_BLANK_AFTER = frozenset({
+    "variables.css", "layout.css", "structure.html", "viewer_helpers.js",
+    "core.js", "ui.js", "notes.js", "chat.js",
+})
+
+
 @functools.lru_cache(maxsize=None)
 def _asset(name: str) -> str:
-    """The text of ``spa/<name>`` (bytes decoded as UTF-8, newlines as stored)."""
-    return (resources.files(_SPA_PACKAGE) / "spa" / name).read_bytes().decode("utf-8")
+    """The text of ``spa/<name>`` (bytes decoded as UTF-8, newlines as
+    stored), plus the blank line that follows it on the page."""
+    text = (resources.files(_SPA_PACKAGE) / "spa" / name).read_bytes().decode("utf-8")
+    return text + "\n" if name in _BLANK_AFTER else text
 
 
 def _fill(name: str, **fragments: str) -> str:

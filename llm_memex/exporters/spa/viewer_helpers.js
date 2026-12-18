@@ -133,4 +133,3 @@ async function openChunkedDb(SQL) {
   }
   onDbLoaded();
 }
-

@@ -1059,4 +1059,3 @@ function goHome() {
      home (no URL change, no hashchange). Avoids the double-render. */
   if (!changed) renderHome();
 }
-

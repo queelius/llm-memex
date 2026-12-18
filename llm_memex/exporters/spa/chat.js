@@ -776,4 +776,3 @@ async function downloadArkiv() {
     if (btn) { btn.textContent = "failed: " + err.message; btn.disabled = false; }
   }
 }
-

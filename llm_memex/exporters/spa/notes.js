@@ -225,4 +225,3 @@ function editNote(noteId, btn) {
   }
   ta.addEventListener("blur", finishEdit);
 }
-

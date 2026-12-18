@@ -223,4 +223,3 @@ function fmtDate(iso) {
     return String(iso).substring(0, 10);
   }
 }
-
