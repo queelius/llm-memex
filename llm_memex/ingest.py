@@ -78,6 +78,28 @@ def apply_owned_state(conv: Conversation, owned: OwnedState) -> None:
             incoming.metadata = {**incoming.metadata, ORIGIN_KEY: "user"}
 
 
+# The note fields an arkiv bundle may carry: what track llm-B's exporter and
+# the HTML viewer's download write (marginalia.EXPORT_FIELDS there). The
+# target (conversation_id, message_id, target_kind) comes from where the note
+# rides in the bundle, never from the note itself.
+NOTE_FIELDS = (
+    "id", "text", "kind", "created_at", "updated_at", "anchor_start",
+    "anchor_end", "anchor_hash", "parent_note_id", "archived_at",
+)
+
+
+def _note_row(note, conversation_id, message_id=None):
+    """One arkiv note as a ``merge_arkiv_notes`` row, every field kept."""
+    row = {k: note[k] for k in NOTE_FIELDS if note.get(k) is not None}
+    row["conversation_id"] = conversation_id
+    if message_id is not None:
+        row["message_id"] = message_id
+        row["target_kind"] = "message"
+    else:
+        row["target_kind"] = "conversation"
+    return row
+
+
 def take_arkiv_notes(conv):
     """Pop the arkiv importer's note side channels off *conv*; return note rows.
 
@@ -86,8 +108,10 @@ def take_arkiv_notes(conv):
     ``conv.metadata["_arkiv_conversation_notes"]``. Both are popped here,
     before any save or merge, so they never reach the stored metadata JSON
     (where a note's text would outlive its deletion from ``notes`` and
-    travel in a ``--no-notes`` export). The returned rows go to
-    ``Database.merge_notes`` once the conversation is stored.
+    travel in a ``--no-notes`` export). Each row keeps every field the
+    bundle carries (:data:`NOTE_FIELDS`: times, kind, anchors, reply link,
+    archive state), so the merge can tell a newer edit from an older one.
+    The rows go to :func:`merge_arkiv_notes` once the conversation is stored.
     """
     notes = []
     for msg in conv.messages.values():
@@ -95,36 +119,37 @@ def take_arkiv_notes(conv):
         for n in arkiv_notes or []:
             if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
                 continue
-            notes.append({
-                "id": n["id"],
-                "conversation_id": conv.id,
-                "message_id": msg.id,
-                "target_kind": "message",
-                "text": n["text"],
-            })
-    # Conversation-level notes (no message_id). merge_notes defaults
-    # target_kind="conversation" when message_id is absent.
+            notes.append(_note_row(n, conv.id, msg.id))
     conv_notes = (
         conv.metadata.pop("_arkiv_conversation_notes", None) if conv.metadata else None
     )
     for n in conv_notes or []:
         if not isinstance(n, dict) or not n.get("id") or not n.get("text"):
             continue
-        notes.append({
-            "id": n["id"],
-            "conversation_id": conv.id,
-            "text": n["text"],
-        })
+        notes.append(_note_row(n, conv.id))
     return notes
 
 
+def merge_arkiv_notes(db, notes) -> int:
+    """Write the notes an import carried: the one path from every import
+    mode to the ``notes`` table. Returns the number of notes added.
+
+    The rules are :meth:`Database.merge_notes`'s: a new note keeps every
+    field, the newer of two edits wins (contract C21), a note hard-deleted
+    here stays deleted, and nothing is restored. Track llm-B's
+    ``marginalia.merge_notes`` implements the same rules and also applies
+    archive state (``notes.archived_at``); the A/B merge points this
+    function at it and drops ``Database.merge_notes``'s newer-edit branch,
+    so one implementation remains.
+    """
+    return db.merge_notes(notes) if notes else 0
+
+
 def materialize_arkiv_notes(conv, db):
-    """Pop *conv*'s arkiv note side channels and INSERT OR IGNORE them into
-    the notes table (idempotent on re-imports). The conversation must
-    already be stored."""
-    notes = take_arkiv_notes(conv)
-    if notes:
-        db.merge_notes(notes)
+    """Pop *conv*'s arkiv note side channels and merge them into the notes
+    table (idempotent on re-imports). The conversation must already be
+    stored."""
+    merge_arkiv_notes(db, take_arkiv_notes(conv))
 
 
 def _dt_utc_naive(dt: datetime | None) -> datetime | None:
@@ -485,7 +510,7 @@ class _Saver:
                     conv.id, prov.get("source_type", "unknown"), fingerprint,
                 )
             if pending_notes:
-                self.db.merge_notes(pending_notes)
+                merge_arkiv_notes(self.db, pending_notes)
         return "unchanged"
 
     def save(self, conv, *, fingerprint: Optional[str] = None) -> str:
@@ -515,7 +540,7 @@ class _Saver:
                 if prov and stats["created_conversation"]:
                     self._provenance(conv.id, prov, fingerprint)
                 if pending_notes:
-                    db.merge_notes(pending_notes)
+                    merge_arkiv_notes(db, pending_notes)
             if stats["created_conversation"] or stats["added_messages"] or stats["added_tags"]:
                 self.imported += 1
                 return "imported"
@@ -570,7 +595,7 @@ class _Saver:
             if prov:
                 self._provenance(conv.id, prov, fingerprint)
             if pending_notes:
-                db.merge_notes(pending_notes)
+                merge_arkiv_notes(db, pending_notes)
         self.imported += 1
         return "imported"
 

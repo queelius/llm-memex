@@ -614,6 +614,78 @@ class TestAuthoredDataSurvives:
                 ["from the bundle"]
             assert db.search_notes("bundle")
 
+    def test_import_merge_takes_the_newer_note_edit(self, projects, tmp_path):
+        """llmA-1: the note rules hold end to end, through ``import --merge``
+        of an edited bundle, not only through ``Database.merge_notes``."""
+        from llm_memex.exporters.arkiv_export import export as arkiv_export
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            edited = db.add_note(conversation_id="sess-2", message_id="sess-2-m1",
+                                 text="old text")
+            kept = db.add_note(conversation_id="sess-2", text="local conversation note")
+            gone = db.add_note(conversation_id="sess-2", text="deleted here")
+            bundle = tmp_path / "bundle"
+            arkiv_export([db.load_conversation("sess-2")], str(bundle), db=db)
+            assert db.delete_note(gone)
+            stored_kept = db.conn.execute(
+                "SELECT updated_at FROM notes WHERE id=?", (kept,)).fetchone()["updated_at"]
+
+        jsonl = bundle / "conversations.jsonl"
+        records = [json.loads(line) for line in jsonl.read_text().splitlines()]
+        for rec in records:
+            meta = rec["metadata"]
+            for note in meta.get("notes", []):
+                if note["id"] == edited:
+                    note.update(text="NEW text edited later",
+                                updated_at="2099-01-01T00:00:00.000Z")
+            if meta.get("message_id") == "sess-2-m1":
+                meta.setdefault("notes", []).append({
+                    "id": "reply-1", "text": "a reply from the copy", "kind": "question",
+                    "anchor_start": 2, "anchor_end": 7, "parent_note_id": edited,
+                    "created_at": "2026-03-01T12:00:00+02:00",
+                    "updated_at": "2026-03-01T12:30:00.250+02:00",
+                })
+            for note in meta.get("conversation_notes", []):
+                if note["id"] == kept:  # an older edit loses
+                    note.update(text="stale copy", updated_at="2000-01-01T00:00:00Z")
+                if note["id"] == gone:  # carried by the copy: stays deleted
+                    note.update(updated_at="2099-01-01T00:00:00Z")
+        jsonl.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+        code, _, err = _cli("import", bundle, "--db", db_dir, "--merge")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            rows = {r["id"]: r for r in db.conn.execute(
+                "SELECT * FROM notes WHERE conversation_id='sess-2'")}
+            assert set(rows) == {edited, kept, "reply-1"}
+            assert rows[edited]["text"] == "NEW text edited later"
+            assert rows[edited]["updated_at"] == "2099-01-01 00:00:00"
+            assert rows[kept]["text"] == "local conversation note"
+            assert rows[kept]["updated_at"] == stored_kept
+            reply = rows["reply-1"]
+            assert (reply["kind"], reply["anchor_start"], reply["anchor_end"],
+                    reply["parent_note_id"], reply["message_id"]) == \
+                ("question", 2, 7, edited, "sess-2-m1")
+            # One form per column: the legacy form, in UTC, whole seconds.
+            assert (reply["created_at"], reply["updated_at"]) == \
+                ("2026-03-01 10:00:00", "2026-03-01 10:30:00")
+            assert [h["id"] for h in db.search_notes("edited later")] == [edited]
+            assert not db.search_notes("stale")
+
+    def test_a_note_archived_in_a_copy_is_not_stored_live(self, projects, tmp_path):
+        """Without notes.archived_at (track llm-B adds it) a note deleted in
+        a copy must not arrive as a live note."""
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            assert db.merge_notes([{
+                "id": "n-arch", "conversation_id": "sess-0", "text": "deleted in the viewer",
+                "updated_at": "2099-01-01T00:00:00Z",
+                "archived_at": "2099-01-01T00:00:00.000000Z"}]) == 0
+            assert db.get_notes(conversation_id="sess-0") == []
+
     def test_messages_added_by_a_merge_survive_reimport(self, projects, tmp_path):
         from llm_memex.models import Message, text_block
 
