@@ -571,6 +571,8 @@ def record_uri(kind: str, record_id: str) -> str:
 # user replaced a message's content (a redaction or an edit).
 ORIGIN_KEY = "origin"
 EDITED_KEY = "content_edited_at"
+# What `run redact` puts where a match was (llm_memex/scripts/redact.py).
+REDACTED_MARK = "[REDACTED]"
 
 
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
@@ -1499,11 +1501,16 @@ class Database:
         from llm_memex.ingest import OwnedState
 
         row = self.conn.execute(
-            "SELECT title_user, metadata_user, tags_removed FROM conversations "
+            "SELECT title, title_user, metadata_user, tags_removed FROM conversations "
             "WHERE id=?", (conv_id,),
         ).fetchone()
         if row is None:
             return None
+        title = row["title_user"]
+        if title is None and REDACTED_MARK in (row["title"] or ""):
+            # `run redact` before title_user existed rewrote the title in
+            # place: the stored title is the user's.
+            title = row["title"]
         # A redaction made before content_edited_at existed carries no mark,
         # but `run redact` always stored the original beside it, as an
         # original_content enrichment naming the message: those messages
@@ -1538,7 +1545,7 @@ class Database:
                 msg.metadata = {**msg.metadata, EDITED_KEY: redacted[msg.id]}
             authored.append(msg)
         return OwnedState(
-            title=row["title_user"],
+            title=title,
             metadata=json.loads(row["metadata_user"]) if row["metadata_user"] else {},
             tags_removed=json.loads(row["tags_removed"]) if row["tags_removed"] else [],
             messages=authored,
