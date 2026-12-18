@@ -78,7 +78,7 @@ llm-memex run enrich_trivial --apply
 | Markdown              | -      | Yes    | Branches: the first path whole, then each later branch's new messages after the message it continues from |
 | JSON                  | -      | Yes    | |
 | HTML (SPA)            | -      | Yes    | Self-contained, light/dark, librarian chat |
-| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange; re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
+| Arkiv                 | Yes    | Yes    | Universal record format (JSONL + schema.yaml). Text-only interchange, written one conversation at a time (a `.zip`/`.tar.gz` is packed from a temporary folder in `$TMPDIR`); re-import with `--merge` (see below). A plain import refuses to replace conversations the database already has |
 | longecho              | -      | Yes    | Self-explaining folder: README, data, Markdown text, offline viewer |
 
 ### Repeating an agent import
@@ -143,7 +143,7 @@ The folder holds:
 
 The viewer loads the whole database into the browser, so it is limited to archives whose database is at most 1 GiB. A larger archive still gets `data/` and `text/`, just no viewer database.
 
-The folder is a publication, like the HTML bundle: archived conversations and notes (unless `--include-archived`), conversations marked sensitive (with their subagent threads, and the subagent threads of a conversation that holds a sensitive message), the content of messages marked sensitive and the notes on them, host paths and unlisted metadata (unless `--include-host-paths`), and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out. For a private copy, use `--format arkiv` (it keeps sensitive rows and all metadata) or copy the database.
+The folder is a publication, like the HTML bundle: archived conversations and notes (unless `--include-archived`), conversations marked sensitive (with their subagent threads, and the subagent threads of a conversation that holds a sensitive message), the content of messages marked sensitive and the notes on them, host paths and unlisted metadata (unless `--include-host-paths`), and notes (under `--no-notes`) are left out of every part (`--include-sensitive` keeps the sensitive rows). The README in the folder says what was left out. For a private copy, copy the database (everything) or use `--format arkiv` (message text and notes, sensitive rows kept).
 
 Exporting again into the same folder is safe. Only the files the previous export listed in `SHA256SUMS` are replaced or removed; files you added by hand are kept, except under `data/arkiv/` and `data/assets/`, which the export rewrites whole: there it stops before changing anything and asks you to move them out. A folder that this command did not write (no `generator: llm-memex longecho` stamp in its `README.md`) is refused and left untouched. Every refusal happens before anything is deleted, so the previous export stays as it was. If an export fails partway (a full disk, Ctrl-C), run it again: it replaces what the failed run left.
 

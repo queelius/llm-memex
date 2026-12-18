@@ -588,25 +588,45 @@ def report_left_out(report: SnapshotReport, *, stream=None) -> None:
         )
 
 
-def report_sensitive_kept(conversations: Iterable[Any], fmt: str, *, stream=None) -> None:
-    """Tell the person exporting that an interchange format (arkiv, json,
-    markdown) kept rows marked sensitive. These formats are copies for the
-    owner, not publications, so nothing is dropped; the count is printed so
-    it is never a surprise."""
-    stream = stream if stream is not None else sys.stderr
-    sensitive_conversations = sensitive_messages = 0
-    for conv in conversations:
+class SensitiveTally:
+    """Counts rows marked sensitive in conversations as they stream past."""
+
+    def __init__(self) -> None:
+        self.conversations = 0
+        self.messages = 0
+
+    def see(self, conv: Any) -> None:
         if getattr(conv, "sensitive", False):
-            sensitive_conversations += 1
-        sensitive_messages += sum(
+            self.conversations += 1
+        self.messages += sum(
             1 for m in getattr(conv, "messages", {}).values()
             if getattr(m, "sensitive", False)
         )
-    if sensitive_conversations or sensitive_messages:
-        print(
-            f"Note: this {fmt} export includes {sensitive_conversations} "
-            f"conversation(s) and {sensitive_messages} message(s) marked "
-            "sensitive. Do not publish it as is; the html and longecho "
-            "exports leave them out.",
-            file=stream,
-        )
+
+    def watch(self, conversations: Iterable[Any]) -> Iterator[Any]:
+        for conv in conversations:
+            self.see(conv)
+            yield conv
+
+    def report(self, fmt: str, *, stream=None) -> None:
+        """Tell the person exporting that an interchange format (arkiv,
+        json, markdown) kept rows marked sensitive. These formats are copies
+        for the owner, not publications, so nothing is dropped; the count is
+        printed so it is never a surprise."""
+        stream = stream if stream is not None else sys.stderr
+        if self.conversations or self.messages:
+            print(
+                f"Note: this {fmt} export includes {self.conversations} "
+                f"conversation(s) and {self.messages} message(s) marked "
+                "sensitive. Do not publish it as is; the html and longecho "
+                "exports leave them out.",
+                file=stream,
+            )
+
+
+def report_sensitive_kept(conversations: Iterable[Any], fmt: str, *, stream=None) -> None:
+    """``SensitiveTally.report`` over a finished list of conversations."""
+    tally = SensitiveTally()
+    for conv in conversations:
+        tally.see(conv)
+    tally.report(fmt, stream=stream)

@@ -12,21 +12,27 @@ ubiquitous (every OS and scripting language has supported them for 30+ years).
 """
 import io
 import json
+import tempfile
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List
 
-from arkiv import records_to_jsonl, write_bundle
+from arkiv import bundle_format, pack_bundle, records_to_jsonl
 
 from llm_memex import marginalia
-from llm_memex.exporters._snapshot import report_sensitive_kept
+from llm_memex.exporters._snapshot import SensitiveTally
 from llm_memex.models import Conversation
 
 MEMBER = "conversations.jsonl"
+_MEMBERS = (MEMBER, "schema.yaml", "README.md")
+
+# Called with the database (and no conversations) by the CLI, so it streams
+# one conversation at a time instead of holding the archive in memory.
+READS_DATABASE = True
 
 
-def export(conversations: List[Conversation], path: str, **kwargs) -> None:
-    """Export conversations to an arkiv archive.
+def export(conversations: List[Conversation], path: str, **kwargs) -> int:
+    """Export conversations to an arkiv archive; return how many.
 
     Output format is inferred from *path*'s extension:
 
@@ -34,32 +40,62 @@ def export(conversations: List[Conversation], path: str, **kwargs) -> None:
     - ``path.tar.gz``/`.tgz` -> single gzip-compressed tarball
     - any other path         -> directory containing the three files
 
+    With no *conversations* but a ``db`` and ``db_path`` (how the CLI calls
+    a ``READS_DATABASE`` exporter), the conversations are read from the
+    database one at a time, archived ones only with ``include_archived``.
+    Records are streamed to disk either way; a zip or tarball is packed from
+    a temporary directory (in ``$TMPDIR``) at the end. The bytes are the same
+    as building every record in memory first.
+
     Parameters
     ----------
     include_notes : bool
         Include notes (message notes inline, conversation notes on a carrier
         record) with every field they have (default True).
     include_archived : bool
-        Include archived notes, which carry their ``archived_at`` (default
-        False).
+        Include archived conversations (database mode) and archived notes,
+        which carry their ``archived_at`` (default False).
     db : Database | None
-        Database instance for querying notes.
+        Database instance for reading conversations and notes.
     """
     include_notes = kwargs.get("include_notes", True)
+    include_archived = kwargs.get("include_archived", False)
     db = kwargs.get("db")
-    records = _build_records(
-        conversations, include_notes=include_notes, db=db,
-        include_archived_notes=kwargs.get("include_archived", False),
-    )
-    report_sensitive_kept(conversations, "arkiv")
+    if not conversations and db is not None and kwargs.get("db_path") is not None:
+        conversations = iter_conversations(db, include_archived=include_archived)
+    tally = SensitiveTally()
+    stream = tally.watch(conversations)
+    options = dict(include_notes=include_notes, db=db,
+                   include_archived_notes=include_archived)
+    fmt = bundle_format(path)
+    if fmt == "dir":
+        count = write_directory(stream, Path(path), **options)
+    elif fmt in ("zip", "tar.gz"):
+        with tempfile.TemporaryDirectory(prefix="llm-memex-arkiv-") as tmp:
+            count = write_directory(stream, Path(tmp), **options)
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            pack_bundle(tmp, path)
+    else:
+        raise ValueError(f"cannot write an arkiv bundle as {fmt!r}: {path}")
+    tally.report("arkiv")
+    return count
 
-    write_bundle(path, {
-        MEMBER: records_to_jsonl(records),
-        "schema.yaml": _schema_yaml_bytes(
-            _compute_schema(records), record_count=len(records)
-        ),
-        "README.md": _readme_bytes(num_conversations=len(conversations)),
-    })
+
+def iter_conversations(db: Any, *, include_archived: bool) -> Iterator[Conversation]:
+    """Every conversation, loaded one at a time, in the CLI's export order."""
+    archived = None if include_archived else False
+    ids: List[str] = []
+    cursor = None
+    while True:
+        result = db.query_conversations(limit=100, cursor=cursor, archived=archived)
+        ids.extend(item["id"] for item in result["items"])
+        if not result["has_more"]:
+            break
+        cursor = result["next_cursor"]
+    for cid in ids:
+        conv = db.load_conversation(cid)
+        if conv is not None:  # deleted since the listing
+            yield conv
 
 
 def write_directory(
@@ -81,6 +117,9 @@ def write_directory(
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    for name in _MEMBERS:
+        if (out_dir / name).is_symlink():  # never write through a link
+            raise ValueError(f"{out_dir / name} is a symbolic link; refusing to write")
     num_conversations = 0
     record_count = 0
 
