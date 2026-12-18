@@ -103,11 +103,9 @@ _PATH_PAGE_MAX = 1000
 _NOTES_DEFAULT, _NOTES_MAX = 50, 200
 # list_changes page bounds (contract C16/C23).
 _CHANGES_DEFAULT, _CHANGES_MAX = 500, 5000
-# What Database.list_changes (track llm-A) raises for a caller's mistake or a
-# database without a change cursor yet; both are tool errors.
-_CHANGES_ERRORS = tuple(
-    e for e in (getattr(db_module, "ChangesUnavailable", None),) if e
-) + (ValueError, sqlite3.Error)
+# What Database.list_changes raises for a caller's mistake or a database
+# without a change cursor yet; both are tool errors.
+_CHANGES_ERRORS = (db_module.ChangesUnavailable, ValueError, sqlite3.Error)
 
 _EXPORT_FORMATS = ("markdown", "json")
 _MESSAGE_ROLES = ("user", "assistant", "system", "tool")
