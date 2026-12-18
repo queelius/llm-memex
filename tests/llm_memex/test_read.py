@@ -151,11 +151,10 @@ class TestSchemaInfo:
         d = Database(str(tmp_path / "s"))
         try:
             described = schema_info.describe(d)["tables"]
-            # Columns and tables that appear later: modified_at with track A's
-            # migration, notes.archived_at on a writable server's first start,
-            # tombstones on the first hard delete.
-            optional = {("conversations", "modified_at"), ("notes", "archived_at")}
-            optional |= {("tombstones", c) for c in schema_info.COLUMN_NOTES.get("tombstones", {})}
+            # Every writable open adds modified_at, the authored-state columns,
+            # source_fingerprint and tombstones; only notes.archived_at waits
+            # for a writable server's first start (or an archived note).
+            optional = {("notes", "archived_at")}
             for table, columns in schema_info.COLUMN_NOTES.items():
                 for column in columns:
                     if (table, column) in optional or table not in described:
@@ -165,6 +164,27 @@ class TestSchemaInfo:
                     assert column in names, (table, column)
             for table, column in schema_info._SET_TIMES:
                 assert column in {c["name"] for c in described[table]["columns"]}
+        finally:
+            d.close()
+
+    def test_track_a_columns_and_the_fts_id_index_are_described(self, tmp_path):
+        """The columns the import policy (ingest.py) relies on say what they
+        are, and the v9 id index on the FTS content table is named in the
+        messages_fts note while the shadow tables stay hidden."""
+        d = Database(str(tmp_path / "s"))
+        try:
+            tables = schema_info.describe(d)["tables"]
+            conv = {c["name"]: c for c in tables["conversations"]["columns"]}
+            for column in ("title_user", "metadata_user", "tags_removed"):
+                assert "re-import" in conv[column]["note"], column
+            assert conv["modified_at"]["change_cursor"] is True
+            assert "change cursor" in conv["updated_at"]["note"]
+            prov = {c["name"]: c for c in tables["provenance"]["columns"]}
+            assert prov["source_fingerprint"]["note"].startswith("stat1:")
+            assert "messages_fts_content_ids" in tables["messages_fts"]["note"]
+            assert "messages_fts_content" not in tables
+            d.conn.execute("DROP INDEX messages_fts_content_ids")
+            assert "indexed by id" not in schema_info.describe(d)["tables"]["messages_fts"]["note"]
         finally:
             d.close()
 

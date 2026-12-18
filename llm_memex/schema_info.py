@@ -51,12 +51,24 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
         "created_at": {"tz": "utc-naive", "note": _SOURCE_UTC},
         "updated_at": {
             "tz": "utc-naive",
-            "note": ("the source's last activity, UTC without an offset. Edits "
-                     "through update_conversations and append_message also set "
-                     "it ({edit_zone}). Not a change cursor"),
+            "note": ("the source's last activity, UTC without an offset. "
+                     "append_message moves it to the new message's time when "
+                     "later ({edit_zone}); versions before December 2026 also "
+                     "set it on every update_conversations edit. Not a change "
+                     "cursor: use modified_at"),
         },
         "modified_at": {"tz": "utc", "change_cursor": True,
-                        "note": "last local change (import, edit, archive, restore)"},
+                        "note": ("last local change (import, edit, archive, restore), "
+                                 "YYYY-MM-DDTHH:MM:SS.ffffffZ. NULL on a row untouched "
+                                 "since the column was added, until llm-memex migrate "
+                                 "(schema v9) fills it from updated_at")},
+        "title_user": {"note": ("the title a person set (update_conversations); "
+                                "title already shows it, and a re-import keeps it")},
+        "metadata_user": {"note": ("JSON object: the metadata keys a person set; "
+                                   "metadata already includes them, and a re-import "
+                                   "keeps them over the importer's")},
+        "tags_removed": {"note": ("JSON list: importer tags a person removed; a "
+                                  "re-import does not add them back. NULL = none")},
         "starred_at": {"note": _FLAG},
         "pinned_at": {"note": _FLAG},
         "archived_at": {
@@ -91,6 +103,10 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
         "imported_at": {"note": "when the conversation was last imported"},
         "importer_version": {"note": "<importer>@<IMPORTER_REVISION>"},
         "source_format": {"note": "the on-disk layout the importer read, e.g. codex-rollout/2"},
+        "source_fingerprint": {"note": ("stat1:<sha256> of the source files' paths, "
+                                        "sizes and modification times: an import skips "
+                                        "an unchanged source before parsing it. "
+                                        "NULL = read the source again")},
     },
     "notes": {
         "id": {"note": "llm-memex://marginalia/<id>"},
@@ -110,6 +126,7 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
     },
     "tombstones": {
         "uri": {"note": "the hard-deleted record's URI"},
+        "kind": {"note": "conversation or marginalia"},
         "deleted_at": {"tz": "utc", "note": "YYYY-MM-DDTHH:MM:SS.ffffffZ"},
     },
 }
@@ -120,8 +137,16 @@ TABLE_NOTES = {
     "messages_fts": "full-text index of message text: conversation_id and message_id (UNINDEXED), text",
     "notes": "marginalia: personal notes on a conversation or one message",
     "notes_fts": "full-text index of note text: note_id, conversation_id, message_id (UNINDEXED), text",
-    "tombstones": "hard-deleted records (not records themselves)",
+    "tombstones": ("hard-deleted records (not records themselves). Imports and "
+                   "merges do not bring them back (import --force does, for a "
+                   "conversation)"),
 }
+
+# Said of an FTS5 table whose shadow tables carry an index (schema v9 adds
+# messages_fts_content_ids, by `llm-memex migrate`). The shadow tables stay
+# hidden; the note says what the index is for.
+_FTS_INDEX_NOTE = ("its rows are indexed by id ({names}), so one conversation's "
+                   "rows are found by key; FTS5 keeps the index up to date")
 
 TIPS = [
     "Use the search tool for ranked message hits with snippets; it quotes your words safely.",
@@ -196,6 +221,14 @@ def describe(database: Database, record_kinds: Optional[Dict[str, str]] = None) 
         }
         if name in TABLE_NOTES:
             entry["note"] = TABLE_NOTES[name]
+        if is_fts:
+            shadow_indexes = sorted(
+                idx["name"] for idx in objects
+                if idx["type"] == "index" and idx["tbl_name"] in _shadow_names([name]))
+            if shadow_indexes:
+                entry["note"] = "; ".join(part for part in (
+                    entry.get("note"),
+                    _FTS_INDEX_NOTE.format(names=", ".join(shadow_indexes))) if part)
         if name in record_kinds:
             entry["record_kind"] = record_kinds[name]
         if not is_fts:
