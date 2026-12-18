@@ -151,9 +151,9 @@ class TestHygiene:
     # per-request lines off stderr.
     @pytest.mark.parametrize("args", [
         ["-m", "llm_memex", "mcp"],
-        ["-c", "import logging, sys; logging.basicConfig(level=logging.INFO); "
-               "sys.argv = ['llm-memex', 'mcp']; "
-               "from llm_memex.cli import main; main()"],
+        ["-c", ("import logging, sys; logging.basicConfig(level=logging.INFO); "
+                "sys.argv = ['llm-memex', 'mcp']; "
+                "from llm_memex.cli import main; main()")],
     ], ids=["plain", "root-logger-preconfigured"])
     def test_stdio_end_to_end(self, tmp_path, args):
         """`llm-memex mcp` over real stdio, configured by MEMEX_CONFIG."""
@@ -1407,7 +1407,8 @@ class TestStoreNeverCreated:
         env["HOME"] = str(tmp_path)
         proc = subprocess.run(
             [sys.executable, "-m", "llm_memex", "mcp"], env=env,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+            check=False)
         assert proc.returncode == 1 and proc.stdout == ""
         assert proc.stderr.count("\n") == 1, proc.stderr
         assert proc.stderr.startswith("llm-memex mcp: no llm-memex config was found")
