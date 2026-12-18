@@ -827,18 +827,41 @@ class TestListChanges:
             with pytest.raises(ValueError):
                 db.list_changes(cursor="not-a-cursor")
 
+    def test_a_read_only_open_of_an_older_db_says_the_cursor_is_unavailable(
+        self, tmp_path
+    ):
+        """llmA-3: a database no writable open of this version has upgraded
+        has no change cursor; list_changes says so (C16: fall back to full
+        discovery) instead of failing with a raw SQL error."""
+        from llm_memex.db import ChangesUnavailable
+
+        db_dir = tmp_path / "db"
+        _base_v8_db(db_dir)
+        with Database(str(db_dir), readonly=True) as db:
+            with pytest.raises(ChangesUnavailable, match="full discovery"):
+                db.list_changes()
+        with Database(str(db_dir)) as db:  # writable: the additive steps run
+            changes = db.list_changes()
+            assert len(changes["upserts"]) == 3 and changes["tombstones"] == []
+
+
+def _base_v8_db(db_dir: Path) -> None:
+    """A v8 database as the code before this branch left it: no ownership
+    columns, no change cursor, no tombstones."""
+    _v8_db(db_dir)
+    with Database(str(db_dir)) as db:
+        db.conn.execute("DROP INDEX idx_conversations_modified")
+        for col in ("title_user", "metadata_user", "tags_removed", "modified_at"):
+            db.conn.execute(f"ALTER TABLE conversations DROP COLUMN {col}")
+        db.conn.execute("DROP TABLE tombstones")
+        db.conn.commit()
+
 
 class TestOwnershipSchema:
     def test_old_db_gains_columns_on_writable_open_and_migrate_backfills(self, tmp_path):
         import re
         db_dir = tmp_path / "db"
-        _v8_db(db_dir)
-        with Database(str(db_dir)) as db:
-            db.conn.execute("DROP INDEX idx_conversations_modified")
-            for col in ("title_user", "metadata_user", "tags_removed", "modified_at"):
-                db.conn.execute(f"ALTER TABLE conversations DROP COLUMN {col}")
-            db.conn.execute("DROP TABLE tombstones")
-            db.conn.commit()
+        _base_v8_db(db_dir)
         with Database(str(db_dir), readonly=True) as db:
             assert db.load_conversation("c0").title == "t0"
             assert not db.is_tombstoned("c0")

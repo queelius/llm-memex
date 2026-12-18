@@ -742,6 +742,16 @@ def _fetch_within(cursor: sqlite3.Cursor, max_rows: Optional[int],
     return rows
 
 
+class ChangesUnavailable(RuntimeError):
+    """This database has no change cursor yet (contract C16).
+
+    ``conversations.modified_at`` and the ``tombstones`` table are added the
+    first time a writable connection of this version opens the database;
+    a read-only connection to an older database has neither. A caller then
+    falls back to full discovery, as C16 says.
+    """
+
+
 class Database:
     def __init__(self, path: str, readonly: bool = False):
         if path == ":memory:":
@@ -2226,7 +2236,20 @@ class Database:
         ``tombstones`` table. Results are ordered by (time, uri) and paged
         with an opaque *cursor*. Marginalia are not listed yet: their
         ``updated_at`` is in the legacy local form.
+
+        Raises :class:`ChangesUnavailable` on a database without the change
+        cursor (a read-only open of a database no writable connection of
+        this version has opened yet).
         """
+        if "modified_at" not in self._columns("conversations") or \
+                self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name='tombstones'").fetchone() is None:
+            raise ChangesUnavailable(
+                "this database has no change cursor yet (conversations.modified_at "
+                "and tombstones): any writable open, such as the next import, adds "
+                "it, and `llm-memex migrate` backfills it; until then, use full "
+                "discovery"
+            )
         limit = max(1, min(int(limit), 5000))
         floor = _c17_from_iso(since) if since else ""
         after = ("", "")
