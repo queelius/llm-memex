@@ -131,7 +131,7 @@ An arkiv bundle (from `export --format arkiv`, or the HTML viewer's "download ar
 llm-memex import llm-memex-2026-12-17.jsonl.gz --merge
 ```
 
-`--merge` adds what is new and leaves everything the database already holds in place, except a note edited in the bundle after its stored copy (a later `updated_at`): the newer edit wins. A note deleted from the database stays deleted. The bundle's own `README.md` says the same. Without `--merge`, the import refuses before writing anything when any of the bundle's conversations already exist; `--force` replaces them with the bundle's text-only copy on purpose.
+`--merge` adds what is new and leaves everything the database already holds in place, except a note edited in the bundle after its stored copy (a later `updated_at`): the newer edit wins, and a note deleted in the viewer after its stored copy is archived here. A merge never restores an archived note, and a note deleted from the database stays deleted. The bundle's own `README.md` says the same. Without `--merge`, the import refuses before writing anything when any of the bundle's conversations already exist; `--force` replaces them with the bundle's text-only copy on purpose.
 
 ## HTML Export
 

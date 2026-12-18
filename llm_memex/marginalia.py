@@ -14,8 +14,9 @@ contract asks of a record kind on top of it, without changing ``db.py``:
   bumped on every edit, archive and restore, in the column's legacy form
   (``YYYY-MM-DD HH:MM:SS``) and in UTC, as contract C17 asks of new writes.
   Rows written before December 2026 hold local time in the same form; they
-  are read as UTC (off by at most the UTC offset) until an explicit
-  ``llm-memex migrate`` converts them.
+  are read as UTC (off by at most the UTC offset). ``llm-memex migrate``
+  does not convert them (open question Q12); ``schema_version.utc_since``
+  dates the switch.
 - **Tombstones.** A hard delete writes ``(uri, kind, deleted_at)`` into a
   ``tombstones`` table, created on first use, in the same transaction as
   the delete: a note is never gone without its tombstone.
@@ -122,7 +123,9 @@ def has_archived_column(database: Database) -> bool:
         return True
     rows = database.execute_sql("SELECT name FROM pragma_table_info('notes')")
     present = any(r["name"] == "archived_at" for r in rows)
-    if present:
+    # Inside a caller's transaction the column may come from an ALTER that
+    # the transaction can still roll back: remember it only once committed.
+    if present and not _in_outer_transaction(database):
         _HAS_ARCHIVED[database] = True
     return present
 
@@ -152,7 +155,8 @@ def ensure_archived_column(database: Database, busy_ms: int = 500) -> bool:
             return False
     finally:
         conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
-    _HAS_ARCHIVED[database] = True
+    if not _in_outer_transaction(database):
+        _HAS_ARCHIVED[database] = True
     return True
 
 
@@ -590,6 +594,12 @@ def _merge_one(conn, database, note, has_archived, tombstones, now, counts) -> N
             "SELECT 1 FROM tombstones WHERE uri = ?", (note_uri(nid),)
         ).fetchone() is not None:
             counts["tombstoned"] += 1  # hard-deleted here: stays deleted
+            return
+        if note.get("archived_at") and not has_archived:
+            # Deleted in the copy, and this database cannot record that yet
+            # (the column could not be added): storing it would bring the
+            # deletion back as a live note.
+            counts["skipped"] += 1
             return
         cid = note["conversation_id"]
         if conn.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:

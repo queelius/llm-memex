@@ -724,15 +724,89 @@ class TestAuthoredDataSurvives:
             assert not db.search_notes("stale")
 
     def test_a_note_archived_in_a_copy_is_not_stored_live(self, projects, tmp_path):
-        """Without notes.archived_at (track llm-B adds it) a note deleted in
-        a copy must not arrive as a live note."""
+        """A note deleted in a copy arrives archived (notes.archived_at),
+        never as a live note."""
+        from llm_memex import marginalia
+
         db_dir = tmp_path / "db"
         _cli("import", projects, "--db", db_dir)
         with Database(str(db_dir)) as db:
             assert db.merge_notes([{
                 "id": "n-arch", "conversation_id": "sess-0", "text": "deleted in the viewer",
                 "updated_at": "2099-01-01T00:00:00Z",
-                "archived_at": "2099-01-01T00:00:00.000000Z"}]) == 0
+                "archived_at": "2099-01-01T00:00:00.000000Z"}]) == 1
+            assert marginalia.get_row(db, "n-arch")["archived_at"] == \
+                "2099-01-01T00:00:00.000000Z"
+            assert marginalia.list_rows(db, conversation_id="sess-0") == ([], False)
+
+    def test_import_merge_archives_a_note_the_copy_deleted(self, projects, tmp_path):
+        """``import --merge`` goes through marginalia.merge_notes: a note
+        deleted (archived) in the copy after its stored edit is archived
+        here; one deleted in an older copy stays live."""
+        from llm_memex import marginalia
+        from llm_memex.exporters.arkiv_export import export as arkiv_export
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            newer = db.add_note(conversation_id="sess-2", text="deleted in the viewer")
+            older = db.add_note(conversation_id="sess-2", text="edited here since")
+            bundle = tmp_path / "bundle"
+            arkiv_export([db.load_conversation("sess-2")], str(bundle), db=db)
+        jsonl = bundle / "conversations.jsonl"
+        records = [json.loads(line) for line in jsonl.read_text().splitlines()]
+        for rec in records:
+            for note in rec["metadata"].get("conversation_notes", []):
+                stamp = ("2099-01-01T00:00:00Z" if note["id"] == newer
+                         else "2000-01-01T00:00:00Z")
+                note.update(archived_at=stamp.replace("Z", ".000000Z"), updated_at=stamp)
+        jsonl.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+        code, _, err = _cli("import", bundle, "--db", db_dir, "--merge")
+        assert code == 0, err
+        with Database(str(db_dir)) as db:
+            assert marginalia.get_row(db, newer)["archived_at"] == \
+                "2099-01-01T00:00:00.000000Z"
+            assert marginalia.get_row(db, older)["archived_at"] is None
+            rows, _ = marginalia.list_rows(db, conversation_id="sess-2")
+            assert [r["id"] for r in rows] == [older]
+
+    def test_a_rolled_back_import_forgets_the_archive_column(self, projects, tmp_path):
+        """marginalia adds notes.archived_at inside the import's transaction;
+        when that transaction rolls back, the column is gone again and must
+        not be remembered (reads would select a missing column)."""
+        from llm_memex import marginalia
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        with Database(str(db_dir)) as db:
+            assert not marginalia.has_archived_column(db)
+            with pytest.raises(RuntimeError):
+                with db.transaction():
+                    db.update_conversation("sess-0", title="in the rolled-back tx")
+                    db.merge_notes([{
+                        "id": "n-arch", "conversation_id": "sess-0", "text": "x",
+                        "archived_at": "2099-01-01T00:00:00Z"}])
+                    raise RuntimeError("the import fails after the notes")
+            assert not marginalia.has_archived_column(db)
+            assert marginalia.get_row(db, "n-arch") is None
+            live = db.add_note(conversation_id="sess-0", text="still readable")
+            assert marginalia.get_row(db, live)["archived_at"] is None
+
+    def test_an_archived_note_is_skipped_when_the_column_cannot_be_added(
+            self, projects, tmp_path, monkeypatch):
+        """A database that cannot take notes.archived_at yet (locked) skips
+        a new note that arrives archived instead of storing it live."""
+        from llm_memex import marginalia
+
+        db_dir = tmp_path / "db"
+        _cli("import", projects, "--db", db_dir)
+        monkeypatch.setattr(marginalia, "ensure_archived_column", lambda database: False)
+        with Database(str(db_dir)) as db:
+            counts = marginalia.merge_notes(db, [{
+                "id": "n-arch", "conversation_id": "sess-0", "text": "x",
+                "archived_at": "2099-01-01T00:00:00Z"}])
+            assert (counts["added"], counts["skipped"]) == (0, 1)
             assert db.get_notes(conversation_id="sess-0") == []
 
     def test_only_the_round_trip_marks_merged_messages_authored(self, projects,

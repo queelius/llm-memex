@@ -556,10 +556,6 @@ def _utc_whole(value: Any) -> Optional[datetime]:
     return dt.replace(microsecond=0)
 
 
-def _int_or_none(value: Any) -> Optional[int]:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def record_uri(kind: str, record_id: str) -> str:
     """``llm-memex://<kind>/<id>``, with ``%`` and ``#`` in the id escaped
     as the URI scheme says (``memex/docs/uri-scheme.md``)."""
@@ -1664,137 +1660,19 @@ class Database:
         return stats
 
     def merge_notes(self, notes: List[Dict[str, Any]]) -> int:
-        """Merge notes an import carried, keyed by note id (contract C21).
+        """Merge notes an import carried, keyed by note id (contract C21);
+        returns the number newly inserted.
 
-        Each note needs ``id``, ``conversation_id`` and a non-empty ``text``.
-        Optional: ``message_id``, ``target_kind`` (from ``message_id`` when
-        absent), ``kind`` (default ``freeform``), ``created_at``,
-        ``updated_at``, ``anchor_start``, ``anchor_end``, ``anchor_hash``,
-        ``parent_note_id`` and ``archived_at``. An incoming time is ISO 8601
-        (``Z`` and offsets honored, a naive time is UTC) and is stored in the
-        column's legacy form, UTC, whole seconds (:func:`_legacy_utc`); an
-        unreadable time counts as absent.
-
-        - A new id is inserted with every field, when its conversation is
-          stored and the note was not hard-deleted here (a tombstone). Parents
-          go before replies; a reply whose parent is in neither the batch nor
-          the database is kept as a top-level note.
-        - For a known id the newer edit wins: text, kind and anchors change
-          only when the incoming ``updated_at`` is later (whole seconds, so a
-          time equals itself after a store and a re-export); a note without
-          ``updated_at`` counts as oldest. Target, parent and ``created_at``
-          never change.
-        - A note that arrives archived (deleted in a copy) is left alone:
-          this table has no archive column yet, and storing it live would
-          bring a deletion back. Track llm-B's ``marginalia.merge_notes``
-          adds the column and applies archive state; nothing restores.
-
-        Returns the number of notes newly inserted.
+        One implementation: :func:`llm_memex.marginalia.merge_notes`. A new
+        note keeps every field (times in the legacy form, UTC, whole
+        seconds; parents before replies), a known note changes only for a
+        later ``updated_at``, a tombstoned note stays deleted, and a note
+        that arrives archived is stored archived (``notes.archived_at``),
+        never live. Nothing is restored. Inside :meth:`transaction` it
+        commits nothing itself.
         """
-        from llm_memex.importers import parents_first
-
-        valid, seen, repeats = [], set(), []
-        for n in notes or ():
-            if not (isinstance(n, dict) and isinstance(n.get("id"), str) and n["id"]
-                    and isinstance(n.get("conversation_id"), str)
-                    and isinstance(n.get("text"), str) and n["text"]
-                    and not n.get("archived_at")):
-                continue
-            (repeats if n["id"] in seen else valid).append(dict(n))
-            seen.add(n["id"])
-        if not valid:
-            return 0
-        ordered = parents_first(
-            valid, key=lambda n: n["id"], parent=lambda n: n.get("parent_note_id"),
-            drop_parent=lambda n: n.pop("parent_note_id", None),
-        ) + repeats
-        c = self.conn.cursor()
-        added = 0
-        now = _fmt_dt(_utcnow())
-        try:
-            for n in ordered:
-                added += self._merge_note(c, n, now)
-            self._commit()
-        except Exception:
-            self._rollback()
-            raise
-        return added
-
-    def _merge_note(self, c, n: Dict[str, Any], now: str) -> int:
-        """Merge one valid note (see :meth:`merge_notes`); 1 if inserted."""
-        nid, text = n["id"], n["text"]
-        kind = n["kind"] if isinstance(n.get("kind"), str) and n["kind"] else None
-        updated = _utc_whole(n.get("updated_at"))
-        row = c.execute(
-            "SELECT text, kind, anchor_start, anchor_end, anchor_hash, updated_at "
-            "FROM notes WHERE id=?", (nid,),
-        ).fetchone()
-        if row is None:
-            cid = n["conversation_id"]
-            if c.execute("SELECT 1 FROM conversations WHERE id=?",
-                         (cid,)).fetchone() is None:
-                return 0
-            if c.execute("SELECT 1 FROM tombstones WHERE uri=?",
-                         (record_uri("marginalia", nid),)).fetchone() is not None:
-                return 0  # hard-deleted here: stays deleted (C21)
-            message_id = n["message_id"] if isinstance(n.get("message_id"), str) else None
-            target_kind = n.get("target_kind")
-            if target_kind not in ("message", "conversation"):
-                target_kind = "message" if message_id else "conversation"
-            parent = n["parent_note_id"] if isinstance(n.get("parent_note_id"), str) else None
-            if parent and c.execute("SELECT 1 FROM notes WHERE id=?",
-                                    (parent,)).fetchone() is None:
-                parent = None  # its parent is not here: keep it top-level
-            created = _fmt_dt(_utc_whole(n.get("created_at")) or updated) or now
-            c.execute(
-                "INSERT INTO notes (id,target_kind,conversation_id,message_id,kind,"
-                "text,created_at,updated_at,anchor_start,anchor_end,anchor_hash,"
-                "parent_note_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (nid, target_kind, cid, message_id, kind or "freeform", text,
-                 created, _fmt_dt(updated) or created,
-                 _int_or_none(n.get("anchor_start")), _int_or_none(n.get("anchor_end")),
-                 n["anchor_hash"] if isinstance(n.get("anchor_hash"), str) else None,
-                 parent),
-            )
-            self._reindex_note(c, nid, cid, message_id, text)
-            return 1
-        stored = _utc_whole(row["updated_at"])
-        if updated is None or (stored is not None and updated <= stored):
-            return 0  # not newer: the stored edit wins
-        changes: Dict[str, Any] = {}
-        if text != row["text"]:
-            changes["text"] = text
-        if kind is not None and kind != row["kind"]:
-            changes["kind"] = kind
-        for key in ("anchor_start", "anchor_end"):
-            if key in n and _int_or_none(n[key]) != row[key]:
-                changes[key] = _int_or_none(n[key])
-        if "anchor_hash" in n:
-            value = n["anchor_hash"] if isinstance(n["anchor_hash"], str) else None
-            if value != row["anchor_hash"]:
-                changes["anchor_hash"] = value
-        changes["updated_at"] = _fmt_dt(updated)
-        c.execute(
-            f"UPDATE notes SET {', '.join(f'{k}=?' for k in changes)} WHERE id=?",
-            (*changes.values(), nid),
-        )
-        if "text" in changes:
-            target = c.execute("SELECT conversation_id, message_id FROM notes "
-                               "WHERE id=?", (nid,)).fetchone()
-            self._reindex_note(c, nid, target["conversation_id"],
-                               target["message_id"], text)
-        return 0
-
-    @staticmethod
-    def _reindex_note(c, note_id: str, conversation_id, message_id, text: str) -> None:
-        """Keep ``notes_fts`` in step with one note (absent in a published
-        copy: tolerated)."""
-        try:
-            c.execute("DELETE FROM notes_fts WHERE note_id=?", (note_id,))
-            c.execute("INSERT INTO notes_fts (note_id,conversation_id,message_id,text) "
-                      "VALUES (?,?,?,?)", (note_id, conversation_id, message_id, text))
-        except sqlite3.OperationalError:
-            pass
+        from llm_memex import marginalia
+        return marginalia.merge_notes(self, notes)["added"]
 
     def load_conversation(self, id: str) -> Optional[Conversation]:
         rows = self.execute_sql(

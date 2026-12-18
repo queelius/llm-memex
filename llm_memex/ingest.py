@@ -15,6 +15,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from llm_memex import marginalia
 from llm_memex.importers import Item
 from llm_memex.models import Conversation, Message
 
@@ -78,14 +79,11 @@ def apply_owned_state(conv: Conversation, owned: OwnedState) -> None:
             incoming.metadata = {**incoming.metadata, ORIGIN_KEY: "user"}
 
 
-# The note fields an arkiv bundle may carry: what track llm-B's exporter and
-# the HTML viewer's download write (marginalia.EXPORT_FIELDS there). The
-# target (conversation_id, message_id, target_kind) comes from where the note
-# rides in the bundle, never from the note itself.
-NOTE_FIELDS = (
-    "id", "text", "kind", "created_at", "updated_at", "anchor_start",
-    "anchor_end", "anchor_hash", "parent_note_id", "archived_at",
-)
+# The note fields an arkiv bundle may carry: what the arkiv exporter and the
+# HTML viewer's download write (marginalia.EXPORT_FIELDS). The target
+# (conversation_id, message_id, target_kind) comes from where the note rides
+# in the bundle, never from the note itself.
+NOTE_FIELDS = marginalia.EXPORT_FIELDS
 
 
 def _note_row(note, conversation_id, message_id=None):
@@ -134,15 +132,12 @@ def merge_arkiv_notes(db, notes) -> int:
     """Write the notes an import carried: the one path from every import
     mode to the ``notes`` table. Returns the number of notes added.
 
-    The rules are :meth:`Database.merge_notes`'s: a new note keeps every
-    field, the newer of two edits wins (contract C21), a note hard-deleted
-    here stays deleted, and nothing is restored. Track llm-B's
-    ``marginalia.merge_notes`` implements the same rules and also applies
-    archive state (``notes.archived_at``); the A/B merge points this
-    function at it and drops ``Database.merge_notes``'s newer-edit branch,
-    so one implementation remains.
+    :func:`marginalia.merge_notes` decides: a new note keeps every field,
+    the newer of two edits wins (contract C21), a note archived in the copy
+    is archived here when that change is the newer one, a note hard-deleted
+    here stays deleted, and nothing is restored.
     """
-    return db.merge_notes(notes) if notes else 0
+    return marginalia.merge_notes(db, notes)["added"] if notes else 0
 
 
 def materialize_arkiv_notes(conv, db):
