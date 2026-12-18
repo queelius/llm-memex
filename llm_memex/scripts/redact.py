@@ -5,7 +5,7 @@ import copy
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -458,7 +458,7 @@ def _stage_original_content_enrichment(db, conversation_id, message_id, content)
     (REDACT-4). A crash/raise between them can never leave a committed plaintext
     enrichment beside an un-redacted message.
     """
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     db.conn.execute(
         "INSERT OR REPLACE INTO enrichments "
         "(conversation_id,type,value,source,confidence,created_at) "

@@ -750,3 +750,95 @@ class TestOwnershipSchema:
             vals = [r["modified_at"] for r in db.conn.execute(
                 "SELECT modified_at FROM conversations")]
             assert all(re.match(C17, v) for v in vals)
+
+
+@pytest.fixture
+def chicago(monkeypatch):
+    """Run in a UTC-6 local zone, so local and UTC clocks differ."""
+    import time
+    monkeypatch.setenv("TZ", "America/Chicago")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+class TestUtc:
+    """llm-A-B7, B14: every time llm-memex writes is UTC."""
+
+    def _close_to_utc_now(self, value: str) -> bool:
+        from datetime import datetime, timezone
+        stored = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return abs((datetime.now(timezone.utc) - stored).total_seconds()) < 120
+
+    def test_flags_notes_and_provenance_are_utc(self, chicago, tmp_db_path):
+        from datetime import datetime, timezone
+        from llm_memex.models import Conversation
+
+        db = Database(tmp_db_path)
+        t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        db.save_conversation(Conversation(id="c1", title="t", created_at=t, updated_at=t))
+        db.update_conversation("c1", starred=True, archived=True)
+        note = db.add_note(conversation_id="c1", text="n")
+        db.save_provenance("c1", source_type="x")
+        db.save_enrichment("c1", "topic", "v", "user")
+        row = db.conn.execute("SELECT * FROM conversations").fetchone()
+        assert self._close_to_utc_now(row["starred_at"])
+        assert self._close_to_utc_now(row["archived_at"])
+        n = db.conn.execute("SELECT * FROM notes WHERE id=?", (note,)).fetchone()
+        assert self._close_to_utc_now(n["created_at"])
+        assert self._close_to_utc_now(db.get_provenance("c1")[0]["imported_at"])
+        assert self._close_to_utc_now(db.get_enrichments("c1")[0]["created_at"])
+        db.close()
+
+    def test_aware_times_are_stored_in_utc(self, tmp_db_path):
+        from datetime import datetime, timedelta, timezone
+        from llm_memex.db import _fmt_dt
+
+        plus2 = timezone(timedelta(hours=2))
+        assert _fmt_dt(datetime(2026, 1, 1, 12, 0, tzinfo=plus2)) == "2026-01-01 10:00:00"
+        assert _fmt_dt(datetime(2026, 1, 1, 12, 0)) == "2026-01-01 12:00:00"
+
+    def test_arkiv_keeps_offsets_order_and_parents(self, tmp_path):
+        from llm_memex.importers import arkiv
+
+        bundle = tmp_path / "b"
+        bundle.mkdir()
+        recs = [
+            {"content": "second", "timestamp": "2026-01-01T12:30:00+02:00",
+             "metadata": {"conversation_id": "a", "message_id": "m2", "role": "assistant",
+                          "parent_id": "m1"}},
+            {"content": "first", "timestamp": "2026-01-01T10:00:00Z",
+             "metadata": {"conversation_id": "a", "message_id": "m1", "role": "user",
+                          "parent_id": None}},
+            {"content": "branch", "timestamp": "2026-01-01T11:00:00Z",
+             "metadata": {"conversation_id": "a", "message_id": "m3", "role": "assistant",
+                          "parent_id": "m1"}},
+        ]
+        (bundle / "conversations.jsonl").write_text(
+            "".join(json.dumps(r) + "\n" for r in recs))
+        conv = arkiv.import_path(str(bundle))[0]
+        assert [m.id for m in conv.messages.values()] == ["m1", "m2", "m3"]  # 10:00, 10:30, 11:00 UTC
+        assert conv.messages["m2"].parent_id == "m1" and conv.messages["m3"].parent_id == "m1"
+        assert conv.created_at.isoformat() == "2026-01-01T10:00:00+00:00"
+        assert conv.updated_at.isoformat() == "2026-01-01T11:00:00+00:00"
+        assert len(conv.get_all_paths()) == 2  # the branch survives
+
+    def test_missing_conversation_times_come_from_messages(self, tmp_path, chicago):
+        from llm_memex.importers import openai
+
+        export = [{
+            "id": "o1", "title": "t",
+            "mapping": {
+                "root": {"id": "root", "parent": None, "children": ["u"], "message": None},
+                "u": {"id": "u", "parent": "root", "children": [], "message": {
+                    "id": "u", "author": {"role": "user"}, "create_time": 1767225600,
+                    "content": {"content_type": "text", "parts": ["hi"]}}},
+            },
+        }]
+        f = tmp_path / "conversations.json"
+        f.write_text(json.dumps(export))
+        a = openai.import_path(str(f))[0]
+        b = openai.import_path(str(f))[0]
+        assert a.created_at == b.created_at == a.updated_at
+        assert a.created_at.isoformat() == "2026-01-01T00:00:00+00:00"

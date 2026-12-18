@@ -487,8 +487,22 @@ def _row_message(mr: Dict[str, Any]) -> Message:
     )
 
 
+def _utcnow() -> datetime:
+    """Now, as a naive UTC datetime: the one clock llm-memex writes with."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 def _fmt_dt(dt: Optional[datetime]) -> Optional[str]:
-    return dt.strftime("%Y-%m-%d %H:%M:%S") if dt else None
+    """A time in the legacy column form ``YYYY-MM-DD HH:MM:SS``, in UTC.
+
+    An aware datetime is converted to UTC first (it used to be written in
+    its own offset's wall time, llm-A-B7); a naive one is taken as UTC.
+    """
+    if not dt:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def utc_stamp(dt: Optional[datetime] = None) -> str:
@@ -1127,7 +1141,24 @@ class Database:
 
 -- ══ Boolean Timestamp Columns ══════════════════════════════════
 -- starred_at, pinned_at, archived_at are NULL (false) or DATETIME (true).
--- Filter: WHERE starred_at IS NOT NULL (starred conversations)"""
+-- Filter: WHERE starred_at IS NOT NULL (starred conversations)
+
+-- ══ Times ══════════════════════════════════════════════════════
+-- Legacy form 'YYYY-MM-DD HH:MM:SS', no offset (created_at, updated_at,
+--   starred_at, pinned_at, archived_at, notes.*_at, enrichments.created_at,
+--   provenance.imported_at): source times are UTC; times llm-memex sets
+--   are UTC from schema v9 on, local time before (mixed until converted).
+-- Contract form 'YYYY-MM-DDTHH:MM:SS.ffffffZ', UTC: conversations.modified_at
+--   (last local change: import, edit, archive, restore; the change cursor)
+--   and tombstones.deleted_at. Compare across forms with julianday().
+-- conversations.updated_at is the source's last activity, not a local edit.
+
+-- ══ Authored state (kept by re-imports) ═══════════════════════
+-- conversations.title_user / metadata_user / tags_removed: the title,
+--   metadata keys and removed tags a person set; title and metadata already
+--   include them. messages.metadata.origin = 'user': a message a person
+--   appended; messages.metadata.content_edited_at: content a person replaced.
+-- tombstones(uri, kind, deleted_at): hard-deleted records."""
         return ddl + docs
 
     def conversation_unchanged(
@@ -1517,7 +1548,7 @@ class Database:
             return 0
         c = self.conn.cursor()
         added = 0
-        now = _fmt_dt(datetime.now())
+        now = _fmt_dt(_utcnow())
         try:
             for n in notes:
                 if not n.get("id") or not n.get("conversation_id"):
@@ -1590,8 +1621,8 @@ class Database:
         r = rows[0]
         conv = Conversation(
             id=r["id"],
-            created_at=_parse_dt(r["created_at"]) or datetime.now(),
-            updated_at=_parse_dt(r["updated_at"]) or datetime.now(),
+            created_at=_parse_dt(r["created_at"]) or _utcnow(),
+            updated_at=_parse_dt(r["updated_at"]) or _utcnow(),
             title=r["title"],
             source=r["source"],
             model=r["model"],
@@ -1885,7 +1916,7 @@ class Database:
         try:
             sets: List[str] = []
             params: List[Any] = []
-            now = _fmt_dt(datetime.now())
+            now = _fmt_dt(_utcnow())
             if title is not None:
                 sets.append("title=?, title_user=?")
                 params.extend([title, title])
@@ -1961,7 +1992,7 @@ class Database:
         ):
             raise ValueError(f"Conversation not found: {conversation_id}")
         try:
-            now = _fmt_dt(datetime.now())
+            now = _fmt_dt(_utcnow())
             created = _fmt_dt(message.created_at) or now
             self.conn.execute(
                 "INSERT INTO messages "
@@ -2175,7 +2206,7 @@ class Database:
     def save_enrichments(
         self, conversation_id: str, enrichments: List[Dict[str, Any]]
     ) -> None:
-        now = _fmt_dt(datetime.now())
+        now = _fmt_dt(_utcnow())
         try:
             for e in enrichments:
                 self.conn.execute(
@@ -2303,7 +2334,7 @@ class Database:
                     f"message_id {message_id!r} not found in conversation "
                     f"{conversation_id!r}; cannot anchor a note to it"
                 )
-        now = _fmt_dt(datetime.now())
+        now = _fmt_dt(_utcnow())
         try:
             self.conn.execute(
                 "INSERT INTO notes "
@@ -2331,7 +2362,7 @@ class Database:
 
     def update_note(self, note_id: str, text: str) -> bool:
         """Update an existing note's text and bump updated_at. Returns True if a row was updated."""
-        now = _fmt_dt(datetime.now())
+        now = _fmt_dt(_utcnow())
         try:
             cursor = self.conn.execute(
                 "UPDATE notes SET text = ?, updated_at = ? WHERE id = ?",
@@ -2448,7 +2479,7 @@ class Database:
         source_format: str | None = None,
         source_fingerprint: str | None = None,
     ) -> None:
-        now = imported_at or _fmt_dt(datetime.now())
+        now = imported_at or _fmt_dt(_utcnow())
         try:
             self.conn.execute(
                 "INSERT OR REPLACE INTO provenance "

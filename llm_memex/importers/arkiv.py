@@ -48,18 +48,23 @@ Round-trip fidelity notes:
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from arkiv import iter_jsonl, peek_jsonl
 
 from llm_memex.exporters.arkiv_export import MEMBER
+from llm_memex.importers import parse_timestamp, utc_now
 from llm_memex.models import Conversation, Message, text_block
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 # Bump when a change makes this importer read the same source differently;
 # conversations stamped with an older revision are re-imported (cli.py).
-IMPORTER_REVISION = 1
+# 2: times keep their offsets (were dropped) and a missing time is no longer
+#    the local clock; a record's metadata.parent_id is honored.
+IMPORTER_REVISION = 2
 
 # An arkiv bundle is a lossy copy (text only, a linear chain, no tool calls,
 # media or provenance). Without --merge or --force the CLI refuses to let it
@@ -95,20 +100,6 @@ def detect(path: str) -> bool:
 
 
 # ── reconstruction ─────────────────────────────────────────────
-
-def _parse_timestamp(ts: Optional[str]) -> datetime:
-    if not ts:
-        return datetime.now()
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
-        try:
-            return datetime.strptime(ts.replace("Z", "").split("+")[0], fmt)
-        except ValueError:
-            continue
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return datetime.now()
-
 
 def import_path(path: str) -> List[Conversation]:
     """Import an arkiv bundle. Returns a list of Conversation objects.
@@ -150,19 +141,18 @@ def _reconstruct_conversation(
     model = first_meta.get("model")
     tags = list(first_meta.get("tags") or [])
 
-    # Sort by (timestamp, original_index) for stable ordering.
-    recs_sorted = sorted(
-        recs,
-        key=lambda t: (t[1].get("timestamp") or "", t[0]),
-    )
-
-    first_ts = _parse_timestamp(recs_sorted[0][1].get("timestamp"))
-    last_ts = _parse_timestamp(recs_sorted[-1][1].get("timestamp"))
+    # Sort by (time, original_index) for stable ordering. Times are parsed
+    # (offsets honored, naive = UTC) so mixed forms order correctly; a
+    # record without a time sorts first, as before.
+    timed = [(parse_timestamp(rec.get("timestamp")), idx, rec) for idx, rec in recs]
+    timed.sort(key=lambda t: (t[0] is not None, t[0] or _EPOCH, t[1]))
+    recs_sorted = [(idx, rec) for _, idx, rec in timed]
+    times = [ts for ts, _, _ in timed if ts is not None]
 
     conv = Conversation(
         id=conv_id,
-        created_at=first_ts,
-        updated_at=last_ts,
+        created_at=times[0] if times else utc_now(),
+        updated_at=times[-1] if times else utc_now(),
         title=title,
         source=source,
         model=model,
@@ -171,7 +161,7 @@ def _reconstruct_conversation(
 
     prev_id: Optional[str] = None
     conv_notes: List[Dict[str, Any]] = []
-    for pos, (_, rec) in enumerate(recs_sorted):
+    for pos, ((_, rec), (created, _, _)) in enumerate(zip(recs_sorted, timed)):
         meta = rec.get("metadata") or {}
 
         # Conversation-level note carrier (no message): collect its notes for
@@ -191,13 +181,19 @@ def _reconstruct_conversation(
             msg_id = f"{conv_id}:{pos}"
         role = meta.get("role") or "unknown"
         content_text = rec.get("content") or ""
-        created = _parse_timestamp(rec.get("timestamp"))
 
+        # A record that names its parent keeps the tree (branches survive
+        # the round trip); otherwise records form one chain in time order.
+        if "parent_id" in meta:
+            parent = meta["parent_id"]
+            parent = parent if isinstance(parent, str) and parent else None
+        else:
+            parent = prev_id
         msg = Message(
             id=msg_id,
             role=role,
             content=[text_block(content_text)] if content_text else [],
-            parent_id=prev_id,
+            parent_id=parent,
             created_at=created,
         )
         # message-level notes: preserved as pending marginalia for the CLI to

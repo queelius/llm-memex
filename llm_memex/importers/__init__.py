@@ -37,6 +37,29 @@ def _epoch_to_utc(value: float) -> Optional[datetime]:
         return None
 
 
+def utc_now() -> datetime:
+    """Now, timezone-aware UTC: the fallback for a time a source lacks."""
+    return datetime.now(timezone.utc)
+
+
+def settle_times(conv: Conversation, *, created_known: bool,
+                 updated_known: bool) -> None:
+    """Fill the conversation times a source did not give from its messages.
+
+    An importer that found no creation or update time first sets a
+    placeholder (:func:`utc_now`); once the messages are in, the earliest
+    and latest message times replace it, so a re-import of the same file
+    gives the same times (and is recognized as unchanged).
+    """
+    times = [m.created_at for m in conv.messages.values() if m.created_at]
+    if not times:
+        return
+    if not created_known:
+        conv.created_at = min(times)
+    if not updated_known:
+        conv.updated_at = max(times)
+
+
 def parse_timestamp(value: Any) -> Optional[datetime]:
     """Parse a timestamp from various formats (int/float epoch, ISO string).
 

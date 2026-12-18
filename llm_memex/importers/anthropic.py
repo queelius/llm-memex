@@ -1,11 +1,10 @@
 """Import Anthropic/Claude conversation exports."""
 import json
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from llm_memex.importers import detect_model, parse_timestamp
+from llm_memex.importers import detect_model, parse_timestamp, settle_times, utc_now
 from llm_memex.models import (
     Conversation,
     Message,
@@ -66,8 +65,10 @@ def _import_conversation(data: dict, source_path: str = None) -> Optional[Conver
     title = data.get("name") or data.get("title", "Untitled Conversation")
     model = detect_model(data, ["chat_messages", "messages"], "claude")
 
-    created = parse_timestamp(data.get("created_at")) or datetime.now()
-    updated = parse_timestamp(data.get("updated_at")) or created
+    created_raw = parse_timestamp(data.get("created_at"))
+    updated_raw = parse_timestamp(data.get("updated_at"))
+    created = created_raw or utc_now()
+    updated = updated_raw or created
 
     conv = Conversation(
         id=conv_id,
@@ -107,6 +108,8 @@ def _import_conversation(data: dict, source_path: str = None) -> Optional[Conver
         conv.add_message(msg)
         parent_id = msg_id
 
+    settle_times(conv, created_known=created_raw is not None,
+                 updated_known=updated_raw is not None)
     conv.metadata["_provenance"] = {
         "source_type": "anthropic",
         "source_file": source_path,

@@ -2,11 +2,10 @@
 import json
 import logging
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from llm_memex.importers import parse_timestamp
+from llm_memex.importers import parse_timestamp, settle_times, utc_now
 from llm_memex.models import (
     Conversation,
     Message,
@@ -103,16 +102,18 @@ def _import_conversation(
     if not mapping:
         return None
     # create_time==0 is a valid epoch (1970), so test "is not None", not truthiness.
-    created = (
+    created_raw = (
         parse_timestamp(data.get("create_time"))
         if data.get("create_time") is not None
         else None
-    ) or datetime.now()
-    updated = (
+    )
+    updated_raw = (
         parse_timestamp(data.get("update_time"))
         if data.get("update_time") is not None
         else None
-    ) or created
+    )
+    created = created_raw or utc_now()
+    updated = updated_raw or created
     conv = Conversation(
         id=conv_id,
         title=data.get("title") or "Untitled Conversation",
@@ -165,6 +166,8 @@ def _import_conversation(
         )
         conv.add_message(msg)
     conv.model = model or data.get("default_model_slug")
+    settle_times(conv, created_known=created_raw is not None,
+                 updated_known=updated_raw is not None)
     conv.metadata["_provenance"] = {
         "source_type": "openai",
         "source_file": source_path,
