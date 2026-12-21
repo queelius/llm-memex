@@ -244,6 +244,17 @@ def main():
                      help="Report the pending upgrades and the space they "
                           "need; change nothing")
 
+    # compact
+    cmp_p = sub.add_parser(
+        "compact",
+        help="Optimize FTS5 indexes, reclaim free pages (VACUUM), and truncate WAL",
+    )
+    cmp_p.add_argument("--db", help=_DB_HELP, default=None)
+    cmp_p.add_argument("--no-vacuum", action="store_true",
+                       help="Run FTS5 optimize and WAL checkpoint only (skip full VACUUM)")
+    cmp_p.add_argument("--dry-run", action="store_true",
+                       help="Report file size, WAL size, and reclaimable freelist without modifying the DB")
+
     # parse_known_args, not parse_args: `run` forwards the leftovers to the
     # script's own parser, and flags such as --apply/--db may come after the
     # script name (`run redact --words x --apply`). Every other command
@@ -266,6 +277,8 @@ def main():
         _cmd_run(args, remaining)
     elif args.command == "migrate":
         _cmd_migrate(args)
+    elif args.command == "compact":
+        _cmd_compact(args)
     else:
         parser.print_help()
 
@@ -278,6 +291,75 @@ def _free_bytes(path: Path) -> int:
     import shutil
 
     return shutil.disk_usage(_nearest(path)).free
+
+
+def _cmd_compact(args):
+    """Optimize FTS5 indexes, VACUUM free pages, and truncate the WAL."""
+    import sqlite3
+
+    db_dir = Path(_db_path(args))
+    db_file = db_dir / "conversations.db"
+    if not db_file.exists():
+        print(display(f"Error: no database at {db_file}"), file=sys.stderr)
+        sys.exit(1)
+
+    wal_file = db_file.with_name(db_file.name + "-wal")
+
+    def _total_bytes() -> tuple[int, int]:
+        db_sz = db_file.stat().st_size if db_file.exists() else 0
+        wal_sz = wal_file.stat().st_size if wal_file.exists() else 0
+        return db_sz, wal_sz
+
+    db_before, wal_before = _total_bytes()
+    ro = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        ps = ro.execute("PRAGMA page_size").fetchone()[0]
+        pc = ro.execute("PRAGMA page_count").fetchone()[0]
+        fl = ro.execute("PRAGMA freelist_count").fetchone()[0]
+    finally:
+        ro.close()
+    free_bytes = fl * ps
+    pct = 100.0 * fl / max(pc, 1)
+    if args.dry_run:
+        print(display(
+            f"{db_file}: {db_before / _MiB:.1f} MiB (WAL {wal_before / _MiB:.1f} MiB), "
+            f"freelist {free_bytes / _MiB:.1f} MiB ({pct:.1f}%)"
+        ))
+        return
+
+    if not args.no_vacuum:
+        need = db_before + 100 * _MiB
+        avail = _free_bytes(db_dir)
+        if avail < need:
+            print(display(
+                f"Error: VACUUM needs ~{need / _MiB:.0f} MiB free on {db_dir}, "
+                f"only {avail / _MiB:.0f} MiB available (use --no-vacuum to skip VACUUM)"
+            ), file=sys.stderr)
+            sys.exit(1)
+
+    conn = sqlite3.connect(str(db_file), timeout=60.0)
+    try:
+        tables = {
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        for fts in ("messages_fts", "notes_fts"):
+            if fts in tables:
+                conn.execute(f"INSERT INTO {fts}({fts}) VALUES('optimize')")
+        conn.commit()
+        if not args.no_vacuum:
+            conn.execute("VACUUM")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+    db_after, wal_after = _total_bytes()
+    reclaimed = max(0, (db_before + wal_before) - (db_after + wal_after))
+    print(display(
+        f"Compacted {db_file}: {(db_before + wal_before) / _MiB:.1f} MiB -> "
+        f"{(db_after + wal_after) / _MiB:.1f} MiB (reclaimed {reclaimed / _MiB:.1f} MiB)"
+    ))
 
 
 def _cmd_migrate(args):

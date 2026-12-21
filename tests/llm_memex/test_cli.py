@@ -2155,3 +2155,38 @@ class TestHistoryPasteCacheLoss:
         assert self._import(hist, db_dir, "--force").returncode == 0
         assert self._blocks(db_dir) == [["look at [Pasted text #1]", "first paste"]]
 
+
+
+def test_compact_reclaims_freelist_and_keeps_fts_searchable(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+
+    from llm_memex.cli import main as cli_main
+    from llm_memex.db import Database
+    from llm_memex.models import Conversation, Message, text_block
+
+    db_dir = tmp_path / "compact_db"
+    with Database(str(db_dir)) as db:
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for i in range(40):
+            conv = Conversation(id=f"c{i}", title=f"conv {i}", created_at=now, updated_at=now)
+            conv.add_message(Message(id="m1", role="user", content=[text_block(f"needle{i} " + "x" * 2048)]))
+            db.save_conversation(conv)
+        for i in range(30):
+            db.delete_conversation(f"c{i}")
+
+    monkeypatch.setattr(sys, "argv", ["llm-memex", "compact", "--db", str(db_dir), "--dry-run"])
+    cli_main()
+    dry_out = capsys.readouterr().out
+    assert "freelist" in dry_out
+
+    before = (db_dir / "conversations.db").stat().st_size
+    monkeypatch.setattr(sys, "argv", ["llm-memex", "compact", "--db", str(db_dir)])
+    cli_main()
+    out = capsys.readouterr().out
+    assert "Compacted" in out
+    after = (db_dir / "conversations.db").stat().st_size
+    assert after < before
+
+    with Database(str(db_dir), readonly=True) as db:
+        rows = db.execute_sql("SELECT conversation_id FROM messages_fts WHERE messages_fts MATCH 'needle35'")
+        assert [r["conversation_id"] for r in rows] == ["c35"]
