@@ -387,91 +387,6 @@ class TestUpdateConversationsEnrichments:
             assert "shared_topic" in topics
 
 
-class TestGetConversations:
-    """Test bulk conversation retrieval."""
-
-    def test_by_tag(self, multi_db):
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python")["conversations"]
-        assert len(result) >= 1
-        for r in result:
-            assert "python" in r["tags"]
-
-    def test_by_source(self, multi_db):
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(source="openai")["conversations"]
-        assert len(result) >= 1
-        for r in result:
-            assert r["source"] == "openai"
-
-    def test_by_ids(self, multi_db):
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(ids=["c1", "c3"])["conversations"]
-        assert len(result) == 2
-        ids = {r["id"] for r in result}
-        assert ids == {"c1", "c3"}
-
-    def test_preview_mode(self, multi_db):
-        """Default: includes first/last message preview, not full messages."""
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python")["conversations"]
-        assert len(result) >= 1
-        r = result[0]
-        assert "first_message" in r
-        assert "preview" in r["first_message"]
-        assert "messages" not in r
-
-    def test_include_messages(self, multi_db):
-        """include_messages=True returns full message content."""
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(tag="python", include_messages=True)["conversations"]
-        assert len(result) >= 1
-        r = result[0]
-        assert "messages" in r
-        assert len(r["messages"]) >= 2
-
-    def test_includes_enrichments(self, multi_db):
-        multi_db.save_enrichment("c2", "topic", "coding", "claude")
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(ids=["c2"])["conversations"]
-        assert len(result) == 1
-        assert len(result[0]["enrichments"]) == 1
-        assert result[0]["enrichments"][0]["value"] == "coding"
-
-    def test_limit(self, multi_db):
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(source="openai", limit=1)["conversations"]
-        assert len(result) == 1
-
-    def test_requires_filter(self, multi_db):
-        from llm_memex.mcp import ToolError
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        with pytest.raises(ToolError, match="filter"):
-            fn()
-
-    def test_fts_search(self, multi_db):
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(search="topic 2")["conversations"]
-        assert len(result) >= 1
-
-    def test_starred_filter(self, multi_db):
-        multi_db.update_conversation("c1", starred=True)
-        server = create_server(db=multi_db)
-        fn = _get_tool_fn(server, "get_conversations")
-        result = fn(starred=True)["conversations"]
-        assert len(result) == 1
-        assert result[0]["id"] == "c1"
-
-
 class TestAppendMessage:
     def test_append(self, db):
         db.append_message(
@@ -677,7 +592,9 @@ class TestSqlWriteDecoupling:
     def test_structured_writes_work_without_sql_write(self, db):
         server = create_server(db=db, sql_write=False)
         _get_tool_fn(server, "update_conversations")(ids=["c1"], title="Renamed")
-        _get_tool_fn(server, "add_note")(conversation_id="c1", text="a note")
+        _get_tool_fn(server, "add_marginalia")(
+            target_uris=["llm-memex://conversation/c1"], body="a note"
+        )
         _get_tool_fn(server, "append_message")(
             conversation_id="c1", role="user", content=[{"type": "text", "text": "more"}]
         )
@@ -734,28 +651,6 @@ class TestSqlWriteDecoupling:
 
 
 class TestSqlBoundsAndContract:
-    def test_get_conversations_search_no_silent_cap(self, tmp_db_path):
-        """get_conversations(search=...) must not silently cap the FTS pre-filter
-        at 1000 rows and drop the newest match (ARCH-1)."""
-        from datetime import timedelta
-        d = Database(tmp_db_path)
-        base = datetime(2026, 1, 1, 0, 0, 0)
-        for i in range(1001):
-            t = base + timedelta(minutes=i)  # i=1000 newest
-            conv = Conversation(id=f"c{i:04d}", created_at=t, updated_at=t,
-                                title=f"chat {i}", source="test")
-            conv.add_message(Message(id="m1", role="user",
-                                     content=[text_block("needle here")]))
-            # keep updated_at strictly increasing
-            conv.updated_at = t
-            d.save_conversation(conv)
-        server = create_server(db=d, sql_write=False)
-        fn = _get_tool_fn(server, "get_conversations")
-        rows = fn(search="needle", limit=5)["conversations"]
-        ids = [r["id"] for r in rows]
-        assert "c1000" in ids
-        assert ids[0] == "c1000"
-
     def test_execute_sql_caps_huge_result(self, db):
         """execute_sql never materializes an unbounded result: it returns the
         first page, marked truncated (contract C12; MCP-5)."""
@@ -786,113 +681,6 @@ class TestSqlBoundsAndContract:
         monkeypatch.setattr(mcp_mod, "_get_registry", lambda ctx: FakeReg())
         with pytest.raises(ToolError):
             mcp_mod._get_db_from_ctx(object(), object(), "does-not-exist")
-
-
-
-
-@pytest.fixture(scope="module")
-def _many_db_file(tmp_path_factory):
-    """Built once: 250 conversations sharing a tag, updated one minute apart
-    (c000 oldest)."""
-    from datetime import timedelta
-    directory = tmp_path_factory.mktemp("many")
-    with Database(str(directory)) as d:
-        base = datetime(2026, 1, 1)
-        for i in range(250):
-            t = base + timedelta(minutes=i)
-            conv = Conversation(id=f"c{i:03d}", created_at=t, updated_at=t,
-                                title=f"chat {i}", source="test", tags=["bulk"])
-            conv.add_message(Message(id="m1", role="user", content=[text_block(f"hi {i}")]))
-            d.save_conversation(conv)
-    return directory / "conversations.db"
-
-
-@pytest.fixture
-def many_db(_many_db_file, tmp_db_path):
-    """A private copy of the 250-conversation database."""
-    import shutil
-    shutil.copyfile(_many_db_file, f"{tmp_db_path}/conversations.db")
-    d = Database(tmp_db_path)
-    yield d
-    d.close()
-
-
-class TestGetConversationsBounds:
-    """llm-B12: limit was unbounded (-1 returned everything), an ids list
-    was silently cut to 20, and nothing past the first page was reachable."""
-
-    def _fn(self, d):
-        return _get_tool_fn(create_server(db=d), "get_conversations")
-
-
-
-    def test_offset_pages_through_every_match_once(self, many_db):
-        fn = self._fn(many_db)
-        seen, offset = [], 0
-        while True:
-            page = fn(tag="bulk", limit=64, offset=offset)
-            seen += [c["id"] for c in page["conversations"]]
-            if not page["has_more"]:
-                break
-            offset = page["next_offset"]
-        assert len(seen) == 250 and len(set(seen)) == 250
-        assert seen[0] == "c249"  # newest first
-
-
-
-    @staticmethod
-    def _long_db(tmp_db_path, sizes):
-        """One conversation with a chain of messages whose text has the
-        given lengths, oldest first."""
-        d = Database(tmp_db_path)
-        conv = Conversation("long", datetime(2026, 1, 1), datetime(2026, 1, 2))
-        parent = None
-        for i, size in enumerate(sizes):
-            mid = f"m{i:04d}"
-            conv.add_message(Message(
-                id=mid, role="user", parent_id=parent,
-                content=[text_block(f"{i:04d}" + "x" * size)],
-                created_at=datetime(2026, 1, 1) + timedelta(seconds=i)))
-            parent = mid
-        d.save_conversation(conv)
-        return d
-
-    def test_include_messages_caps_a_long_conversation(self, tmp_db_path):
-        """llm-B-R3: a session of thousands of messages came back whole."""
-        from llm_memex.mcp import _MAX_MESSAGES_PER_CONVERSATION
-        d = self._long_db(tmp_db_path, [10] * 1200)
-        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
-        assert entry["message_count"] == 1200
-        assert len(entry["messages"]) == _MAX_MESSAGES_PER_CONVERSATION
-        assert entry["messages_truncated"] is True
-        # The oldest messages, in order.
-        assert [m["id"] for m in entry["messages"][:3]] == ["m0000", "m0001", "m0002"]
-        d.close()
-
-
-    def test_one_huge_message_is_not_returned(self, tmp_db_path):
-        from llm_memex.mcp import _MAX_MESSAGE_BYTES_PER_CONVERSATION
-        d = self._long_db(tmp_db_path, [_MAX_MESSAGE_BYTES_PER_CONVERSATION * 2])
-        entry = self._fn(d)(ids=["long"], include_messages=True)["conversations"][0]
-        assert entry["messages"] == [] and entry["messages_truncated"] is True
-        d.close()
-
-
-
-
-
-
-
-
-
-
-
-class TestAddNoteValidation:
-    def test_missing_conversation_is_a_clear_error(self, db):
-        from llm_memex.mcp import ToolError
-        fn = _get_tool_fn(create_server(db=db), "add_note")
-        with pytest.raises(ToolError, match="Conversation not found"):
-            fn(conversation_id="nope", text="x")
 
 
 

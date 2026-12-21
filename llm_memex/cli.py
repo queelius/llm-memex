@@ -393,22 +393,31 @@ def _print_import_result(imported, unchanged, db_path):
     print(display(" ".join(parts)))
 
 
-# The import policy lives in llm_memex.ingest; these names stay for callers
-# and tests that import them from the CLI module.
-from llm_memex.ingest import (  # noqa: E402,F401
-    ImportRefused as _ImportRefused,
-    keep_missing_messages as _keep_missing_messages,
-    link_existing_parent as _link_existing_parent,
-    materialize_arkiv_notes as _materialize_arkiv_notes,
-    take_arkiv_notes as _take_arkiv_notes,
-    undo_parent_cycles as _undo_parent_cycles,
-)
+# The import policy lives in llm_memex.ingest; resolve legacy re-exports lazily
+# so CLI startup does not import arkiv/yaml on every invocation.
+_INGEST_REEXPORTS = {
+    "_ImportRefused": "ImportRefused",
+    "_keep_missing_messages": "keep_missing_messages",
+    "_link_existing_parent": "link_existing_parent",
+    "_materialize_arkiv_notes": "materialize_arkiv_notes",
+    "_take_arkiv_notes": "take_arkiv_notes",
+    "_undo_parent_cycles": "undo_parent_cycles",
+}
+
+
+def __getattr__(name: str):
+    target = _INGEST_REEXPORTS.get(name)
+    if target is not None:
+        from llm_memex import ingest
+        return getattr(ingest, target)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _cmd_import(args):
     import logging
 
     from llm_memex._display import DisplayFormatter
+    from llm_memex.ingest import ImportRefused as _ImportRefused
 
     # Importers log source file names, thread ids and error text (D15).
     handler = logging.StreamHandler(sys.stderr)
@@ -492,6 +501,7 @@ def _import_tree(root, args, db_path, importers):
     is skipped with a warning; the walk goes on, and the command exits 1.
     """
     from llm_memex.db import Database
+    from llm_memex.ingest import ImportRefused as _ImportRefused
 
     refused = 0
     with Database(db_path) as db:

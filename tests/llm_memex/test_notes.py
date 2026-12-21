@@ -404,10 +404,10 @@ class TestMCPAddNoteTool:
         from llm_memex.mcp import create_server
         db = self._setup_db(tmp_db_path)
         server = create_server(db=db, sql_write=True)
-        add_note = _get_tool_fn(server, "add_note")
-        result = add_note(conversation_id="c1", text="a thought")
-        assert "note_id" in result
-        assert result["target_kind"] == "conversation"
+        add_marginalia = _get_tool_fn(server, "add_marginalia")
+        result = add_marginalia(target_uris=["llm-memex://conversation/c1"], body="a thought")
+        assert "id" in result
+        assert result["uri"].startswith("llm-memex://marginalia/")
         notes = db.get_notes(conversation_id="c1")
         assert len(notes) == 1
         assert notes[0]["text"] == "a thought"
@@ -417,23 +417,23 @@ class TestMCPAddNoteTool:
         from llm_memex.mcp import create_server
         db = self._setup_db(tmp_db_path)
         server = create_server(db=db, sql_write=True)
-        add_note = _get_tool_fn(server, "add_note")
-        result = add_note(conversation_id="c1", message_id="m1", text="key moment")
-        assert result["target_kind"] == "message"
+        add_marginalia = _get_tool_fn(server, "add_marginalia")
+        result = add_marginalia(target_uris=["llm-memex://conversation/c1#msg=m1"], body="key moment")
+        assert result["uri"].startswith("llm-memex://marginalia/")
         notes = db.get_notes(conversation_id="c1", message_id="m1")
         assert len(notes) == 1
         db.close()
 
-    def test_add_note_rejects_readonly(self, tmp_db_path):
+    def test_add_marginalia_rejects_readonly(self, tmp_db_path):
         from llm_memex.mcp import create_server
         from llm_memex.mcp import ToolError
         db = self._setup_db(tmp_db_path)
         db.close()
         db = Database(tmp_db_path, readonly=True)
         server = create_server(db=db, sql_write=False)
-        add_note = _get_tool_fn(server, "add_note")
+        add_marginalia = _get_tool_fn(server, "add_marginalia")
         with pytest.raises(ToolError, match="writes are disabled"):
-            add_note(conversation_id="c1", text="will fail")
+            add_marginalia(target_uris=["llm-memex://conversation/c1"], body="will fail")
         db.close()
 
     def test_enrichment_note_type_rejected(self, tmp_db_path):
@@ -456,13 +456,11 @@ class TestMCPAddNoteTool:
         assert "notes_fts" in schema
         db.close()
 
-    def test_server_has_six_tools(self, tmp_db_path):
+    def test_server_exposes_add_marginalia(self, tmp_db_path):
         from llm_memex.mcp import create_server
         db = Database(tmp_db_path)
         server = create_server(db=db, sql_write=True)
-        # Verify add_note is discoverable
-        add_note = _get_tool_fn(server, "add_note")
-        assert add_note is not None
+        assert _get_tool_fn(server, "add_marginalia") is not None
         db.close()
 
 

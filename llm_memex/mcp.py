@@ -2,11 +2,9 @@
 
 Contract v2 surface (``memex/docs/contract.md``): ``get_schema``,
 ``get_record(uri)``, bounded ``execute_sql``, ``search``, ``get_context``,
-``list_conversations``, marginalia CRUD with ``archive_record`` and
-``restore_record``, ``list_changes``, ``get_stats`` and ``get_import_status``. Older tools stay
-for one release as deprecated aliases: ``get_conversations`` (use
-``list_conversations`` or ``search``) and ``add_note`` (use
-``add_marginalia``). ``get_conversation`` stays as the paged reader.
+``list_conversations``, ``get_conversation``, marginalia CRUD with
+``archive_record`` and ``restore_record``, ``list_changes``, ``get_stats``
+and ``get_import_status``.
 
 The read-side queries live in ``read``, ``records``, ``schema_info`` and
 ``marginalia``; this module validates arguments and maps errors.
@@ -92,15 +90,6 @@ _SQL_DEADLINE_S = 5.0
 _SQL_WRITE_TIMEOUT_SECONDS = 30.0
 _SQL_WRITE_MAX_BYTES = 4 * 1024 * 1024
 
-# get_conversations page sizes: the most conversations one call returns, and
-# the (smaller) most when each carries all of its messages.
-_MAX_CONVERSATIONS = 200
-_MAX_CONVERSATIONS_WITH_MESSAGES = 20
-_DEFAULT_CONVERSATIONS = 20
-# With include_messages, the most messages, and the most bytes of stored
-# message content, one conversation carries.
-_MAX_MESSAGES_PER_CONVERSATION = 200
-_MAX_MESSAGE_BYTES_PER_CONVERSATION = 256 * 1024
 # get_conversation messages mode: default and largest page.
 _PATH_PAGE_DEFAULT = 200
 _PATH_PAGE_MAX = 1000
@@ -543,44 +532,6 @@ def _parse_content(content):
     return content
 
 
-def _bounded_messages(database, conv_id: str) -> tuple:
-    """A conversation's messages in created_at order, at most
-    ``_MAX_MESSAGES_PER_CONVERSATION`` of them and
-    ``_MAX_MESSAGE_BYTES_PER_CONVERSATION`` bytes of stored content, and
-    whether any were cut."""
-    rows = database.execute_sql(
-        "SELECT id, role, content, parent_id, model, created_at FROM messages "
-        "WHERE conversation_id = ? ORDER BY created_at, rowid LIMIT ?",
-        (conv_id, _MAX_MESSAGES_PER_CONVERSATION + 1),
-    )
-    kept: list = []
-    used = 0
-    for row in rows[:_MAX_MESSAGES_PER_CONVERSATION]:
-        content = row["content"]
-        size = len(content.encode("utf-8")) if isinstance(content, str) else 0
-        if used + size > _MAX_MESSAGE_BYTES_PER_CONVERSATION:
-            break
-        used += size
-        row["content"] = _parse_content(content)
-        kept.append(row)
-    return kept, len(kept) < len(rows)
-
-
-def _extract_text(content) -> str:
-    """Text blocks of a message's content (JSON string or list of blocks)."""
-    if isinstance(content, str):
-        try:
-            content = json.loads(content)
-        except (ValueError, TypeError):
-            return content
-    if isinstance(content, list):
-        return "\n".join(
-            b.get("text", "") for b in content
-            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
-        )
-    return str(content) if content else ""
-
-
 def _conv_metadata(conv, db) -> dict:
     """Conversation metadata with boolean flags, tags, enrichments, provenance."""
     return read.conversation_metadata(db, conv.id, conv)
@@ -859,138 +810,6 @@ def _register_read_tools(mcp: FastMCP):
         return meta
 
     @mcp.tool(annotations=_READ)
-    def get_conversations(
-        tag: Annotated[str | None, Field(description="Filter by tag")] = None,
-        source: Annotated[str | None, Field(description="Filter by source (openai, anthropic, etc.)")] = None,
-        model: Annotated[str | None, Field(description="Filter by model")] = None,
-        search: Annotated[str | None, Field(description="Conversations with a message containing all these words")] = None,
-        ids: Annotated[list[str] | None, Field(description="Specific conversation IDs")] = None,
-        starred: Annotated[bool | None, Field(description="Filter by starred status")] = None,
-        pinned: Annotated[bool | None, Field(description="Filter by pinned status")] = None,
-        include_messages: Annotated[bool, Field(description="Include message content (default false: metadata + preview)")] = False,
-        limit: Annotated[int | None, Field(description=(
-            f"Max conversations: default {_DEFAULT_CONVERSATIONS}, or len(ids) "
-            f"when ids are given; clamped to 1..{_MAX_CONVERSATIONS} "
-            f"(1..{_MAX_CONVERSATIONS_WITH_MESSAGES} with include_messages)"))] = None,
-        offset: Annotated[int, Field(description="Skip this many matches (pass next_offset to page on)")] = 0,
-        db: Annotated[str | None, Field(description="Target database")] = None,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Deprecated alias, kept for one release: use list_conversations to list and
-        search for message hits. Conversations matching every filter (at least one
-        is required), newest updated first, with previews or (include_messages, at
-        most 200 messages and 256 KiB each) message content:
-        {conversations, has_more, next_offset}."""
-        if not any([tag, source, model, search, ids, starred is not None, pinned is not None]):
-            raise ToolError("Provide at least one filter: tag, source, model, search, ids, starred, or pinned")
-        _require_non_negative("offset", offset)
-        ceiling = _MAX_CONVERSATIONS_WITH_MESSAGES if include_messages else _MAX_CONVERSATIONS
-        if limit is None:
-            limit = len(ids) if ids else _DEFAULT_CONVERSATIONS
-        limit = max(1, min(limit, ceiling))
-
-        database = _get_db_from_ctx(mcp, ctx, db)
-        conds = []
-        params: list = []
-        if ids:
-            conds.append(f"c.id IN ({','.join('?' for _ in ids)})")
-            params.extend(ids)
-        if source:
-            conds.append("c.source = ?")
-            params.append(source)
-        if model:
-            conds.append("c.model = ?")
-            params.append(model)
-        for flag, col in ((starred, "starred_at"), (pinned, "pinned_at")):
-            if flag is True:
-                conds.append(f"c.{col} IS NOT NULL")
-            elif flag is False:
-                conds.append(f"c.{col} IS NULL")
-        if tag:
-            conds.append(
-                "EXISTS(SELECT 1 FROM tags t WHERE t.conversation_id = c.id AND t.tag = ?)"
-            )
-            params.append(tag)
-        if search:
-            from arkiv.kit.fts import fts_literal
-
-            # Every word, quoted as a literal (contract C22; it used to OR them).
-            expression = fts_literal(search)
-            if not expression:
-                return {"conversations": [], "has_more": False, "next_offset": None}
-            conds.append(
-                "c.id IN (SELECT DISTINCT conversation_id FROM messages_fts "
-                "WHERE messages_fts MATCH ?)"
-            )
-            params.append(expression)
-        where = " AND ".join(conds) if conds else "1=1"
-        params.extend([limit + 1, offset])
-        try:
-            rows = database.execute_sql(
-                "SELECT c.id, c.title, c.source, c.model, c.summary, "
-                "c.message_count, c.created_at, c.updated_at, "
-                "c.starred_at, c.pinned_at, c.archived_at, "
-                "c.parent_conversation_id, c.sensitive, c.metadata "
-                f"FROM conversations c WHERE {where} "
-                "ORDER BY c.updated_at DESC, c.id LIMIT ? OFFSET ?",
-                tuple(params),
-            )
-        except Exception as e:
-            raise ToolError(_scrub(str(e)))
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-
-        result = []
-        for row in rows:
-            conv_id = row["id"]
-            entry = {
-                "id": conv_id,
-                "title": row["title"],
-                "source": row["source"],
-                "model": row["model"],
-                "summary": row["summary"],
-                "message_count": row["message_count"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "starred": row["starred_at"] is not None,
-                "pinned": row["pinned_at"] is not None,
-                "archived": row["archived_at"] is not None,
-                "sensitive": bool(row["sensitive"]),
-                "tags": [r["tag"] for r in database.execute_sql(
-                    "SELECT tag FROM tags WHERE conversation_id = ?", (conv_id,))],
-                "enrichments": database.get_enrichments(conv_id),
-            }
-            if include_messages:
-                messages, truncated = _bounded_messages(database, conv_id)
-                entry["messages"] = messages
-                entry["messages_truncated"] = truncated
-            else:
-                first, last = (
-                    database.execute_sql(
-                        "SELECT id, role, content FROM messages WHERE conversation_id = ? "
-                        f"ORDER BY created_at {order}, rowid {order} LIMIT 1",
-                        (conv_id,),
-                    )
-                    for order in ("ASC", "DESC")
-                )
-                if first:
-                    entry["first_message"] = {
-                        "role": first[0]["role"],
-                        "preview": _extract_text(first[0]["content"])[:500],
-                    }
-                    if last[0]["id"] != first[0]["id"]:
-                        entry["last_message"] = {
-                            "role": last[0]["role"],
-                            "preview": _extract_text(last[0]["content"])[:500],
-                        }
-            result.append(entry)
-        return {
-            "conversations": result,
-            "has_more": has_more,
-            "next_offset": offset + len(result) if has_more else None,
-        }
-
-    @mcp.tool(annotations=_READ)
     def list_marginalia(
         target_uri: Annotated[str | None, Field(description="A conversation URI (its notes and its messages' notes) or …#msg=<id> (one message)")] = None,
         since: Annotated[str | None, Field(description="Notes created or updated at or after this ISO 8601 time")] = None,
@@ -1243,29 +1062,6 @@ def _register_write_tools(mcp: FastMCP, sql_write: bool):
             anchor_end=anchor_end, parent_note_id=parent_id,
         )
         return {"id": note_id, "uri": marginalia.note_uri(note_id), "db": name}
-
-    @mcp.tool(annotations=_ADD)
-    def add_note(
-        conversation_id: Annotated[str, Field(description="Conversation ID the note attaches to")],
-        text: Annotated[str, Field(description="Free-form text content of the note")],
-        message_id: Annotated[str | None, Field(description="Message ID for message-level note (omit for conversation-level)")] = None,
-        db: Annotated[str | None, Field(description="Target database")] = None,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Deprecated alias, kept for one release: use add_marginalia. Adds a note to
-        a conversation, or to one message with message_id. Returns {note_id,
-        target_kind, uri}."""
-        database = _get_db_from_ctx(mcp, ctx, db)
-        _require_writable(database)
-        note_id = _read_call(
-            marginalia.add, database, conversation_id=conversation_id, body=text,
-            message_id=message_id,
-        )
-        return {
-            "note_id": note_id,
-            "target_kind": "message" if message_id else "conversation",
-            "uri": marginalia.note_uri(note_id),
-        }
 
     @mcp.tool(annotations=_EDIT)
     def update_marginalia(

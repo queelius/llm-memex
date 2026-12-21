@@ -858,6 +858,12 @@ class Database:
         self.conn.row_factory = _dict_factory
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.execute("PRAGMA cache_size=-64000")
+        self.conn.execute("PRAGMA temp_store=MEMORY")
+        if self.db_path != ":memory:":
+            self.conn.execute("PRAGMA mmap_size=268435456")
+            if not readonly:
+                self.conn.execute("PRAGMA synchronous=NORMAL")
         self._ensure_schema()
         if readonly:
             self.conn.execute("PRAGMA query_only=ON")
@@ -1190,6 +1196,9 @@ class Database:
             uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
             conn = sqlite3.connect(uri, uri=True)
             conn.row_factory = _dict_factory
+            conn.execute("PRAGMA cache_size=-64000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA mmap_size=268435456")
             conn.set_authorizer(
                 lambda action, arg1, arg2, db_name, source:
                     _authorize_action(action, arg1, arg2, deny_writes=True)

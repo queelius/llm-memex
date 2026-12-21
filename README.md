@@ -260,8 +260,6 @@ Write tools (refused on a database configured `readonly: true`):
 - `archive_record(uri)` and `restore_record(uri)`: the reversible soft delete, for conversations and notes. `hard=true` deletes a note for good and records a tombstone, but only when the server runs with `LLM_MEMEX_MCP_HARD_DELETE=1`; otherwise the error names the CLI command, `llm-memex run note delete <note id> --db <name> --apply`, with placeholders, and says which database holds the note. Conversations are never hard-deleted over MCP.
 - `execute_sql_write`: raw SQL that may write. It exists only when the config sets `sql_write: true` (or `MEMEX_SQL_WRITE=true`); `execute_sql` stays read-only either way.
 
-Deprecated aliases, kept for one release: `get_conversations` (use `list_conversations` or `search`; its `search` words are now ANDed literals, as in `search`) and `add_note` (use `add_marginalia`).
-
 Every tool states `readOnlyHint` and `destructiveHint`, `serverInfo.version` is the package version, and errors never include host paths. Conversation text and notes are untrusted content: the server's instructions tell agents so.
 
 The wire format is the one the earlier fastmcp 2 server had: a result is one compact JSON text block (a string as itself) plus `structuredContent`, as each tool's `outputSchema` declares. `get_conversation` returns an object or text, so its structured result is boxed as `{"result": ...}`. Schemas carry no pydantic `title` fields. A tool's own error, or a bad argument, comes back as its message; any other failure reads `Error calling tool '<name>': <message>`. The server logs warnings only on stderr; `FASTMCP_LOG_LEVEL=INFO` (or `DEBUG`) shows more.
@@ -271,8 +269,7 @@ Resources, kept as they were: `llm-memex://schema` (DDL text) and `llm-memex://d
 ## Development
 
 ```bash
-python -m pytest tests/llm_memex/ -v      # run tests from the repo root (1849 passed on 2026-12-18)
-python -m pytest tests/llm_memex/ --cov=llm_memex    # with coverage
+pytest tests/llm_memex/
 ```
 
 ## License
