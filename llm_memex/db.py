@@ -19,7 +19,7 @@ from llm_memex.models import Conversation, Message
 # migrations past it rewrite or backfill data and run only from
 # ``llm-memex migrate`` (see EXPLICIT_MIGRATIONS), which snapshots the
 # database first. The code works on any version from OPEN_SCHEMA_VERSION up.
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 OPEN_SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """\
@@ -48,8 +48,21 @@ CREATE TABLE IF NOT EXISTS tags (
     conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     tag TEXT NOT NULL, PRIMARY KEY (conversation_id, tag)
 );
+CREATE TABLE IF NOT EXISTS content_blobs (
+    sha256 TEXT PRIMARY KEY,
+    raw_bytes INTEGER NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages_fts_map (
+    fts_id INTEGER PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    UNIQUE(conversation_id, message_id)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    conversation_id UNINDEXED, message_id UNINDEXED, text,
+    text,
+    content='',
+    contentless_delete=1,
     tokenize = 'porter unicode61'
 );
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -435,6 +448,92 @@ def _migrate_to_v9(conn):
         )
 
 
+def _migrate_to_v10(conn):
+    """Schema v10: contentless-delete FTS5 (drops messages_fts_content, ~32%
+    smaller DBs) mapped by messages_fts_map, plus deduplicated zlib offloading
+    of >=4 KiB tool_result blocks into content_blobs.
+
+    Streams messages in batches by rowid so memory stays flat on multi-GB DBs.
+    """
+    from llm_memex.blobs import offload_blocks, store_blobs
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS content_blobs ("
+        "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)"
+    )
+    conn.execute("DROP TABLE IF EXISTS messages_fts")
+    conn.execute("DROP TABLE IF EXISTS messages_fts_map")
+    conn.execute(
+        "CREATE TABLE messages_fts_map ("
+        "fts_id INTEGER PRIMARY KEY, "
+        "conversation_id TEXT NOT NULL, "
+        "message_id TEXT NOT NULL, "
+        "UNIQUE(conversation_id, message_id))"
+    )
+    conn.execute(
+        "CREATE VIRTUAL TABLE messages_fts USING fts5("
+        "text, content='', contentless_delete=1, tokenize = 'porter unicode61')"
+    )
+
+    last_rowid = 0
+    fts_id = 0
+    batch_size = 2000
+    while True:
+        rows = conn.execute(
+            "SELECT rowid, conversation_id, id, content FROM messages "
+            "WHERE rowid > ? ORDER BY rowid LIMIT ?",
+            (last_rowid, batch_size),
+        ).fetchall()
+        if not rows:
+            break
+        pending_blobs: Dict[str, tuple] = {}
+        msg_updates = []
+        map_rows = []
+        fts_rows = []
+        for r in rows:
+            rid = r["rowid"] if isinstance(r, dict) else r[0]
+            conv_id = r["conversation_id"] if isinstance(r, dict) else r[1]
+            msg_id = r["id"] if isinstance(r, dict) else r[2]
+            raw_content = r["content"] if isinstance(r, dict) else r[3]
+            last_rowid = rid
+            if not raw_content:
+                continue
+            try:
+                blocks = json.loads(raw_content)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(blocks, list):
+                continue
+            new_blocks, changed = offload_blocks(blocks, pending_blobs)
+            if changed:
+                msg_updates.append((json.dumps(new_blocks), conv_id, msg_id))
+            text = "\n".join(
+                str(b["text"]) for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+            )
+            if text:
+                fts_id += 1
+                map_rows.append((fts_id, conv_id, msg_id))
+                fts_rows.append((fts_id, text))
+        if pending_blobs:
+            store_blobs(conn, pending_blobs)
+        if msg_updates:
+            conn.executemany(
+                "UPDATE messages SET content=? WHERE conversation_id=? AND id=?",
+                msg_updates,
+            )
+        if map_rows:
+            conn.executemany(
+                "INSERT INTO messages_fts_map (fts_id, conversation_id, message_id) "
+                "VALUES (?, ?, ?)",
+                map_rows,
+            )
+            conn.executemany(
+                "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+                fts_rows,
+            )
+
+
 # Cheap additive steps run when a writable connection opens a DB of any
 # version: each is an ALTER TABLE ... ADD COLUMN (a schema-only change, no
 # row is rewritten) or a CREATE ... IF NOT EXISTS of an empty object. Fresh
@@ -476,6 +575,9 @@ _ADDITIVE_SQL = (
     # Contract C16: one row per hard-deleted record.
     "CREATE TABLE IF NOT EXISTS tombstones ("
     "uri TEXT PRIMARY KEY, kind TEXT NOT NULL, deleted_at TEXT NOT NULL)",
+    # Schema v10: deduplicated zlib blob table (empty on unmigrated DBs).
+    "CREATE TABLE IF NOT EXISTS content_blobs ("
+    "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)",
 )
 
 
@@ -493,6 +595,7 @@ MIGRATIONS: Dict[int, callable] = {
 # them (Database.migrate), after a snapshot and a free-space check.
 EXPLICIT_MIGRATIONS: Dict[int, callable] = {
     8: _migrate_to_v9,
+    9: _migrate_to_v10,
 }
 
 
@@ -854,6 +957,7 @@ class Database:
         self._agent_conn: Optional[sqlite3.Connection] = None
         self._tx_depth = 0
         self._fingerprint_col: Optional[bool] = None
+        self._fts_v10: Optional[bool] = None
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = _dict_factory
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -894,7 +998,6 @@ class Database:
         if not has_conversations:
             # Fresh DB: create all tables and set to current version
             self.conn.executescript(SCHEMA_SQL)
-            self.conn.execute(FTS_IDS_INDEX_SQL)
             self.conn.execute(
                 "INSERT INTO schema_version (version) VALUES (?)",
                 (SCHEMA_VERSION,),
@@ -944,6 +1047,7 @@ class Database:
                 EXPLICIT_MIGRATIONS[self.schema_version](self.conn)
                 self.conn.execute("UPDATE schema_version SET version=?", (target,))
             self.schema_version = target
+            self._fts_v10 = None
             done.append(target)
         if done:
             self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -953,9 +1057,28 @@ class Database:
         """Copy the database to *dest* (see :func:`_backup_into`)."""
         _backup_into(self.conn, dest)
 
-    # ── FTS rows (v8: by column scan; v9: by the ids index) ──
+    # ── FTS rows (v8: column scan; v9: content ids index; v10: contentless + map) ──
+
+    def fts_is_v10(self) -> bool:
+        """True when messages_fts is contentless-delete mapped via messages_fts_map."""
+        if self._fts_v10 is None:
+            row = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages_fts_map'"
+            ).fetchone()
+            self._fts_v10 = row is not None
+        return self._fts_v10
 
     def _fts_insert(self, c, conversation_id: str, message_id: str, text: str) -> None:
+        if self.fts_is_v10():
+            cur = c.execute(
+                "INSERT INTO messages_fts_map (conversation_id, message_id) VALUES (?, ?)",
+                (conversation_id, message_id),
+            )
+            c.execute(
+                "INSERT INTO messages_fts (rowid, text) VALUES (?, ?)",
+                (cur.lastrowid, text),
+            )
+            return
         c.execute(
             "INSERT INTO messages_fts (conversation_id,message_id,text) VALUES (?,?,?)",
             (conversation_id, message_id, text),
@@ -968,6 +1091,16 @@ class Database:
         if message_id is not None:
             where += " AND message_id=?"
             params.append(message_id)
+        if self.fts_is_v10():
+            rowids = [
+                (r["fts_id"],) for r in c.execute(
+                    f"SELECT fts_id FROM messages_fts_map WHERE {where}", params
+                ).fetchall()
+            ]
+            if rowids:
+                c.executemany("DELETE FROM messages_fts WHERE rowid=?", rowids)
+                c.execute(f"DELETE FROM messages_fts_map WHERE {where}", params)
+            return
         if self.schema_version < 9:
             c.execute(f"DELETE FROM messages_fts WHERE {where}", params)
             return
@@ -1403,11 +1536,20 @@ class Database:
         self, conversation_id: str, message_id: str
     ) -> Optional[List[Dict[str, Any]]]:
         """A stored message's content blocks, or None if it is not stored."""
+        from llm_memex.blobs import hydrate_content_json
+
         row = self.conn.execute(
             "SELECT content FROM messages WHERE conversation_id=? AND id=?",
             (conversation_id, message_id),
         ).fetchone()
-        return None if row is None else json.loads(row["content"] or "[]")
+        return None if row is None else hydrate_content_json(self.conn, row["content"])
+
+    def _encode_content(self, blocks: Any, pending_blobs: Dict[str, tuple]) -> str:
+        from llm_memex.blobs import offload_blocks
+
+        if isinstance(blocks, list) and not self.readonly:
+            blocks, _ = offload_blocks(blocks, pending_blobs)
+        return json.dumps(blocks)
 
     def save_conversation(self, conv: Conversation, *,
                           source_type: Optional[str] = None) -> None:
@@ -1502,18 +1644,25 @@ class Database:
                       (conv.id,))
             if deleted_messages:
                 self._fts_delete(c, conv.id)
+            from llm_memex.blobs import store_blobs
+
+            pending_blobs: Dict[str, tuple] = {}
             for msg in conv.messages.values():
                 if msg.id in sensitive_ids:
                     msg.sensitive = True
+                row = list(_message_row(conv.id, msg))
+                row[7] = self._encode_content(msg.content, pending_blobs)
                 c.execute(
                     "INSERT INTO messages "
                     "(conversation_id,id,role,parent_id,model,created_at,"
                     "sensitive,content,metadata) VALUES (?,?,?,?,?,?,?,?,?)",
-                    _message_row(conv.id, msg),
+                    tuple(row),
                 )
                 text = msg.get_text()
                 if text:
                     self._fts_insert(c, conv.id, msg.id, text)
+            if pending_blobs:
+                store_blobs(c, pending_blobs)
             removed = set(owned.tags_removed) if owned is not None else set()
             for tag in conv.tags:
                 if tag in removed:
@@ -1565,14 +1714,17 @@ class Database:
             " WHERE conversation_id=? AND type='original_content' AND json_valid(value))"
             if redacted else ""
         )
+        from llm_memex.blobs import hydrate_message_rows
+
         authored = []
-        for r in self.conn.execute(
+        raw_authored = self.conn.execute(
             "SELECT * FROM messages WHERE conversation_id=? AND ("
             f"json_extract(metadata, '$.{ORIGIN_KEY}') = 'user' OR "
             f"json_extract(metadata, '$.{EDITED_KEY}') IS NOT NULL{marks}) "
             "ORDER BY created_at, rowid",
             (conv_id, conv_id) if redacted else (conv_id,),
-        ).fetchall():
+        ).fetchall()
+        for r in hydrate_message_rows(self.conn, raw_authored):
             msg = _row_message(r)
             if msg.id in redacted and not msg.metadata.get(EDITED_KEY):
                 msg.metadata = {**msg.metadata, EDITED_KEY: redacted[msg.id]}
@@ -1634,8 +1786,12 @@ class Database:
                 return stats
 
             # Existing conversation: merge messages + tags only.
+            from llm_memex.blobs import store_blobs
+
+            pending_blobs: Dict[str, tuple] = {}
             for msg in conv.messages.values():
                 row = list(_message_row(conv.id, msg))
+                row[7] = self._encode_content(msg.content, pending_blobs)
                 meta = json.loads(row[-1])
                 if mark_authored and ORIGIN_KEY not in meta:
                     row[-1] = json.dumps({**meta, ORIGIN_KEY: "user"})
@@ -1654,6 +1810,8 @@ class Database:
                             self._fts_insert(c, conv.id, msg.id, text)
                         except sqlite3.Error:
                             pass
+            if pending_blobs:
+                store_blobs(c, pending_blobs)
 
             for tag in conv.tags:
                 cur = c.execute(
@@ -1740,10 +1898,13 @@ class Database:
                 "SELECT tag FROM tags WHERE conversation_id=?", (id,)
             )
         ]
-        for mr in self.execute_sql(
+        from llm_memex.blobs import hydrate_message_rows
+
+        msg_rows = self.execute_sql(
             "SELECT * FROM messages WHERE conversation_id=? ORDER BY created_at, rowid",
             (id,),
-        ):
+        )
+        for mr in hydrate_message_rows(self.conn, msg_rows):
             conv.add_message(_row_message(mr))
         return conv
 
@@ -1775,10 +1936,17 @@ class Database:
             # this applies the final ORDER BY + LIMIT across ALL matches (no
             # silent row cap) and avoids a host-parameter explosion when many
             # conversations match.
-            conds.append(
-                "c.id IN (SELECT DISTINCT conversation_id FROM messages_fts "
-                "WHERE messages_fts MATCH ?)"
-            )
+            if self.fts_is_v10():
+                conds.append(
+                    "c.id IN (SELECT DISTINCT fm.conversation_id FROM messages_fts f "
+                    "JOIN messages_fts_map fm ON fm.fts_id = f.rowid "
+                    "WHERE messages_fts MATCH ?)"
+                )
+            else:
+                conds.append(
+                    "c.id IN (SELECT DISTINCT conversation_id FROM messages_fts "
+                    "WHERE messages_fts MATCH ?)"
+                )
             params.append(fts_q)
         if title:
             conds.append("c.title LIKE ? ESCAPE '\\'")
@@ -1858,11 +2026,19 @@ class Database:
         if not fts_q:
             return []
         try:
-            rows = self.execute_sql(
-                "SELECT DISTINCT conversation_id FROM messages_fts "
-                "WHERE messages_fts MATCH ? LIMIT 1000",
-                (fts_q,),
-            )
+            if self.fts_is_v10():
+                rows = self.execute_sql(
+                    "SELECT DISTINCT fm.conversation_id FROM messages_fts f "
+                    "JOIN messages_fts_map fm ON fm.fts_id = f.rowid "
+                    "WHERE messages_fts MATCH ? LIMIT 1000",
+                    (fts_q,),
+                )
+            else:
+                rows = self.execute_sql(
+                    "SELECT DISTINCT conversation_id FROM messages_fts "
+                    "WHERE messages_fts MATCH ? LIMIT 1000",
+                    (fts_q,),
+                )
         except sqlite3.OperationalError:
             rows = self.execute_sql(
                 "SELECT DISTINCT conversation_id FROM messages "
@@ -1893,10 +2069,17 @@ class Database:
             fts_q = _sanitize_fts_query(query)
             if not fts_q:
                 return []
-            join_clause = (
-                "INNER JOIN messages_fts f "
-                "ON m.conversation_id=f.conversation_id AND m.id=f.message_id "
-            )
+            if self.fts_is_v10():
+                join_clause = (
+                    "INNER JOIN messages_fts_map fm "
+                    "ON m.conversation_id=fm.conversation_id AND m.id=fm.message_id "
+                    "INNER JOIN messages_fts f ON f.rowid=fm.fts_id "
+                )
+            else:
+                join_clause = (
+                    "INNER JOIN messages_fts f "
+                    "ON m.conversation_id=f.conversation_id AND m.id=f.message_id "
+                )
             conds.append("f.messages_fts MATCH ?")
             params.append(fts_q)
         elif mode == "phrase":
@@ -1935,7 +2118,9 @@ class Database:
         except sqlite3.OperationalError:
             return []
 
-        return rows
+        from llm_memex.blobs import hydrate_message_rows
+
+        return hydrate_message_rows(self.conn, rows)
 
     def get_context_messages(
         self, conversation_id: str, message_id: str, context: int = 1,
@@ -2091,8 +2276,12 @@ class Database:
         ):
             raise ValueError(f"Conversation not found: {conversation_id}")
         try:
+            from llm_memex.blobs import store_blobs
+
             now = _fmt_dt(_utcnow())
             created = _fmt_dt(message.created_at) or now
+            pending_blobs: Dict[str, tuple] = {}
+            encoded = self._encode_content(message.content, pending_blobs)
             self.conn.execute(
                 "INSERT INTO messages "
                 "(conversation_id,id,role,parent_id,model,created_at,"
@@ -2100,10 +2289,12 @@ class Database:
                 (
                     conversation_id, message.id, message.role, message.parent_id,
                     message.model, created,
-                    int(message.sensitive), json.dumps(message.content),
+                    int(message.sensitive), encoded,
                     json.dumps({**message.metadata, ORIGIN_KEY: "user"}),
                 ),
             )
+            if pending_blobs:
+                store_blobs(self.conn, pending_blobs)
             text = message.get_text()
             if text:
                 self._fts_insert(self.conn, conversation_id, message.id, text)
@@ -2136,14 +2327,20 @@ class Database:
                 f"Message not found: {message_id} in conversation {conversation_id}"
             )
         try:
+            from llm_memex.blobs import store_blobs
+
             stamp = utc_stamp()
             meta = json.loads(existing[0]["metadata"] or "{}")
             meta[EDITED_KEY] = stamp
+            pending_blobs: Dict[str, tuple] = {}
+            encoded = self._encode_content(content, pending_blobs)
             self.conn.execute(
                 "UPDATE messages SET content=?, metadata=? "
                 "WHERE conversation_id=? AND id=?",
-                (json.dumps(content), json.dumps(meta), conversation_id, message_id),
+                (encoded, json.dumps(meta), conversation_id, message_id),
             )
+            if pending_blobs:
+                store_blobs(self.conn, pending_blobs)
             self.conn.execute(
                 "UPDATE conversations SET modified_at=? WHERE id=?",
                 (stamp, conversation_id),

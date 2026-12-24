@@ -243,6 +243,8 @@ def main():
     mig.add_argument("--dry-run", action="store_true",
                      help="Report the pending upgrades and the space they "
                           "need; change nothing")
+    mig.add_argument("--vacuum", action="store_true",
+                     help="VACUUM and truncate WAL after upgrading to reclaim freed pages")
 
     # compact
     cmp_p = sub.add_parser(
@@ -339,6 +341,9 @@ def _cmd_compact(args):
 
     conn = sqlite3.connect(str(db_file), timeout=60.0)
     try:
+        from llm_memex.blobs import prune_orphan_blobs
+
+        pruned = prune_orphan_blobs(conn)
         tables = {
             r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -356,9 +361,10 @@ def _cmd_compact(args):
 
     db_after, wal_after = _total_bytes()
     reclaimed = max(0, (db_before + wal_before) - (db_after + wal_after))
+    extra = f", pruned {pruned} orphan blob(s)" if pruned else ""
     print(display(
         f"Compacted {db_file}: {(db_before + wal_before) / _MiB:.1f} MiB -> "
-        f"{(db_after + wal_after) / _MiB:.1f} MiB (reclaimed {reclaimed / _MiB:.1f} MiB)"
+        f"{(db_after + wal_after) / _MiB:.1f} MiB (reclaimed {reclaimed / _MiB:.1f} MiB{extra})"
     ))
 
 
@@ -437,6 +443,10 @@ def _cmd_migrate(args):
         db.migrate(progress=lambda v: print(f"Upgrading to v{v}...", flush=True))
         reached = db.schema_version
     print(f"Migrated to v{reached} in {time.monotonic() - t:.1f} s.")
+    if getattr(args, "vacuum", False):
+        import types
+
+        _cmd_compact(types.SimpleNamespace(db=args.db, no_vacuum=False, dry_run=False))
 
 
 def _nearest(path: Path) -> Path:

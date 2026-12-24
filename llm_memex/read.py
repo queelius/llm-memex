@@ -279,15 +279,18 @@ def fetch_messages(
     database: Database, conversation_id: str, ids: Sequence[str]
 ) -> Dict[str, Dict[str, Any]]:
     """Message rows by id (content included), in chunks of 500 ids."""
+    from llm_memex.blobs import hydrate_message_rows
+
     found: Dict[str, Dict[str, Any]] = {}
     for start in range(0, len(ids), 500):
         chunk = list(ids[start:start + 500])
         marks = ",".join("?" for _ in chunk)
-        for row in database.execute_sql(
+        rows = database.execute_sql(
             "SELECT id, role, parent_id, model, created_at, sensitive, content "
             f"FROM messages WHERE conversation_id = ? AND id IN ({marks})",
             (conversation_id, *chunk),
-        ):
+        )
+        for row in hydrate_message_rows(database.conn, rows):
             found[row["id"]] = row
     return found
 
@@ -310,6 +313,55 @@ def message_view(row: Dict[str, Any], conversation_id: str, max_chars: int) -> D
 # --------------------------------------------------------------------------
 # Search (message level)
 # --------------------------------------------------------------------------
+
+
+def _make_snippet(content: Any, terms: Sequence[str]) -> str:
+    """Build a short excerpt with ``_SNIPPET_OPEN``/``_SNIPPET_CLOSE`` around matching terms."""
+    import re
+
+    if isinstance(content, str):
+        try:
+            blocks = json.loads(content)
+        except ValueError:
+            blocks = None
+    else:
+        blocks = content
+    if isinstance(blocks, list):
+        text = "\n".join(
+            str(b["text"]) for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+        )
+    else:
+        text = "" if content is None else str(content)
+    if not text:
+        return ""
+    tokens = [t for t in terms if t]
+    match = None
+    if tokens:
+        pat = re.compile("|".join(re.escape(t) for t in tokens), re.IGNORECASE)
+        match = pat.search(text)
+    else:
+        pat = None
+    window = _SNIPPET_TOKENS * 8
+    if match is None:
+        excerpt = text[:window]
+        return excerpt + (_SNIPPET_ELLIPSIS if len(text) > window else "")
+    start = max(0, match.start() - window // 3)
+    end = min(len(text), start + window)
+    if start > 0:
+        sp = text.find(" ", start, match.start())
+        if sp != -1:
+            start = sp + 1
+    if end < len(text):
+        sp = text.rfind(" ", match.end(), end)
+        if sp != -1:
+            end = sp
+    excerpt = text[start:end]
+    if pat is not None:
+        excerpt = pat.sub(lambda m: f"{_SNIPPET_OPEN}{m.group(0)}{_SNIPPET_CLOSE}", excerpt)
+    prefix = _SNIPPET_ELLIPSIS if start > 0 else ""
+    suffix = _SNIPPET_ELLIPSIS if end < len(text) else ""
+    return f"{prefix}{excerpt}{suffix}"
 
 
 def search_messages(
@@ -352,10 +404,11 @@ def search_messages(
     if expression is None:
         return {"hits": [], "has_more": False, "next_cursor": None}
 
+    v10 = database.fts_is_v10()
     conds = ["messages_fts MATCH ?"]
     params: List[Any] = [expression]
     if conversation_id:
-        conds.append("f.conversation_id = ?")
+        conds.append(("fm.conversation_id = ?" if v10 else "f.conversation_id = ?"))
         params.append(conversation_id)
     if role:
         conds.append("m.role = ?")
@@ -373,20 +426,35 @@ def search_messages(
         conds.append("c.archived_at IS NOT NULL")
     elif archived is False:
         conds.append("c.archived_at IS NULL")
-    sql = (
-        "SELECT f.conversation_id AS conversation_id, f.message_id AS message_id, "
-        "bm25(messages_fts) AS rank, "
-        f"snippet(messages_fts, 2, '{_SNIPPET_OPEN}', '{_SNIPPET_CLOSE}', "
-        f"'{_SNIPPET_ELLIPSIS}', {_SNIPPET_TOKENS}) AS snippet, "
-        "m.role AS role, m.created_at AS created_at, m.sensitive AS message_sensitive, "
-        "c.title AS title, c.source AS source, c.archived_at AS archived_at, "
-        "c.sensitive AS conversation_sensitive "
-        "FROM messages_fts f "
-        "JOIN messages m ON m.conversation_id = f.conversation_id AND m.id = f.message_id "
-        "JOIN conversations c ON c.id = f.conversation_id "
-        f"WHERE {' AND '.join(conds)} "
-        "ORDER BY rank, f.rowid LIMIT ? OFFSET ?"
-    )
+    if v10:
+        sql = (
+            "SELECT fm.conversation_id AS conversation_id, fm.message_id AS message_id, "
+            "bm25(messages_fts) AS rank, m.content AS content, "
+            "m.role AS role, m.created_at AS created_at, m.sensitive AS message_sensitive, "
+            "c.title AS title, c.source AS source, c.archived_at AS archived_at, "
+            "c.sensitive AS conversation_sensitive "
+            "FROM messages_fts f "
+            "JOIN messages_fts_map fm ON fm.fts_id = f.rowid "
+            "JOIN messages m ON m.conversation_id = fm.conversation_id AND m.id = fm.message_id "
+            "JOIN conversations c ON c.id = fm.conversation_id "
+            f"WHERE {' AND '.join(conds)} "
+            "ORDER BY rank, f.rowid LIMIT ? OFFSET ?"
+        )
+    else:
+        sql = (
+            "SELECT f.conversation_id AS conversation_id, f.message_id AS message_id, "
+            "bm25(messages_fts) AS rank, "
+            f"snippet(messages_fts, 2, '{_SNIPPET_OPEN}', '{_SNIPPET_CLOSE}', "
+            f"'{_SNIPPET_ELLIPSIS}', {_SNIPPET_TOKENS}) AS snippet, "
+            "m.role AS role, m.created_at AS created_at, m.sensitive AS message_sensitive, "
+            "c.title AS title, c.source AS source, c.archived_at AS archived_at, "
+            "c.sensitive AS conversation_sensitive "
+            "FROM messages_fts f "
+            "JOIN messages m ON m.conversation_id = f.conversation_id AND m.id = f.message_id "
+            "JOIN conversations c ON c.id = f.conversation_id "
+            f"WHERE {' AND '.join(conds)} "
+            "ORDER BY rank, f.rowid LIMIT ? OFFSET ?"
+        )
     rows = bounded_rows(database, sql, [*params, page + 1, offset], limit=page + 1)
     fallback = mode == "or"
     if not rows and not cursor and not raw_fts and mode == "and" and len(fts_terms(query)) > 1:
@@ -395,8 +463,10 @@ def search_messages(
         mode, fallback = "or", True
 
     has_more = len(rows) > page
+    snippet_terms = fts_terms(query) if v10 else ()
     hits = []
     for row in rows[:page]:
+        snippet = _make_snippet(row["content"], snippet_terms) if v10 else row["snippet"]
         hits.append({
             "uri": conversation_uri(row["conversation_id"], row["message_id"]),
             "conversation_uri": conversation_uri(row["conversation_id"]),
@@ -406,7 +476,7 @@ def search_messages(
             "source": row["source"],
             "role": row["role"],
             "created_at": row["created_at"],
-            "snippet": row["snippet"],
+            "snippet": snippet,
             "score": round(-float(row["rank"] or 0.0), 6),
             "archived": row["archived_at"] is not None,
             "sensitive": bool(row["message_sensitive"] or row["conversation_sensitive"]),
@@ -677,9 +747,16 @@ def list_conversations(
         expression = fts_literal(search, raw=raw_fts)
         if expression is None:
             return {"conversations": [], "has_more": False, "next_cursor": None}
-        conds.append(
-            "c.id IN (SELECT conversation_id FROM messages_fts WHERE messages_fts MATCH ?)"
-        )
+        if database.fts_is_v10():
+            conds.append(
+                "c.id IN (SELECT fm.conversation_id FROM messages_fts f "
+                "JOIN messages_fts_map fm ON fm.fts_id = f.rowid "
+                "WHERE messages_fts MATCH ?)"
+            )
+        else:
+            conds.append(
+                "c.id IN (SELECT conversation_id FROM messages_fts WHERE messages_fts MATCH ?)"
+            )
         params.append(expression)
     for flag, col in ((starred, "starred_at"), (pinned, "pinned_at"), (archived, "archived_at")):
         if flag is True:

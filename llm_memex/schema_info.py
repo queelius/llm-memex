@@ -141,7 +141,9 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
 TABLE_NOTES = {
     "conversations": "one row per conversation or agent session",
     "messages": "every message of every branch; a conversation is a tree",
-    "messages_fts": "full-text index of message text: conversation_id and message_id (UNINDEXED), text",
+    "content_blobs": "content-addressed zlib-compressed storage for >=4 KiB tool_result blocks (hydrated transparently by tools)",
+    "messages_fts": "full-text index of message text (schema v10: contentless-delete mapped via messages_fts_map)",
+    "messages_fts_map": "maps messages_fts.rowid (fts_id) to (conversation_id, message_id) on schema v10",
     "notes": "marginalia: personal notes on a conversation or one message",
     "notes_fts": "full-text index of note text: note_id, conversation_id, message_id (UNINDEXED), text",
     "tombstones": ("hard-deleted records (not records themselves). Imports and "
@@ -160,7 +162,7 @@ TIPS = [
     "Raw FTS5 in SQL: JOIN messages_fts f ON ... WHERE messages_fts MATCH '\"word1\" \"word2\"'. "
     "Whitespace means AND; OR, NOT, \"phrase\" and prefix* are FTS5 syntax. Quote user text, or "
     "punctuation reads as syntax.",
-    "Join FTS hits to messages with m.conversation_id = f.conversation_id AND m.id = f.message_id.",
+    "Join FTS hits to messages via messages_fts_map (v10: JOIN messages_fts_map fm ON fm.fts_id = f.rowid JOIN messages m ON m.conversation_id = fm.conversation_id AND m.id = fm.message_id) or directly on v8/v9.",
     "starred_at, pinned_at and archived_at are flags: test IS NOT NULL.",
     "Times are naive strings ('YYYY-MM-DD HH:MM:SS'); see each column's tz before comparing.",
     "Several databases may be configured (get_stats lists them); every tool takes db=<name>, "

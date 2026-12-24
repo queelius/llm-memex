@@ -386,6 +386,38 @@ def _project(
         if has_sensitive_msg and not include_sensitive else 0
     )
 
+    if "content_blobs" in tables:
+        from llm_memex.blobs import (
+            BLOB_KEY,
+            collect_blob_refs,
+            hydrate_blocks,
+            load_blobs,
+        )
+
+        ref_rows = conn.execute(
+            "SELECT rowid, content FROM messages WHERE content LIKE ?",
+            (f'%"{BLOB_KEY}"%',),
+        ).fetchall()
+        if ref_rows:
+            parsed = []
+            all_refs = set()
+            for rowid, raw in ref_rows:
+                try:
+                    blocks = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                refs = collect_blob_refs(blocks)
+                if refs:
+                    parsed.append((rowid, blocks))
+                    all_refs.update(refs)
+            if all_refs:
+                blob_map = load_blobs(conn, all_refs, table="src.content_blobs")
+                if blob_map:
+                    conn.executemany(
+                        "UPDATE messages SET content = ? WHERE rowid = ?",
+                        [(json.dumps(hydrate_blocks(blocks, blob_map)), rowid) for rowid, blocks in parsed],
+                    )
+
     if "tags" in tables:
         conn.execute(f"INSERT INTO tags (conversation_id, tag) "
                      f"SELECT s.conversation_id, s.tag FROM src.tags s WHERE {in_kept}")

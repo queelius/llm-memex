@@ -873,8 +873,8 @@ class TestRedactDBIntegration:
         reloaded = db.load_conversation("c1")
         assert "secret" not in reloaded.title.lower()
         assert all("secret" not in m.get_text() for m in reloaded.messages.values())
-        fts = [r["text"] for r in db.conn.execute("SELECT text FROM messages_fts")]
-        assert fts and all("secret" not in t for t in fts)
+        assert db.search_messages("secret") == []
+        assert db.search_messages("REDACTED")
         db.close()
 
 

@@ -2188,5 +2188,5 @@ def test_compact_reclaims_freelist_and_keeps_fts_searchable(tmp_path, monkeypatc
     assert after < before
 
     with Database(str(db_dir), readonly=True) as db:
-        rows = db.execute_sql("SELECT conversation_id FROM messages_fts WHERE messages_fts MATCH 'needle35'")
+        rows = db.search_messages("needle35")
         assert [r["conversation_id"] for r in rows] == ["c35"]

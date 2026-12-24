@@ -26,7 +26,7 @@ llm-memex run redact ... --db <name> --apply
 ## Architecture
 
 - `llm_memex/models.py`: Tree-structured `Conversation` and `Message` dataclasses with typed content blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`, `document`, `audio`, `video`).
-- `llm_memex/db.py`: SQLite schema v9 (WAL, FTS5 `messages_fts`, `notes_fts`, `provenance`, `enrichments`, `tombstones`). Dedicated read-only `_agent_conn` with authorizer for agent SQL.
+- `llm_memex/db.py`: SQLite schema v10 (WAL, contentless-delete FTS5 `messages_fts` + `messages_fts_map`, deduplicated zlib `content_blobs` for >=4 KiB `tool_result` blocks, `notes_fts`, `provenance`, `enrichments`, `tombstones`). Dedicated read-only `_agent_conn` with authorizer for agent SQL.
 - `llm_memex/config.py`: Multi-database registry (`~/.memex/config.yaml` or `$MEMEX_CONFIG`). `get_record` searches across configured DBs (full-fidelity copies first unless `resolve_order` overrides); writes default to primary unless `write_order` or `db=` is set.
 - `llm_memex/ingest.py`: Import/merge policy preserving local titles, flags, tags, enrichments, redactions, and notes across re-imports. Every importer declares `IMPORTER_REVISION`.
 - `llm_memex/importers/`: `openai`, `anthropic`, `gemini`, `claude_code`, `claude_code_full`, `claude_code_history`, `codex`, `codex_full`, `agy`, `copilot`, `arkiv`.

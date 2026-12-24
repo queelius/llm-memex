@@ -214,8 +214,14 @@ def run(db, args, apply=False):
             "SELECT id, content FROM messages WHERE conversation_id=? ORDER BY created_at",
             (conv_id,),
         )
+        from llm_memex.blobs import hydrate_content_json
+
         for msg_row in messages:
-            content = json.loads(msg_row["content"]) if isinstance(msg_row["content"], str) else msg_row["content"]
+            content = (
+                hydrate_content_json(db.conn, msg_row["content"])
+                if isinstance(msg_row["content"], str)
+                else msg_row["content"]
+            )
             result = scan_message(content, matchers, conv_id, msg_row["id"])
             if not result.matches:
                 continue

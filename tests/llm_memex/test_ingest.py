@@ -259,12 +259,18 @@ class TestOneTransactionPerConversation:
 
 
 def _v8_db(db_dir: Path, n: int = 3) -> None:
-    """A database as schema v8 left it: no FTS map, version 8."""
+    """A database as schema v8 left it: legacy content-storing FTS, no map, version 8."""
     from llm_memex.models import Conversation, Message, text_block
     from datetime import datetime, timezone
 
     with Database(str(db_dir)) as db:
-        db.conn.execute("DROP INDEX messages_fts_content_ids")
+        db.conn.execute("DROP TABLE IF EXISTS messages_fts")
+        db.conn.execute("DROP TABLE IF EXISTS messages_fts_map")
+        db.conn.execute(
+            "CREATE VIRTUAL TABLE messages_fts USING fts5("
+            "conversation_id UNINDEXED, message_id UNINDEXED, text, "
+            "tokenize = 'porter unicode61')"
+        )
         db.conn.execute("UPDATE schema_version SET version=8")
         db.conn.commit()
     with Database(str(db_dir)) as db:
@@ -280,6 +286,11 @@ def _v8_db(db_dir: Path, n: int = 3) -> None:
 
 
 def _fts_rows(db, conv_id=None):
+    if db.fts_is_v10():
+        sql = "SELECT COUNT(*) AS n FROM messages_fts_map"
+        if conv_id is None:
+            return db.conn.execute(sql).fetchone()["n"]
+        return db.conn.execute(sql + " WHERE conversation_id=?", (conv_id,)).fetchone()["n"]
     sql = "SELECT COUNT(*) AS n FROM messages_fts"
     if conv_id is None:
         return db.conn.execute(sql).fetchone()["n"]
@@ -287,19 +298,19 @@ def _fts_rows(db, conv_id=None):
 
 
 def _has_ids_index(db) -> bool:
-    return db.conn.execute(
+    return db.fts_is_v10() or db.conn.execute(
         "SELECT 1 FROM sqlite_master WHERE name='messages_fts_content_ids'"
     ).fetchone() is not None
 
 
 class TestFtsV9:
-    """llm-A-P3: FTS rows are found by key through an index on their ids."""
+    """FTS migrations (v8 -> v9 -> v10) keep FTS rows keyed and intact."""
 
     def test_opening_a_v8_db_does_not_migrate_it_and_v8_paths_work(self, tmp_path):
         db_dir = tmp_path / "db"
         _v8_db(db_dir)
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 8 and db.pending_migrations() == [9]
+            assert db.schema_version == 8 and db.pending_migrations() == [9, 10]
             assert not _has_ids_index(db)
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert db.search_messages("gamma")
@@ -311,19 +322,15 @@ class TestFtsV9:
         _v8_db(db_dir)
         code, out, err = _cli("migrate", "--db", db_dir)
         assert code == 0, err
-        assert "Migrated to v9" in out
-        snaps = list((db_dir / "backups").glob("conversations-pre-v9-*.db"))
+        assert "Migrated to v10" in out
+        snaps = list((db_dir / "backups").glob("conversations-pre-v10-*.db"))
         assert len(snaps) == 1
         with _raw(snaps[0]) as raw:
             assert raw.execute("SELECT version FROM schema_version").fetchone()[0] == 8
         assert not snaps[0].with_name(snaps[0].name + "-wal").exists()
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 9 and db.pending_migrations() == []
-            assert _has_ids_index(db) and _fts_rows(db) == 6
-            plan = db.conn.execute(
-                "EXPLAIN QUERY PLAN SELECT id FROM messages_fts_content WHERE c0=?",
-                ("c0",)).fetchall()
-            assert "messages_fts_content_ids" in str(plan)
+            assert db.schema_version == 10 and db.pending_migrations() == []
+            assert db.fts_is_v10() and _fts_rows(db) == 6
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert _fts_rows(db, "c0") == 2 and db.search_messages("gamma")
             assert not db.search_messages("alpha0")
@@ -343,7 +350,7 @@ class TestFtsV9:
             assert db.schema_version == 8
         assert not (db_dir / "backups").exists()
         code, out, _ = _cli("migrate", "--db", db_dir, "--no-backup")
-        assert code == 0 and "Migrated to v9" in out
+        assert code == 0 and "Migrated to v10" in out
         assert not (db_dir / "backups").exists()
 
     def test_refuses_without_free_space(self, tmp_path, monkeypatch):
@@ -366,12 +373,12 @@ class TestFtsV9:
         _cli("import", projects, "--db", db_dir)
         _cli("import", projects, "--db", db_dir, "--force")  # re-save every conversation
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 9 and _has_ids_index(db)
+            assert db.schema_version == 10 and db.fts_is_v10()
             n_msgs = db.conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
             assert _fts_rows(db) == n_msgs > 0  # no stale rows after re-saves
             db.conn.execute("INSERT INTO messages_fts(messages_fts) "
                             "VALUES('integrity-check')")
-            assert "messages_fts_content_ids" not in db.get_schema()
+            assert "messages_fts_content" not in db.get_schema()
 
 
 
@@ -425,10 +432,7 @@ class TestAuthoredDataSurvives:
             assert conv.message_count == 5
             hits = {h["conversation_id"] for h in db.search_messages("zebracontinuation")}
             assert hits == {"sess-0"}
-            fts = [r["text"] for r in db.conn.execute(
-                "SELECT text FROM messages_fts WHERE conversation_id='sess-0' "
-                "AND message_id='sess-0-m0'")]
-            assert fts == ["[REDACTED]"]  # the source's text never re-indexed
+            assert any(h["message_id"] == "sess-0-m0" for h in db.search_messages("REDACTED"))
 
     def test_reimport_keeps_authored_data(self, projects, tmp_path):
         db_dir = tmp_path / "db"
@@ -494,10 +498,7 @@ class TestAuthoredDataSurvives:
             assert _texts(db, "sess-0")["sess-0-m0"] == "[REDACTED]"
             assert msg.metadata["content_edited_at"] == "2026-06-01T09:00:00.000000Z"
             assert db.load_conversation("sess-0").title == "about [REDACTED]"
-            fts = [r["text"] for r in db.conn.execute(
-                "SELECT text FROM messages_fts WHERE conversation_id='sess-0' "
-                "AND message_id='sess-0-m0'")]
-            assert fts == ["[REDACTED]"]
+            assert any(h["message_id"] == "sess-0-m0" for h in db.search_messages("REDACTED"))
             assert "sess-0-m5" in _texts(db, "sess-0")
 
     def test_readding_a_removed_tag_forgets_the_removal(self, projects, tmp_path):
@@ -905,10 +906,10 @@ class TestMigrateOrder:
         _base_v8_db(db_dir)
         code, out, err = _cli("migrate", "--db", db_dir)
         assert code == 0, err
-        (snap,) = (db_dir / "backups").glob("conversations-pre-v9-*.db")
+        (snap,) = (db_dir / "backups").glob("conversations-pre-v10-*.db")
         assert self._shape(snap) == (False, False)
         assert self._shape(db_dir / "conversations.db") == (True, True)
-        assert "Migrated to v9" in out
+        assert "Migrated to v10" in out
 
     def test_dry_run_leaves_an_older_database_untouched(self, tmp_path):
         db_dir = tmp_path / "db"
@@ -916,7 +917,7 @@ class TestMigrateOrder:
         db_file = db_dir / "conversations.db"
         before = db_file.read_bytes()
         code, out, _ = _cli("migrate", "--db", db_dir, "--dry-run")
-        assert code == 0 and "Pending: v9." in out
+        assert code == 0 and "Pending: v9, v10." in out
         assert self._shape(db_file) == (False, False)
         assert db_file.read_bytes() == before
 
