@@ -828,6 +828,8 @@ def list_conversations(
 def first_message_preview(
     database: Database, conversation_id: str, max_chars: int, last: bool = False,
 ) -> Optional[Dict[str, Any]]:
+    from llm_memex.blobs import hydrate_content_json
+
     order = "DESC" if last else "ASC"
     rows = database.execute_sql(
         "SELECT id, role, content FROM messages WHERE conversation_id = ? "
@@ -836,7 +838,13 @@ def first_message_preview(
     )
     if not rows:
         return None
-    text, truncated = render_text(rows[0]["content"], max_chars)
+    raw = rows[0]["content"]
+    content = (
+        hydrate_content_json(database.conn, raw, include_media=False)
+        if isinstance(raw, str)
+        else raw
+    )
+    text, truncated = render_text(content, max_chars)
     return {"id": rows[0]["id"], "role": rows[0]["role"], "text": text,
             "text_truncated": truncated}
 

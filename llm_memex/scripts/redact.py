@@ -99,14 +99,22 @@ def _walk_strings(obj, skip_keys=_STRUCTURAL_KEYS):
     Used to find secrets hiding in tool_use ``input`` dicts, tool_result
     ``content``, and thinking blocks — the places Claude Code sessions are
     most likely to capture credentials (cat of a key file, a Bash command,
-    etc.). Skips structural keys so a coincidental match on a type/name
-    isn't reported.
+    etc.). Skips structural keys and binary base64 media/image/document
+    payloads so coincidental matches on metadata or encoded image bytes
+    aren't reported.
     """
     if isinstance(obj, str):
         yield obj
     elif isinstance(obj, dict):
+        if "$blob_sha256" in obj and obj.get("encoding") == "base64":
+            return
+        btype = obj.get("type")
+        is_media = btype == "media"
+        is_b64_source = btype == "base64" and "data" in obj
         for k, v in obj.items():
             if k in skip_keys:
+                continue
+            if k == "data" and (is_media or is_b64_source):
                 continue
             yield from _walk_strings(v, skip_keys)
     elif isinstance(obj, list):
@@ -217,14 +225,17 @@ def run(db, args, apply=False):
         from llm_memex.blobs import hydrate_content_json
 
         for msg_row in messages:
+            raw = msg_row["content"]
             content = (
-                hydrate_content_json(db.conn, msg_row["content"])
-                if isinstance(msg_row["content"], str)
-                else msg_row["content"]
+                hydrate_content_json(db.conn, raw, include_media=False)
+                if isinstance(raw, str)
+                else raw
             )
             result = scan_message(content, matchers, conv_id, msg_row["id"])
             if not result.matches:
                 continue
+            if isinstance(raw, str):
+                result.content = hydrate_content_json(db.conn, raw)
             if args.level == "conversation":
                 conv_hits.setdefault(conv_id, []).append(result)
             elif check_match_mode(result.matches, args.match_mode, matchers):

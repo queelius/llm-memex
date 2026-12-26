@@ -28,7 +28,8 @@ def _make_conv(conv_id: str, text: str, tool_output: str | None = None) -> Conve
 def test_v10_contentless_fts_survives_vacuum_and_deletes(tmp_path):
     db_dir = tmp_path / "v10"
     with Database(str(db_dir)) as db:
-        assert db.schema_version == SCHEMA_VERSION == 10
+        assert db.schema_version == SCHEMA_VERSION
+        assert db.schema_version >= 10
         assert db.fts_is_v10()
         # Contentless FTS5 must not create a messages_fts_content table.
         tables = {r["name"] for r in db.execute_sql("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -175,7 +176,7 @@ def test_migrate_v9_to_v10_reclaims_space_and_preserves_data(tmp_path, monkeypat
 
     assert size_after < size_before * 0.5
     with Database(str(db_dir), readonly=True) as db:
-        assert db.schema_version == 10
+        assert db.schema_version == SCHEMA_VERSION
         assert db.fts_is_v10()
         assert db.execute_sql("SELECT COUNT(*) AS n FROM content_blobs")[0]["n"] == 1
         assert db.load_conversation("c15").messages["m1"].content[1]["content"] == big_tool

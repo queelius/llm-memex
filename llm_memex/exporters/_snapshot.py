@@ -391,31 +391,58 @@ def _project(
             BLOB_KEY,
             collect_blob_refs,
             hydrate_blocks,
+            hydrate_metadata,
             load_blobs,
         )
 
-        ref_rows = conn.execute(
-            "SELECT rowid, content FROM messages WHERE content LIKE ?",
-            (f'%"{BLOB_KEY}"%',),
-        ).fetchall()
-        if ref_rows:
+        pattern = f'%"{BLOB_KEY}"%'
+        last_rowid = 0
+        while True:
+            ref_rows = conn.execute(
+                "SELECT rowid, content, metadata FROM messages "
+                "WHERE rowid > ? AND (content LIKE ? OR metadata LIKE ?) "
+                "ORDER BY rowid LIMIT 200",
+                (last_rowid, pattern, pattern),
+            ).fetchall()
+            if not ref_rows:
+                break
             parsed = []
             all_refs = set()
-            for rowid, raw in ref_rows:
-                try:
-                    blocks = json.loads(raw)
-                except (ValueError, TypeError):
-                    continue
-                refs = collect_blob_refs(blocks)
-                if refs:
-                    parsed.append((rowid, blocks))
-                    all_refs.update(refs)
+            for rowid, raw_content, raw_meta in ref_rows:
+                last_rowid = rowid
+                blocks = None
+                meta = None
+                if isinstance(raw_content, str) and BLOB_KEY in raw_content:
+                    try:
+                        blocks = json.loads(raw_content)
+                    except (ValueError, TypeError):
+                        blocks = None
+                    if blocks is not None:
+                        all_refs.update(collect_blob_refs(blocks))
+                if isinstance(raw_meta, str) and BLOB_KEY in raw_meta:
+                    try:
+                        meta = json.loads(raw_meta)
+                    except (ValueError, TypeError):
+                        meta = None
+                    if meta is not None:
+                        all_refs.update(collect_blob_refs(meta))
+                if blocks is not None or meta is not None:
+                    parsed.append((rowid, raw_content, blocks, raw_meta, meta))
             if all_refs:
                 blob_map = load_blobs(conn, all_refs, table="src.content_blobs")
                 if blob_map:
                     conn.executemany(
-                        "UPDATE messages SET content = ? WHERE rowid = ?",
-                        [(json.dumps(hydrate_blocks(blocks, blob_map)), rowid) for rowid, blocks in parsed],
+                        "UPDATE messages SET content = ?, metadata = ? WHERE rowid = ?",
+                        [
+                            (
+                                json.dumps(hydrate_blocks(blocks, blob_map))
+                                if blocks is not None else raw_content,
+                                json.dumps(hydrate_metadata(meta, blob_map))
+                                if meta is not None else raw_meta,
+                                rowid,
+                            )
+                            for rowid, raw_content, blocks, raw_meta, meta in parsed
+                        ],
                     )
 
     if "tags" in tables:

@@ -41,7 +41,7 @@ def seeded_db(db):
 
 class TestSchema:
     def test_schema_version(self):
-        assert SCHEMA_VERSION == 10
+        assert SCHEMA_VERSION == 11
         assert OPEN_SCHEMA_VERSION == 8
 
     def test_fresh_db_has_no_edges_table(self, db):

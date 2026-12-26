@@ -256,6 +256,12 @@ def main():
                        help="Run FTS5 optimize and WAL checkpoint only (skip full VACUUM)")
     cmp_p.add_argument("--dry-run", action="store_true",
                        help="Report file size, WAL size, and reclaimable freelist without modifying the DB")
+    cmp_p.add_argument("--transcode-images", choices=["webp"], default=None,
+                       help="Lossily transcode stored PNG/JPEG images to the given format (opt-in; default is lossless)")
+    cmp_p.add_argument("--image-quality", type=int, default=80,
+                       help="Encoder quality (1-100) for --transcode-images (default: 80)")
+    cmp_p.add_argument("--image-method", type=int, default=2,
+                       help="WebP compression effort (0-6) for --transcode-images (default: 2)")
 
     # parse_known_args, not parse_args: `run` forwards the leftovers to the
     # script's own parser, and flags such as --apply/--db may come after the
@@ -299,6 +305,23 @@ def _cmd_compact(args):
     """Optimize FTS5 indexes, VACUUM free pages, and truncate the WAL."""
     import sqlite3
 
+    transcode_fmt = getattr(args, "transcode_images", None)
+    image_quality = getattr(args, "image_quality", 80)
+    image_method = getattr(args, "image_method", 2)
+    if transcode_fmt is not None:
+        if not (1 <= image_quality <= 100):
+            print(
+                display(f"Error: --image-quality must be between 1 and 100 (got {image_quality})"),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if not (0 <= image_method <= 6):
+            print(
+                display(f"Error: --image-method must be between 0 and 6 (got {image_method})"),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
     db_dir = Path(_db_path(args))
     db_file = db_dir / "conversations.db"
     if not db_file.exists():
@@ -318,14 +341,27 @@ def _cmd_compact(args):
         ps = ro.execute("PRAGMA page_size").fetchone()[0]
         pc = ro.execute("PRAGMA page_count").fetchone()[0]
         fl = ro.execute("PRAGMA freelist_count").fetchone()[0]
+        transcode_info = None
+        if args.dry_run and transcode_fmt is not None:
+            from llm_memex.transcode import count_transcode_candidates
+
+            transcode_info = count_transcode_candidates(ro)
     finally:
         ro.close()
     free_bytes = fl * ps
     pct = 100.0 * fl / max(pc, 1)
     if args.dry_run:
+        extra = ""
+        if transcode_info is not None:
+            extra = (
+                f", transcode({transcode_fmt} q={image_quality} m={image_method}) candidates: "
+                f"{transcode_info['candidate_blobs']} blob(s) "
+                f"({transcode_info['candidate_blob_bytes'] / _MiB:.1f} MiB raw), "
+                f"{transcode_info['candidate_message_rows']} message row(s)"
+            )
         print(display(
             f"{db_file}: {db_before / _MiB:.1f} MiB (WAL {wal_before / _MiB:.1f} MiB), "
-            f"freelist {free_bytes / _MiB:.1f} MiB ({pct:.1f}%)"
+            f"freelist {free_bytes / _MiB:.1f} MiB ({pct:.1f}%){extra}"
         ))
         return
 
@@ -340,10 +376,26 @@ def _cmd_compact(args):
             sys.exit(1)
 
     conn = sqlite3.connect(str(db_file), timeout=60.0)
+    transcode_stats = None
     try:
         from llm_memex.blobs import prune_orphan_blobs
 
         pruned = prune_orphan_blobs(conn)
+        if transcode_fmt is not None:
+            from llm_memex.transcode import transcode_db_images
+
+            conn.commit()
+            try:
+                transcode_stats = transcode_db_images(
+                    conn,
+                    target_format=transcode_fmt,
+                    quality=image_quality,
+                    method=image_method,
+                )
+            except RuntimeError as exc:
+                print(display(f"Error: {exc}"), file=sys.stderr)
+                sys.exit(1)
+            pruned += prune_orphan_blobs(conn)
         tables = {
             r[0] for r in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -361,7 +413,18 @@ def _cmd_compact(args):
 
     db_after, wal_after = _total_bytes()
     reclaimed = max(0, (db_before + wal_before) - (db_after + wal_after))
-    extra = f", pruned {pruned} orphan blob(s)" if pruned else ""
+    extras = []
+    if transcode_stats is not None:
+        n_img = transcode_stats["blobs_transcoded"] + transcode_stats["inline_transcoded"]
+        extras.append(
+            f"transcoded {n_img} image(s) to {transcode_fmt} "
+            f"({transcode_stats['bytes_before'] / _MiB:.1f} -> "
+            f"{transcode_stats['bytes_after'] / _MiB:.1f} MiB raw, "
+            f"{transcode_stats['messages_updated']} message(s) updated)"
+        )
+    if pruned:
+        extras.append(f"pruned {pruned} orphan blob(s)")
+    extra = f", {', '.join(extras)}" if extras else ""
     print(display(
         f"Compacted {db_file}: {(db_before + wal_before) / _MiB:.1f} MiB -> "
         f"{(db_after + wal_after) / _MiB:.1f} MiB (reclaimed {reclaimed / _MiB:.1f} MiB{extra})"

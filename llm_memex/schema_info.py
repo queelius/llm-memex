@@ -141,7 +141,7 @@ COLUMN_NOTES: Dict[str, Dict[str, Dict[str, Any]]] = {
 TABLE_NOTES = {
     "conversations": "one row per conversation or agent session",
     "messages": "every message of every branch; a conversation is a tree",
-    "content_blobs": "content-addressed zlib-compressed storage for >=4 KiB tool_result blocks (hydrated transparently by tools)",
+    "content_blobs": "content-addressed storage for >=4 KiB tool_result text (encoding='zlib') and binary media/image/document payloads (encoding='raw'), hydrated transparently by tools",
     "messages_fts": "full-text index of message text (schema v10: contentless-delete mapped via messages_fts_map)",
     "messages_fts_map": "maps messages_fts.rowid (fts_id) to (conversation_id, message_id) on schema v10",
     "notes": "marginalia: personal notes on a conversation or one message",

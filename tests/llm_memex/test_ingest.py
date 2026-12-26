@@ -310,7 +310,7 @@ class TestFtsV9:
         db_dir = tmp_path / "db"
         _v8_db(db_dir)
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 8 and db.pending_migrations() == [9, 10]
+            assert db.schema_version == 8 and db.pending_migrations() == [9, 10, 11]
             assert not _has_ids_index(db)
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert db.search_messages("gamma")
@@ -322,14 +322,14 @@ class TestFtsV9:
         _v8_db(db_dir)
         code, out, err = _cli("migrate", "--db", db_dir)
         assert code == 0, err
-        assert "Migrated to v10" in out
-        snaps = list((db_dir / "backups").glob("conversations-pre-v10-*.db"))
+        assert "Migrated to v11" in out
+        snaps = list((db_dir / "backups").glob("conversations-pre-v11-*.db"))
         assert len(snaps) == 1
         with _raw(snaps[0]) as raw:
             assert raw.execute("SELECT version FROM schema_version").fetchone()[0] == 8
         assert not snaps[0].with_name(snaps[0].name + "-wal").exists()
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 10 and db.pending_migrations() == []
+            assert db.schema_version == 11 and db.pending_migrations() == []
             assert db.fts_is_v10() and _fts_rows(db) == 6
             db.update_message_content("c0", "m1", [{"type": "text", "text": "gamma"}])
             assert _fts_rows(db, "c0") == 2 and db.search_messages("gamma")
@@ -350,7 +350,7 @@ class TestFtsV9:
             assert db.schema_version == 8
         assert not (db_dir / "backups").exists()
         code, out, _ = _cli("migrate", "--db", db_dir, "--no-backup")
-        assert code == 0 and "Migrated to v10" in out
+        assert code == 0 and "Migrated to v11" in out
         assert not (db_dir / "backups").exists()
 
     def test_refuses_without_free_space(self, tmp_path, monkeypatch):
@@ -373,7 +373,7 @@ class TestFtsV9:
         _cli("import", projects, "--db", db_dir)
         _cli("import", projects, "--db", db_dir, "--force")  # re-save every conversation
         with Database(str(db_dir)) as db:
-            assert db.schema_version == 10 and db.fts_is_v10()
+            assert db.schema_version == 11 and db.fts_is_v10()
             n_msgs = db.conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
             assert _fts_rows(db) == n_msgs > 0  # no stale rows after re-saves
             db.conn.execute("INSERT INTO messages_fts(messages_fts) "
@@ -906,10 +906,10 @@ class TestMigrateOrder:
         _base_v8_db(db_dir)
         code, out, err = _cli("migrate", "--db", db_dir)
         assert code == 0, err
-        (snap,) = (db_dir / "backups").glob("conversations-pre-v10-*.db")
+        (snap,) = (db_dir / "backups").glob("conversations-pre-v11-*.db")
         assert self._shape(snap) == (False, False)
         assert self._shape(db_dir / "conversations.db") == (True, True)
-        assert "Migrated to v10" in out
+        assert "Migrated to v11" in out
 
     def test_dry_run_leaves_an_older_database_untouched(self, tmp_path):
         db_dir = tmp_path / "db"
@@ -917,7 +917,7 @@ class TestMigrateOrder:
         db_file = db_dir / "conversations.db"
         before = db_file.read_bytes()
         code, out, _ = _cli("migrate", "--db", db_dir, "--dry-run")
-        assert code == 0 and "Pending: v9, v10." in out
+        assert code == 0 and "Pending: v9, v10, v11." in out
         assert self._shape(db_file) == (False, False)
         assert db_file.read_bytes() == before
 

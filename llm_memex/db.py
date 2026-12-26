@@ -19,7 +19,7 @@ from llm_memex.models import Conversation, Message
 # migrations past it rewrite or backfill data and run only from
 # ``llm-memex migrate`` (see EXPLICIT_MIGRATIONS), which snapshots the
 # database first. The code works on any version from OPEN_SCHEMA_VERSION up.
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 OPEN_SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """\
@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS tags (
 CREATE TABLE IF NOT EXISTS content_blobs (
     sha256 TEXT PRIMARY KEY,
     raw_bytes INTEGER NOT NULL,
-    data BLOB NOT NULL
+    data BLOB NOT NULL,
+    encoding TEXT NOT NULL DEFAULT 'zlib'
 );
 CREATE TABLE IF NOT EXISTS messages_fts_map (
     fts_id INTEGER PRIMARY KEY,
@@ -459,7 +460,8 @@ def _migrate_to_v10(conn):
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS content_blobs ("
-        "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)"
+        "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, "
+        "data BLOB NOT NULL, encoding TEXT NOT NULL DEFAULT 'zlib')"
     )
     conn.execute("DROP TABLE IF EXISTS messages_fts")
     conn.execute("DROP TABLE IF EXISTS messages_fts_map")
@@ -534,6 +536,118 @@ def _migrate_to_v10(conn):
             )
 
 
+def _migrate_to_v11(conn):
+    """Schema v11: lossless raw binary media/image/document offloading into
+    content_blobs (with ``encoding='raw'``) across both ``messages.content``
+    and ``messages.metadata``.
+
+    Existing v10 text blobs remain ``encoding='zlib'`` via ALTER TABLE DEFAULT.
+    Streams messages in bounded batches by rowid and flushes pending blobs
+    whenever accumulated bytes pass 64 MiB so memory stays flat on multi-GB DBs.
+    """
+    from llm_memex.blobs import (
+        BLOB_THRESHOLD,
+        offload_blocks,
+        offload_metadata,
+        store_blobs,
+    )
+
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS content_blobs ("
+        "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, "
+        "data BLOB NOT NULL, encoding TEXT NOT NULL DEFAULT 'zlib')"
+    )
+    cols = {
+        (r["name"] if isinstance(r, dict) else r[1])
+        for r in conn.execute("PRAGMA table_info(content_blobs)")
+    }
+    if "encoding" not in cols:
+        conn.execute(
+            "ALTER TABLE content_blobs ADD COLUMN encoding TEXT NOT NULL DEFAULT 'zlib'"
+        )
+
+    last_rowid = 0
+    batch_size = 200
+    max_pending_bytes = 64 * 1024 * 1024
+
+    def _flush(pending_blobs: Dict[str, tuple], msg_updates: list) -> None:
+        if pending_blobs:
+            store_blobs(conn, pending_blobs)
+            pending_blobs.clear()
+        if msg_updates:
+            conn.executemany(
+                "UPDATE messages SET content=?, metadata=? WHERE rowid=?",
+                msg_updates,
+            )
+            msg_updates.clear()
+
+    while True:
+        rows = conn.execute(
+            "SELECT rowid, content, metadata FROM messages "
+            "WHERE rowid > ? AND (LENGTH(content) >= ? OR LENGTH(metadata) >= ?) "
+            "ORDER BY rowid LIMIT ?",
+            (last_rowid, BLOB_THRESHOLD, BLOB_THRESHOLD, batch_size),
+        ).fetchall()
+        if not rows:
+            break
+        pending_blobs: Dict[str, tuple] = {}
+        pending_bytes = 0
+        msg_updates = []
+        for r in rows:
+            rid = r["rowid"] if isinstance(r, dict) else r[0]
+            raw_content = r["content"] if isinstance(r, dict) else r[1]
+            raw_meta = r["metadata"] if isinstance(r, dict) else r[2]
+            last_rowid = rid
+
+            new_content = raw_content
+            new_meta = raw_meta
+            row_changed = False
+
+            if (
+                isinstance(raw_content, str)
+                and len(raw_content) >= BLOB_THRESHOLD
+                and ('"data"' in raw_content or '"tool_result"' in raw_content)
+            ):
+                try:
+                    blocks = json.loads(raw_content)
+                except (ValueError, TypeError):
+                    blocks = None
+                if isinstance(blocks, list):
+                    before_keys = len(pending_blobs)
+                    out_blocks, c_changed = offload_blocks(blocks, pending_blobs)
+                    if c_changed:
+                        new_content = json.dumps(out_blocks)
+                        row_changed = True
+                        if len(pending_blobs) > before_keys:
+                            pending_bytes = sum(len(v[1]) for v in pending_blobs.values())
+
+            if (
+                isinstance(raw_meta, str)
+                and len(raw_meta) >= BLOB_THRESHOLD
+                and '"tool_use_result"' in raw_meta
+            ):
+                try:
+                    meta = json.loads(raw_meta)
+                except (ValueError, TypeError):
+                    meta = None
+                if isinstance(meta, dict):
+                    before_keys = len(pending_blobs)
+                    out_meta, m_changed = offload_metadata(meta, pending_blobs)
+                    if m_changed:
+                        new_meta = json.dumps(out_meta)
+                        row_changed = True
+                        if len(pending_blobs) > before_keys:
+                            pending_bytes = sum(len(v[1]) for v in pending_blobs.values())
+
+            if row_changed:
+                msg_updates.append((new_content, new_meta, rid))
+            if pending_bytes >= max_pending_bytes:
+                _flush(pending_blobs, msg_updates)
+                pending_bytes = 0
+
+        _flush(pending_blobs, msg_updates)
+
+
 # Cheap additive steps run when a writable connection opens a DB of any
 # version: each is an ALTER TABLE ... ADD COLUMN (a schema-only change, no
 # row is rewritten) or a CREATE ... IF NOT EXISTS of an empty object. Fresh
@@ -567,6 +681,8 @@ _ADDITIVE_COLUMNS = (
     # (C17 form; stamped once by _ensure_additive). Legacy-form times
     # llm-memex set before it are local time; get_schema quotes it.
     ("schema_version", "utc_since", "TEXT"),
+    # Schema v11: blob storage encoding ('zlib' for text, 'raw' for binary media).
+    ("content_blobs", "encoding", "TEXT NOT NULL DEFAULT 'zlib'"),
 )
 _ADDITIVE_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_modified "
@@ -575,9 +691,10 @@ _ADDITIVE_SQL = (
     # Contract C16: one row per hard-deleted record.
     "CREATE TABLE IF NOT EXISTS tombstones ("
     "uri TEXT PRIMARY KEY, kind TEXT NOT NULL, deleted_at TEXT NOT NULL)",
-    # Schema v10: deduplicated zlib blob table (empty on unmigrated DBs).
+    # Schema v10/v11: deduplicated blob table (empty on unmigrated DBs).
     "CREATE TABLE IF NOT EXISTS content_blobs ("
-    "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL)",
+    "sha256 TEXT PRIMARY KEY, raw_bytes INTEGER NOT NULL, data BLOB NOT NULL, "
+    "encoding TEXT NOT NULL DEFAULT 'zlib')",
 )
 
 
@@ -596,6 +713,7 @@ MIGRATIONS: Dict[int, callable] = {
 EXPLICIT_MIGRATIONS: Dict[int, callable] = {
     8: _migrate_to_v9,
     9: _migrate_to_v10,
+    10: _migrate_to_v11,
 }
 
 
@@ -1125,6 +1243,8 @@ class Database:
         """Run the cheap additive steps (see ``_ADDITIVE_COLUMNS``)."""
         cols: Dict[str, set] = {}
         for table, column, decl in _ADDITIVE_COLUMNS:
+            if table == "content_blobs":
+                continue
             if table not in cols:
                 cols[table] = self._columns(table)
             if column not in cols[table]:
@@ -1132,6 +1252,14 @@ class Database:
                 cols[table].add(column)
         for stmt in _ADDITIVE_SQL:
             self.conn.execute(stmt)
+        for table, column, decl in _ADDITIVE_COLUMNS:
+            if table != "content_blobs":
+                continue
+            if table not in cols:
+                cols[table] = self._columns(table)
+            if column not in cols[table]:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                cols[table].add(column)
         self.conn.execute("UPDATE schema_version SET utc_since=? "
                           "WHERE utc_since IS NULL", (utc_stamp(),))
         self.conn.commit()
@@ -1551,6 +1679,13 @@ class Database:
             blocks, _ = offload_blocks(blocks, pending_blobs)
         return json.dumps(blocks)
 
+    def _encode_metadata(self, metadata: Any, pending_blobs: Dict[str, tuple]) -> str:
+        from llm_memex.blobs import offload_metadata
+
+        if isinstance(metadata, dict) and not self.readonly:
+            metadata, _ = offload_metadata(metadata, pending_blobs)
+        return json.dumps(metadata)
+
     def save_conversation(self, conv: Conversation, *,
                           source_type: Optional[str] = None) -> None:
         """Store *conv*, replacing its messages, FTS rows and importer tags.
@@ -1652,6 +1787,7 @@ class Database:
                     msg.sensitive = True
                 row = list(_message_row(conv.id, msg))
                 row[7] = self._encode_content(msg.content, pending_blobs)
+                row[8] = self._encode_metadata(msg.metadata, pending_blobs)
                 c.execute(
                     "INSERT INTO messages "
                     "(conversation_id,id,role,parent_id,model,created_at,"
@@ -1792,9 +1928,10 @@ class Database:
             for msg in conv.messages.values():
                 row = list(_message_row(conv.id, msg))
                 row[7] = self._encode_content(msg.content, pending_blobs)
-                meta = json.loads(row[-1])
+                meta = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
                 if mark_authored and ORIGIN_KEY not in meta:
-                    row[-1] = json.dumps({**meta, ORIGIN_KEY: "user"})
+                    meta[ORIGIN_KEY] = "user"
+                row[-1] = self._encode_metadata(meta, pending_blobs)
                 cur = c.execute(
                     "INSERT OR IGNORE INTO messages "
                     "(conversation_id,id,role,parent_id,model,created_at,"
@@ -2169,7 +2306,9 @@ class Database:
             f"AND id IN ({placeholders}) ORDER BY created_at",
             (conversation_id, *all_ids),
         )
-        return rows
+        from llm_memex.blobs import hydrate_message_rows
+
+        return hydrate_message_rows(self.conn, rows)
 
     def update_conversation(
         self,
@@ -2282,6 +2421,9 @@ class Database:
             created = _fmt_dt(message.created_at) or now
             pending_blobs: Dict[str, tuple] = {}
             encoded = self._encode_content(message.content, pending_blobs)
+            encoded_meta = self._encode_metadata(
+                {**message.metadata, ORIGIN_KEY: "user"}, pending_blobs
+            )
             self.conn.execute(
                 "INSERT INTO messages "
                 "(conversation_id,id,role,parent_id,model,created_at,"
@@ -2290,7 +2432,7 @@ class Database:
                     conversation_id, message.id, message.role, message.parent_id,
                     message.model, created,
                     int(message.sensitive), encoded,
-                    json.dumps({**message.metadata, ORIGIN_KEY: "user"}),
+                    encoded_meta,
                 ),
             )
             if pending_blobs:
